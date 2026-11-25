@@ -12,7 +12,8 @@
 /// leaf iterator or as a linear offset, so they need no coordinate and no
 /// search of the tree. A read at an offset from that voxel may fall in one of
 /// the 26 regions around the bound region, which are looked up on first use.
-/// A read farther away is cached in one more region, for the last region read there.
+/// A read farther away is slower but still correct. It reads the parent node of the
+/// bound region if the voxel is in it, or else searches the tree from the root.
 ///
 /// Read another grid at the voxels of a leaf:
 /// @code
@@ -164,6 +165,7 @@ public:
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->template applyRelativeOffset<DX, DY, DZ>(offset);
+        if (!r.region) return this->farValue(offset, DX, DY, DZ);
         return r.region->getValue(r.offset);
     }
 
@@ -172,16 +174,16 @@ public:
     /// @details For stencils with a width known at run time. @a offsetOrIter is a
     /// linear offset or a leaf value iterator. Enable asserts to check the validity
     /// of the offset, iterator or bound region.
-    /// @note A voxel outside the 26 regions around the bound region is slower.
-    /// It is read from one more cached region, which holds the last region read there and
-    /// is filled from the parent node of the bound region or of a neighbor region.
-    /// A voxel more than one parent node away fills it with a search from the root.
+    /// @note A voxel outside the 26 regions around the bound region is slower,
+    /// since it is read from the parent node of the bound region or with a search
+    /// from the root.
     template<typename IndexOrIterT>
     OPENVDB_FORCE_INLINE const ValueType&
     getValue(const IndexOrIterT& offsetOrIter, int dx, int dy, int dz) const
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->applyRelativeOffset(offset, dx, dy, dz);
+        if (!r.region) return this->farValue(offset, dx, dy, dz);
         return r.region->getValue(r.offset);
     }
 
@@ -206,6 +208,7 @@ public:
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->template applyRelativeOffset<DX, DY, DZ>(offset);
+        if (!r.region) return this->farIsValueOn(offset, DX, DY, DZ);
         return r.region->isValueOn(r.offset);
     }
 
@@ -217,6 +220,7 @@ public:
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->applyRelativeOffset(offset, dx, dy, dz);
+        if (!r.region) return this->farIsValueOn(offset, dx, dy, dz);
         return r.region->isValueOn(r.offset);
     }
 
@@ -242,6 +246,7 @@ public:
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->template applyRelativeOffset<DX, DY, DZ>(offset);
+        if (!r.region) return this->farProbeValue(offset, DX, DY, DZ, value);
         value = r.region->getValue(r.offset);
         return r.region->isValueOn(r.offset);
     }
@@ -256,6 +261,7 @@ public:
     {
         const Index offset = this->toOffset(offsetOrIter);
         const RegionAndOffset r = this->applyRelativeOffset(offset, dx, dy, dz);
+        if (!r.region) return this->farProbeValue(offset, dx, dy, dz, value);
         value = r.region->getValue(r.offset);
         return r.region->isValueOn(r.offset);
     }
@@ -395,7 +401,8 @@ private:
         }
     }
 
-    // A voxel, as its region and its linear offset in that region
+    // A voxel, as its region and its linear offset in that region. The region is null
+    // for a voxel outside the 27 regions, which the far functions read.
     struct RegionAndOffset
     {
         const ValueOrMaskData* region;
@@ -438,8 +445,7 @@ private:
         int y = int((offset >> log2dim) & (dim - 1)) + dy;
         int z = int(offset & (dim - 1)) + dz;
         if (x < -dim || x >= 2 * dim || y < -dim || y >= 2 * dim || z < -dim || z >= 2 * dim) {
-            const Coord xyz = mOrigin.offsetBy(x, y, z);
-            return RegionAndOffset{&this->farRegion(xyz), LeafNodeType::coordToOffset(xyz)};
+            return RegionAndOffset{nullptr, 0};
         }
         const int regionIndex = Center + (x >> log2dim) * 9 + (y >> log2dim) * 3 + (z >> log2dim);
         x &= dim - 1;
@@ -455,12 +461,58 @@ private:
         return mCache.regions[regionIndex];
     }
 
-    // The region that contains @a xyz, outside the 26 regions around the bound region
-    OPENVDB_FORCE_INLINE const ValueOrMaskData& farRegion(const Coord& xyz) const
+    // The voxel at (@a dx, @a dy, @a dz) from the voxel at @a offset in the bound region
+    Coord farCoord(Index offset, int dx, int dy, int dz) const
     {
-        const Coord origin = xyz & ~Int32(LeafNodeType::DIM - 1);
-        if (origin != mCache.farOrigin) this->fillFar(origin);
-        return mCache.far;
+        constexpr int log2dim = int(LeafNodeType::LOG2DIM);
+        constexpr int dim = int(LeafNodeType::DIM);
+        return mOrigin.offsetBy(int(offset >> (2 * log2dim)) + dx,
+            int((offset >> log2dim) & (dim - 1)) + dy, int(offset & (dim - 1)) + dz);
+    }
+
+    // The parent region of the bound region if it contains @a xyz, or null. It is only
+    // read, since a far voxel may need the entry of a parent region that the neighbors use.
+    const ParentRegion* farParent(const Coord& xyz) const
+    {
+        if constexpr (ParentIsRoot) {
+            return nullptr;
+        } else {
+            const ParentRegion& parent = mCache.parents[0];
+            const Coord parentOrigin = xyz & ~Int32(ParentNodeType::DIM - 1);
+            return parentOrigin == parent.origin ? &parent : nullptr;
+        }
+    }
+
+    // Reads of a voxel outside the 27 regions, from the parent node of the bound region
+    // or with a search from the root
+    OPENVDB_NO_INLINE const ValueType& farValue(Index offset, int dx, int dy, int dz) const
+    {
+        const Coord xyz = this->farCoord(offset, dx, dy, dz);
+        if (const ParentRegion* parent = this->farParent(xyz)) {
+            return parent->node ? parent->node->getValue(xyz) : *parent->value;
+        }
+        return mTree->root().getValue(xyz);
+    }
+
+    OPENVDB_NO_INLINE bool farIsValueOn(Index offset, int dx, int dy, int dz) const
+    {
+        const Coord xyz = this->farCoord(offset, dx, dy, dz);
+        if (const ParentRegion* parent = this->farParent(xyz)) {
+            return parent->node ? parent->node->isValueOn(xyz) : parent->active;
+        }
+        return mTree->root().isValueOn(xyz);
+    }
+
+    OPENVDB_NO_INLINE bool
+    farProbeValue(Index offset, int dx, int dy, int dz, ValueType& value) const
+    {
+        const Coord xyz = this->farCoord(offset, dx, dy, dz);
+        if (const ParentRegion* parent = this->farParent(xyz)) {
+            if (parent->node) return parent->node->probeValue(xyz, value);
+            value = *parent->value;
+            return parent->active;
+        }
+        return mTree->root().probeValue(xyz, value);
     }
 
     template<int I, int J, int K>
@@ -483,9 +535,6 @@ private:
 
     // Fill a neighbor region on its first use
     OPENVDB_NO_INLINE void fillNeighbor(int regionIndex) const;
-
-    // Fill the far region from the region at @a origin
-    OPENVDB_NO_INLINE void fillFar(const Coord& origin) const;
 
     // Return the parent region at @a origin, which searches the root if it is not
     // in entry @a parentIndex. A region stays cached until another region needs its
@@ -616,9 +665,6 @@ struct Cache
     // Entry 0 is the parent region of the bound region. The others are next to it,
     // indexed by the axes crossed: 4 for x, 2 for y and 1 for z.
     std::array<ParentRegion<ParentT>, 8> parents{};
-    // The last region read outside the 27 regions
-    ValueOrMaskData<LeafT> far{};
-    Coord farOrigin = Coord::max();
 }; // struct Cache
 
 } // namespace neighbor_accessor_internal
@@ -675,7 +721,7 @@ NeighborAccessor<TreeT>::clear()
 }
 
 
-// bind(), fillNeighbor() and fillFar() are not declared inline, so that an extern template
+// bind() and fillNeighbor() are not declared inline, so that an extern template
 // declaration keeps them out of the code that includes this header.
 template<typename TreeT>
 void
@@ -702,7 +748,6 @@ NeighborAccessor<TreeT>::bind(const Coord& origin)
         this->fillFromParent(center, parent, mChildIndex);
     }
     mCache.valid = 1u << Center;
-    mCache.farOrigin = Coord::max();
 }
 
 
@@ -744,34 +789,6 @@ NeighborAccessor<TreeT>::fillNeighbor(int regionIndex) const
         }
     }
     mCache.valid |= 1u << regionIndex;
-}
-
-
-template<typename TreeT>
-void
-NeighborAccessor<TreeT>::fillFar(const Coord& origin) const
-{
-    mCache.farOrigin = origin;
-    if constexpr (ParentIsRoot) {
-        this->fillFromRoot(mCache.far, origin);
-    } else {
-        constexpr int log2ParentDim = int(ParentNodeType::TOTAL);
-        const Coord parentOrigin = origin & ~Int32(ParentNodeType::DIM - 1);
-        const Coord& boundParentOrigin = mCache.parents[0].origin;
-        // 64 bits, since the far region may be at the other end of the coordinate range
-        const Int64 crossX = (Int64(parentOrigin[0]) - boundParentOrigin[0]) >> log2ParentDim;
-        const Int64 crossY = (Int64(parentOrigin[1]) - boundParentOrigin[1]) >> log2ParentDim;
-        const Int64 crossZ = (Int64(parentOrigin[2]) - boundParentOrigin[2]) >> log2ParentDim;
-        if (crossX < -1 || crossX > 1 || crossY < -1 || crossY > 1 || crossZ < -1 || crossZ > 1) {
-            // The parent regions cached are at most one away in each axis
-            this->fillFromRoot(mCache.far, origin);
-        } else {
-            // The same entry as a neighbor region that crosses the same axes
-            const int parentIndex = int(((crossX & 1) << 2) | ((crossY & 1) << 1) | (crossZ & 1));
-            this->fillFromParent(mCache.far, this->parentRegion(parentIndex, parentOrigin),
-                ParentNodeType::coordToOffset(origin));
-        }
-    }
 }
 
 

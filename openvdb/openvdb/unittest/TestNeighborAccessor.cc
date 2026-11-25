@@ -362,8 +362,8 @@ void checkFarReads(const TreeT& tree, const std::vector<Coord>& centers)
     }
 }
 
-// Reads that alternate between far regions, in the parent node of the bound
-// region, in the next parent node and farther away, so that the far region is refilled
+// Reads that alternate between far voxels in the parent node of the bound
+// region, in the next parent node and farther away
 template<typename TreeT>
 void checkFarRefills(const TreeT& tree, const std::vector<Coord>& centers)
 {
@@ -540,7 +540,7 @@ TEST_F(TestNeighborAccessor, testOffsets)
         Offset<4, 4, 4>(), Offset<-4, -4, -4>(), Offset<4, -4, 4>(), Offset<-4, 4, -4>(),
         Offset<4, 4, -4>(), Offset<-4, -4, 4>(), Offset<4, -4, -4>(), Offset<-4, 4, 4>());
 
-    // Past one leaf, which reads the far region
+    // Past one leaf, a far read
     checkOffsets(tree,
         Offset<5, 0, 0>(), Offset<0, -5, 0>(), Offset<-7, 6, 5>(), Offset<9, -9, 9>());
 
