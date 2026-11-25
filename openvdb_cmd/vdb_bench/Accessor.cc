@@ -52,8 +52,8 @@ forEachLeaf(const Leaves& leaves, std::vector<double>& sums, MakeAccessorFunctio
 /// Time a pattern and record it. @a makeAccessor and @a leafFunction are as for forEachLeaf.
 template<typename MakeAccessorFunction, typename LeafFunction>
 void
-patternRow(Context& context, const Leaves& leaves, const std::string& tool, const std::string& name,
-    MakeAccessorFunction makeAccessor, LeafFunction leafFunction)
+patternRow(Context& context, const Leaves& leaves, const std::string& tool,
+    const std::string& name, MakeAccessorFunction makeAccessor, LeafFunction leafFunction)
 {
     if (!context.wanted(tool, name)) return;
     context.progress(tool, name);
@@ -247,15 +247,13 @@ neighborFarAlternating(const LeafType& leaf, Neighbors& accessor)
 
 
 void
-runAccessor(Context& context)
+runAccessorPatterns(Context& context, const FloatGrid& grid, const std::string& label)
 {
-    FloatGrid::Ptr sphere = makeSphere<FloatGrid>(context.options().voxelSize);
-    const FloatTree& tree = sphere->tree();
+    const FloatTree& tree = grid.tree();
     Leaves leaves;
     tree.getNodes(leaves);
-    const std::string label = voxelLabel(context.options().voxelSize);
 
-    auto valueAccessor = [&]() { return sphere->getConstAccessor(); };
+    auto valueAccessor = [&]() { return grid.getConstAccessor(); };
     const std::string value = "ValueAccessor";
 
     patternRow(context, leaves, "read center", value + " " + label, valueAccessor, valueCenter);
@@ -289,6 +287,16 @@ runAccessor(Context& context)
 #else
     std::cerr << "accessor: this library has no tree/NeighborAccessor.h, ValueAccessor rows only\n";
 #endif
+}
+
+void
+runAccessor(Context& context)
+{
+    // Four times finer than the default, so that the working set does not fit in a cache and
+    // a pass is not a few milliseconds
+    const float voxelSize = 0.25f * context.options().voxelSize;
+    FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
+    runAccessorPatterns(context, *sphere, voxelLabel(voxelSize));
 }
 
 } // namespace bench

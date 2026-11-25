@@ -28,13 +28,16 @@ usage()
     std::cerr <<
         "usage: vdb_bench <group> [options]\n"
         "\n"
-        "groups: all levelset analysis operators filter poisson sampling meshing accessor\n"
+        "groups: all levelset analysis operators filter poisson sampling meshing accessor tiles\n"
+        "        scale (not in all: root search cost and tools on large grids)\n"
         "\n"
         "options:\n"
         "  --threads N        threads to run on, default 8\n"
         "  --repeat N         timed runs of every row, the fastest is used, default 3\n"
         "  --passes N         how often every group runs, default 2 for all and 1 for a group\n"
         "  --voxel SIZE       voxel size of the level sets, default 1/1024\n"
+        "  --cloud-vdb FILE   a fog volume with active tiles, for the group tiles, for example\n"
+        "                     wdas_cloud_quarter.vdb. The rows that use it are skipped without it\n"
         "  --only TEXT        only the rows with TEXT in \"tool/name\"\n"
         "  --dragon-vdb FILE  dragon.vdb, the rows that use it are skipped without it\n"
         "  --save FILE        write every row to a CSV file at the end\n"
@@ -59,6 +62,7 @@ parseArguments(int argc, char* argv[])
         else if (argument == "--repeat") options.repeat = std::stoi(next());
         else if (argument == "--passes") options.passes = std::stoi(next());
         else if (argument == "--voxel") options.voxelSize = std::stof(next());
+        else if (argument == "--cloud-vdb") options.cloudPath = next();
         else if (argument == "--only") options.only = next();
         else if (argument == "--dragon-vdb") options.dragonPath = next();
         else if (argument == "--save") options.savePath = next();
@@ -87,6 +91,8 @@ runGroup(bench::Context& context, const std::string& group)
     else if (group == "sampling") bench::runSampling(context);
     else if (group == "meshing") bench::runMeshing(context);
     else if (group == "accessor") bench::runAccessor(context);
+    else if (group == "tiles") bench::runTiles(context);
+    else if (group == "scale") bench::runScale(context);
     else throw std::runtime_error("unknown group " + group);
 }
 

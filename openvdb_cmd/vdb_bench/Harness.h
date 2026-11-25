@@ -64,6 +64,9 @@ struct Options
     std::string only;
     /// The dragon.vdb file, empty to skip the rows that need it
     std::string dragonPath;
+    /// A float grid with active tiles beside leaf nodes, for the group tiles. The wdas
+    /// cloud at a quarter of its resolution is one. Empty to use only the made grids.
+    std::string cloudPath;
 };
 
 struct Timing
@@ -467,8 +470,15 @@ void runPoisson(Context& context);
 void runSampling(Context& context);
 void runMeshing(Context& context);
 void runAccessor(Context& context);
+void runTiles(Context& context);
+/// Not part of the group all
+void runScale(Context& context);
+
+/// The read patterns of the group accessor on the leaves of a grid, for any grid. The
+/// label is part of the row names.
+void runAccessorPatterns(Context& context, const FloatGrid& grid, const std::string& label);
 
 const char* const kGroupNames[] = {
-    "levelset", "analysis", "operators", "filter", "poisson", "sampling", "meshing", "accessor"};
+    "levelset", "analysis", "operators", "filter", "poisson", "sampling", "meshing", "accessor", "tiles"};
 
 } // namespace bench

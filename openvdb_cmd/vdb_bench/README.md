@@ -28,9 +28,13 @@ with them:
 
 `all` runs every group twice at 8 threads and writes a summary to standard
 output at the end (`--summary FILE` writes it to a file). A full run takes
-about 30 minutes. Without `--baseline` the summary lists the time of each tool.
+a few minutes. Without `--baseline` the summary lists the time of each tool.
 With it, the summary lists the speedup of each tool over the baseline. The
 exit code is 1 if a result differs from the baseline.
+
+`--cloud-vdb` is the path of a fog volume with active tiles for the group `tiles`,
+for example `wdas_cloud_quarter.vdb` from the Walt Disney Animation Studios cloud
+data set. Without it only the grids made by the benchmark run in that group.
 
 `--dragon-vdb` is the path of `dragon.vdb`, one of the sample models on
 https://www.openvdb.org/download/. Without it the meshing rows that use the
@@ -50,6 +54,7 @@ Run one group, or a few rows of it, while you work:
 | sampling | resampleToMatch, MultiResGrid, VolumeAdvection, points sampling |
 | meshing | volumeToMesh, meshToVolume, level set utilities |
 | accessor | one read pattern per tool, ValueAccessor and NeighborAccessor |
+| tiles | the accessor patterns and a few tools on grids with active tiles, made by the benchmark and a cloud file |
 | all | every group above |
 
 ## Reading the results
@@ -77,8 +82,8 @@ is a read pattern on the active voxels of a sphere, one row per implementation:
 | read center | cost of a read in the bound region, with a leaf iterator and with `getLeafValueUnsafe` |
 | read 6 faces | the stencil of a Laplacian, with an iterator, with an offset, with offsets known at run time, and with a new accessor for every leaf |
 | read 8 corners | the farthest of the 26 neighbor regions |
-| read far, one region | reads two leaf widths away, always in the same region |
-| read far, alternating | the same, but alternating between two regions, so the cache of far reads misses |
+| read far, one region | reads two leaf widths away, always in the same region. Each read searches the tree |
+| read far, alternating | the same, but alternating between two regions |
 
 The `ValueAccessor` row of each tool is the cost of the same reads without a
 NeighborAccessor. The summary prints the time of each row relative to the

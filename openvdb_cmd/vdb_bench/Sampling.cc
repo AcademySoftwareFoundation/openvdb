@@ -25,6 +25,9 @@ namespace {
 
 // The cost of these tools grows with the volume, so they run on a coarser grid than the rest
 const float kSamplingVoxelSize = 1.0f / 256.0f;
+// Rows that take a few milliseconds at 1/256 use finer grids
+const float kResampleVoxelSize = 1.0f / 512.0f;
+const float kMultiResVoxelSize = 1.0f / 1024.0f;
 
 template<typename SamplerT>
 void
@@ -74,7 +77,7 @@ resampleRow(Context& context, const std::string& samplerName, const FloatGrid& s
 void
 runResample(Context& context)
 {
-    FloatGrid::Ptr fog = makeFogSphere(kSamplingVoxelSize);
+    FloatGrid::Ptr fog = makeFogSphere(kResampleVoxelSize);
     resampleRow<tools::PointSampler>(context, "PointSampler", *fog);
     resampleRow<tools::BoxSampler>(context, "BoxSampler", *fog);
     resampleRow<tools::QuadraticSampler>(context, "QuadraticSampler", *fog);
@@ -84,7 +87,7 @@ void
 runMultiRes(Context& context)
 {
     using MultiRes = tools::MultiResGrid<FloatTree>;
-    FloatGrid::Ptr sphere = makeSphere<FloatGrid>(kSamplingVoxelSize);
+    FloatGrid::Ptr sphere = makeSphere<FloatGrid>(kMultiResVoxelSize);
     const std::string tool = "MultiResGrid";
     const size_t levels = 4;
 
@@ -188,7 +191,7 @@ addAttribute(Digest& digest, const points::PointDataGrid& grid, const std::strin
 void
 runPointSampling(Context& context)
 {
-    const float voxelSize = kSamplingVoxelSize;
+    const float voxelSize = kResampleVoxelSize;
     FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
     points::PointDataGrid::Ptr scattered = points::denseUniformPointScatter(*sphere, 8.0f);
 
@@ -200,12 +203,14 @@ runPointSampling(Context& context)
     struct Source { const char* name; const FloatGrid* grid; };
     const Source sources[] = {{"same transform", same.get()}, {"source in another transform", other.get()}};
     enum Kind { Box, Quadratic, Closest };
-    const std::pair<const char*, Kind> kinds[] = {
-        {"points::boxSample", Box}, {"points::quadraticSample", Quadratic}, {"points::pointSample", Closest}};
+    struct KindEntry { const char* name; Kind kind; };
+    const KindEntry kinds[] = {
+        {"points::boxSample", Box}, {"points::quadraticSample", Quadratic},
+        {"points::pointSample", Closest}};
 
     for (const auto& kind : kinds) {
         for (const Source& source : sources) {
-            const std::string tool = kind.first;
+            const std::string tool = kind.name;
             const std::string name = source.name;
             if (!context.wanted(tool, name)) continue;
             context.progress(tool, name);
@@ -213,7 +218,7 @@ runPointSampling(Context& context)
             const Timing timing = context.time(
                 [&]() { return scattered->deepCopy(); },
                 [&](points::PointDataGrid::Ptr& grid) {
-                    switch (kind.second) {
+                    switch (kind.kind) {
                         case Box: points::boxSample(*grid, *source.grid, "sampled"); break;
                         case Quadratic: points::quadraticSample(*grid, *source.grid, "sampled"); break;
                         default: points::pointSample(*grid, *source.grid, "sampled"); break;

@@ -20,7 +20,8 @@ namespace {
 void
 runMeasure(Context& context)
 {
-    const float voxelSize = context.options().voxelSize;
+    // Finer than the default, so that a row is not a few milliseconds
+    const float voxelSize = 0.5f * context.options().voxelSize;
     std::vector<NamedGrid> grids;
     grids.push_back({"sphere", makeSphere<FloatGrid>(voxelSize)});
     grids.push_back({"icosahedron", makeIcosahedron(voxelSize)});
@@ -92,7 +93,8 @@ runFastSweeping(Context& context)
 void
 runDiagnose(Context& context)
 {
-    const float voxelSize = context.options().voxelSize;
+    // Finer than the default, so that a row is not a few milliseconds
+    const float voxelSize = 0.5f * context.options().voxelSize;
     FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
     const std::string tool = "Diagnose::check";
 

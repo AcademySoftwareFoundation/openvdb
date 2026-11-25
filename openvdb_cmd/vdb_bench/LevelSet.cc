@@ -64,7 +64,7 @@ runNormalize(Context& context)
                         tools::LevelSetTracker<FloatGrid> tracker(*grid);
                         tracker.setSpatialScheme(scheme);
                         tracker.setTemporalScheme(temporal);
-                        tracker.setNormCount(10);
+                        tracker.setNormCount(4);
                         tracker.normalize();
                         last = grid;
                     });
@@ -76,11 +76,12 @@ runNormalize(Context& context)
     }
 }
 
-/// Advect 0 to 0.25 in 10 slices. A slice at a time lets a run that blows up stop early.
+/// Advect 0 to @a endTime in 10 slices. A slice at a time lets a run that blows up stop early.
 template<typename FieldT>
 void
 advectRow(Context& context, const std::string& tool, const std::string& name,
-    const FloatGrid& source, const FieldT& field, math::BiasedGradientScheme scheme)
+    const FloatGrid& source, const FieldT& field, math::BiasedGradientScheme scheme,
+    float endTime)
 {
     if (!context.wanted(tool, name)) return;
     context.progress(tool, name);
@@ -100,8 +101,8 @@ advectRow(Context& context, const std::string& tool, const std::string& name,
             steps = 0;
             unstable = false;
             for (int slice = 0; slice < slices && !unstable; ++slice) {
-                steps += advection.advect(0.25f * float(slice) / float(slices),
-                    0.25f * float(slice + 1) / float(slices));
+                steps += advection.advect(endTime * float(slice) / float(slices),
+                    endTime * float(slice + 1) / float(slices));
                 unstable = grid->activeVoxelCount() > limit;
             }
             last = grid;
@@ -116,14 +117,18 @@ advectRow(Context& context, const std::string& tool, const std::string& name,
 void
 runAdvection(Context& context)
 {
-    // The voxel size is smaller than for the other rows to keep the run time down
+    // The voxel size is smaller than for the other rows to keep the run time down. The steps
+    // of a run grow with the cube of the resolution, so the finer grid advects for less time.
     const float voxelSizes[] = {1.0f / 256.0f, 1.0f / 512.0f};
     for (float voxelSize : voxelSizes) {
+        const bool fine = voxelSize < 1.0f / 300.0f;
+        const float endTime = fine ? 0.02f : 0.25f;
+        const std::string suffix = fine ? " t=0.02" : "";
         FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
         const tools::EnrightField<float> field;
         for (math::BiasedGradientScheme scheme : kSchemes) {
             advectRow(context, "LevelSetAdvection", std::string("enright ") + schemeName(scheme) +
-                " " + voxelLabel(voxelSize), *sphere, field, scheme);
+                " " + voxelLabel(voxelSize) + suffix, *sphere, field, scheme, endTime);
         }
     }
 
@@ -132,17 +137,20 @@ runAdvection(Context& context)
     const float voxelSize = 1.0f / 256.0f;
     FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
     Vec3SGrid::Ptr velocity = makeVelocityGrid();
-    const std::string name = "velocity grid HJWENO5 " + voxelLabel(voxelSize);
+    const float velocityEndTime = 0.05f;
+    const std::string name = "velocity grid HJWENO5 " + voxelLabel(voxelSize) + " t=0.05";
     {
         const tools::DiscreteField<Vec3SGrid> field(*velocity);
-        advectRow(context, "LevelSetAdvection DiscreteField", name, *sphere, field, math::HJWENO5_BIAS);
+        advectRow(context, "LevelSetAdvection DiscreteField", name, *sphere, field,
+            math::HJWENO5_BIAS, velocityEndTime);
     }
 #ifdef BENCH_HAS_NEIGHBOR_ACCESSOR
     {
         using Field = tools::DiscreteField<Vec3SGrid, tools::BoxSampler,
             tree::NeighborAccessor<const Vec3SGrid::TreeType>>;
         const Field field(*velocity);
-        advectRow(context, "DiscreteField NeighborAccessor", name, *sphere, field, math::HJWENO5_BIAS);
+        advectRow(context, "DiscreteField NeighborAccessor", name, *sphere, field,
+            math::HJWENO5_BIAS, velocityEndTime);
     }
 #endif
 }
@@ -195,26 +203,26 @@ void
 runLevelSetFilter(Context& context)
 {
     using FilterT = tools::LevelSetFilter<FloatGrid>;
-    struct Entry { std::string name; int width; std::function<void(FilterT&)> apply; };
+    struct Entry { std::string name; int width; std::function<void(FilterT&)> apply; float coarsen; };
     const std::vector<Entry> entries = {
-        {"meanCurvature", 0, [](FilterT& filter) { filter.meanCurvature(); }},
-        {"laplacian", 0, [](FilterT& filter) { filter.laplacian(); }},
-        {"fillet", 0, [](FilterT& filter) { filter.fillet(); }},
-        {"gaussian 1", 1, [](FilterT& filter) { filter.gaussian(1); }},
-        {"mean 1", 1, [](FilterT& filter) { filter.mean(1); }},
-        {"mean 3", 3, [](FilterT& filter) { filter.mean(3); }},
-        {"mean 9", 9, [](FilterT& filter) { filter.mean(9); }},
-        {"median 1", 1, [](FilterT& filter) { filter.median(1); }},
-        {"median 9", 9, [](FilterT& filter) { filter.median(9); }},
-        {"median 12", 12, [](FilterT& filter) { filter.median(12); }},
-        {"offset", 0, [](FilterT& filter) { filter.offset(0.001f); }}};
+        {"meanCurvature", 0, [](FilterT& filter) { filter.meanCurvature(); }, 1.0f},
+        {"laplacian", 0, [](FilterT& filter) { filter.laplacian(); }, 1.0f},
+        {"fillet", 0, [](FilterT& filter) { filter.fillet(); }, 1.0f},
+        {"gaussian 1", 1, [](FilterT& filter) { filter.gaussian(1); }, 1.0f},
+        {"mean 1", 1, [](FilterT& filter) { filter.mean(1); }, 1.0f},
+        {"mean 3", 3, [](FilterT& filter) { filter.mean(3); }, 1.0f},
+        {"mean 9", 9, [](FilterT& filter) { filter.mean(9); }, 2.0f},
+        {"median 1", 1, [](FilterT& filter) { filter.median(1); }, 1.0f},
+        {"median 9", 9, [](FilterT& filter) { filter.median(9); }, 4.0f},
+        {"median 12", 12, [](FilterT& filter) { filter.median(12); }, 8.0f},
+        {"offset", 0, [](FilterT& filter) { filter.offset(0.001f); }, 1.0f}};
 
     // The wide filters read hundreds to thousands of voxels each, so they run on a grid
-    // that is four times coarser.
+    // that is coarser. The widest one is eight times coarser.
     std::map<int, FloatGrid::Ptr> spheres;
     const std::string tool = "LevelSetFilter";
     for (const Entry& entry : entries) {
-        const float voxelSize = context.options().voxelSize * (entry.width >= 9 ? 4.0f : 1.0f);
+        const float voxelSize = context.options().voxelSize * entry.coarsen;
         const std::string name = entry.name + " " + voxelLabel(voxelSize);
         if (!context.wanted(tool, name)) continue;
         context.progress(tool, name);

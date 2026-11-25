@@ -25,6 +25,8 @@ set(SOURCE_FILES
   Sampling.cc
   Meshing.cc
   Accessor.cc
+  Tiles.cc
+  Scale.cc
   Summary.cc)
 add_executable(vdb_bench ${SOURCE_FILES})
 target_link_libraries(vdb_bench ${OPENVDB_BINARIES_DEPENDENT_LIBS})

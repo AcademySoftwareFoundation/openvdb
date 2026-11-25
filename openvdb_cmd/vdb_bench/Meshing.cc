@@ -19,7 +19,9 @@ namespace bench {
 namespace {
 
 // Meshing a fine grid is slow, so these rows use a coarser voxel size than the rest
-const float kMeshVoxelSize = 1.0f / 512.0f;
+const float kMeshVoxelSize = 1.0f / 1024.0f;
+// The cost of meshToVolume grows faster with the resolution
+const float kMeshToVolumeVoxelSize = 1.0f / 512.0f;
 
 void
 addMesher(Digest& digest, const tools::VolumeToMesh& mesher)
@@ -114,7 +116,7 @@ append(IndexMesh& mesh, const FloatGrid& grid, const math::Transform& target, co
 void
 runMeshToVolume(Context& context)
 {
-    const float voxelSize = kMeshVoxelSize;
+    const float voxelSize = kMeshToVolumeVoxelSize;
     const std::string label = voxelLabel(voxelSize);
     const math::Transform::Ptr transform = math::Transform::createLinearTransform(voxelSize);
 

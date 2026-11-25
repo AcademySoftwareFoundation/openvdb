@@ -43,7 +43,8 @@ makeTransforms(const FloatGrid& sphere)
 void
 runOperators(Context& context)
 {
-    const float voxelSize = context.options().voxelSize;
+    // Twice as fine as the default, so that a row is not a few milliseconds
+    const float voxelSize = 0.5f * context.options().voxelSize;
     FloatGrid::Ptr sphere = makeSphere<FloatGrid>(voxelSize);
     Vec3SGrid::Ptr field = makeRadialField(*sphere);
 

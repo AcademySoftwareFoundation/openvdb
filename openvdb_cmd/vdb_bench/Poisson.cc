@@ -105,7 +105,7 @@ runPoisson(Context& context)
 
     {
         const std::string toolSolve = "poisson::solve";
-        const std::string name = "box 128 30 iterations";
+        const std::string name = "box 128 10 iterations";
         if (context.wanted(toolSolve, name)) {
             context.progress(toolSolve, name);
             FloatTree::Ptr solution;
@@ -115,7 +115,7 @@ runPoisson(Context& context)
                 [&](int&) {
                     // A fixed number of iterations, so that the work does not depend on rounding
                     math::pcg::State state = math::pcg::terminationDefaults<float>();
-                    state.iterations = 30;
+                    state.iterations = 10;
                     state.relativeError = 0.0;
                     state.absoluteError = 0.0;
                     solution = tools::poisson::solve(box->tree(), state);
