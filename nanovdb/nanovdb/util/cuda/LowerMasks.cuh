@@ -22,10 +22,12 @@
     offsetTiles(tileBase).
 
     Claiming rows needs labeled coalesced groups, __nanosleep and independent thread scheduling, so a
-    kernel that writes through SparseLowerMasks requires compute capability 7.0 or newer.
-    TopologyBuilder::allocateLowerMasks throws on an older device, and for older targets the claim
-    compiles to a trap, so builds that also target them still compile. DenseLowerMasks, and so the
-    deprecated dense path, has no such requirement.
+    kernel that writes through SparseLowerMasks must be compiled for compute capability 7.0 or
+    newer. For older targets the claim compiles to a trap, so builds that also target them still
+    compile, and TopologyBuilder::allocateLowerMasks throws unless the image the driver loads for
+    the current device targets 7.0 or newer. That image decides, not the device: PTX for an older
+    target that the driver JIT-compiles for a newer device still traps. DenseLowerMasks, and so
+    the deprecated dense path, has no such requirement.
 
     \warning The header file contains cuda device code so be sure
              to only include it in .cu files (or other .cuh files)
@@ -52,6 +54,11 @@ namespace nanovdb::util::morphology::cuda {
 
 /// @brief Lowest compute capability (major version) whose kernels can claim SparseLowerMasks rows
 static constexpr int SparseLowerMasksMinMajor = 7;
+
+/// @brief Empty kernel whose cudaFuncAttributes::ptxVersion is the virtual architecture of the
+///        image the driver loads for this translation unit on the current device
+template <int = 0>
+__global__ void lowerMasksProbeKernel() {}
 
 /// @brief Upper-mask words per processed tile
 static constexpr uint32_t UpperMaskWords = Mask<5>::WORD_COUNT;
@@ -149,7 +156,7 @@ struct SparseLowerMasks : LowerMasksWrites<SparseLowerMasks>
         }
         return r < capacity ? pool + r : nullptr;
 #else
-        __trap();// TopologyBuilder::allocateLowerMasks refuses these devices, so this never runs
+        __trap();// TopologyBuilder::allocateLowerMasks refuses these images, so this never runs
         return nullptr;
 #endif
     }
