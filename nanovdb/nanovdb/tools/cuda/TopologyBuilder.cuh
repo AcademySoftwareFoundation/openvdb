@@ -260,7 +260,8 @@ public:
     ///        capped at util::morphology::cuda::MaxLowerRows. A bound the functors exceed makes
     ///        waitForNodeCounts (and so getBuffer) throw.
     /// @throw std::logic_error before uploadProcessedRoot
-    /// @throw std::runtime_error on a device below compute capability 7.0
+    /// @throw std::runtime_error unless the kernels loaded for the current device target
+    ///        compute capability 7.0 or newer
     template <typename LaunchT>
     void buildInternalMasks(cudaStream_t stream, uint64_t maxRows, LaunchT &&launch)
     {
@@ -274,7 +275,8 @@ public:
     ///        as in buildInternalMasks, for callers that launch the functors themselves with
     ///        deviceUpperMasks() and lowerMasks()
     /// @throw std::logic_error before uploadProcessedRoot
-    /// @throw std::runtime_error on a device below compute capability 7.0
+    /// @throw std::runtime_error unless the kernels loaded for the current device target
+    ///        compute capability 7.0 or newer
     void allocateLowerMasks(cudaStream_t stream, uint64_t maxRows);
 
     /// @brief The view of the lower masks allocateLowerMasks reserved
@@ -509,14 +511,14 @@ private:
         if (mMode == LowerMaskMode::None)
             throw std::logic_error(std::string("TopologyBuilder::") + caller + " requires buildInternalMasks, allocateLowerMasks or allocateInternalMaskBuffers first");
     }
-    /// @brief Sparse lower masks claim rows with compute capability 7.0 features (see LowerMasks.cuh)
-    static void requireClaimCapableDevice()
+    /// @brief Sparse lower masks claim rows with compute capability 7.0 features, so the image
+    ///        loaded for the current device must target 7.0 or newer (see LowerMasks.cuh)
+    static void requireClaimCapableImage()
     {
-        int device = 0, major = 0;
-        cudaCheck(cudaGetDevice(&device));
-        cudaCheck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-        if (major < util::morphology::cuda::SparseLowerMasksMinMajor)
-            throw std::runtime_error("TopologyBuilder::buildInternalMasks, and so the CUDA topology tools, require compute capability 7.0 or newer");
+        cudaFuncAttributes attr;
+        cudaCheck(cudaFuncGetAttributes(&attr, util::morphology::cuda::lowerMasksProbeKernel<>));
+        if (attr.ptxVersion < util::morphology::cuda::SparseLowerMasksMinMajor * 10)
+            throw std::runtime_error("TopologyBuilder::buildInternalMasks, and so the CUDA topology tools, require kernels compiled for compute capability 7.0 or newer");
     }
     /// @brief Both mask allocators run after uploadProcessedRoot, which fixes the tile count they size from
     void requireRootsUploaded(const char *allocator) const
@@ -764,7 +766,7 @@ template<typename BuildT, typename ResourceT>
 void TopologyBuilder<BuildT, ResourceT>::allocateLowerMasks(cudaStream_t stream, uint64_t maxRows)
 {
     requireRootsUploaded("allocateLowerMasks");
-    requireClaimCapableDevice();
+    requireClaimCapableImage();
     mMode = LowerMaskMode::Sparse;
     releaseMasks(stream);
     const uint64_t slots = uint64_t(mTileTotal) * Mask<5>::SIZE;
