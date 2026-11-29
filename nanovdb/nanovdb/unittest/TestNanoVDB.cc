@@ -10611,6 +10611,13 @@ TEST_F(TestNanoVDB, DilationBox_LeafMasks)
               nanovdb::CoordBBox(Coord(-1), Coord(8)));
     EXPECT_TRUE(DilationBox(Coord(1), Coord(2)).dilate(nanovdb::CoordBBox()).empty());// no overflow on the empty sentinels
     EXPECT_TRUE(DilationBox(Coord(1), Coord(0)).dilate(nanovdb::CoordBBox(Coord(0), Coord(7))).empty());
+    {// a target out of reach gets no voxels, even when the shifts toward it overflow int32
+        nanovdb::Mask<3> full(true), got(true);
+        EXPECT_FALSE(DilationBox(Coord(0, 0, INT32_MIN), Coord(0, 0, INT32_MIN)).dilateLeafMask(full, Coord(0, 0, 1), got));
+        EXPECT_TRUE(got.isOff());
+        EXPECT_FALSE(DilationBox(Coord(0, 0, INT32_MAX), Coord(0, 0, INT32_MAX)).dilateLeafMask(full, Coord(0, 0, -1), got));
+        EXPECT_TRUE(got.isOff());
+    }
 
     std::mt19937 rng(7);
     auto floorDiv8 = [](int v) { return v >= 0 ? v / 8 : -((-v + 7) / 8); };

@@ -76,7 +76,10 @@ __device__ inline Coord boxDilationTarget(const Coord &origin, const Coord &leaf
 {
     constexpr int dim = int(NanoLeaf<BuildT>::DIM);
     static_assert(dim == DilationBox::LeafDim, "DilationBox numbers targets in leaf-node widths");
-    return origin.offsetBy(leafOffset[0] * dim, leafOffset[1] * dim, leafOffset[2] * dim);
+
+    // In 64 bits: dim * leafOffset can overflow int32 even when the target origin fits
+    const auto target = [&](int a) { return Coord::ValueType(int64_t(origin[a]) + int64_t(dim) * leafOffset[a]); };
+    return Coord(target(0), target(1), target(2));
 }
 
 template<class BuildT, tools::morphology::NearestNeighbors nnType>

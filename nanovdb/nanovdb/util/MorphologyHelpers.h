@@ -147,12 +147,18 @@ struct DilationBox
         return bbox.empty() || this->empty() ? CoordBBox() : CoordBBox(bbox.min() + lo, bbox.max() + hi);
     }
 
-    /// @brief Number of target leaves the dilation of one source leaf can reach; 0 if empty()
+    /// @brief Number of target leaves the dilation of one source leaf can reach; 0 if empty().
+    ///        The count must fit in 64 bits, as it does for any box narrower than 2^24 voxels
+    ///        along every axis.
     __hostdev__ uint64_t leafOffsetCount() const
     {
         if (this->empty()) return 0;
         uint64_t n = 1;
-        for (int a = 0; a < 3; ++a) n *= axisCount(a);
+        for (int a = 0; a < 3; ++a) {
+            const uint64_t c = axisCount(a);
+            NANOVDB_ASSERT(n <= ~uint64_t(0) / c);
+            n *= c;
+        }
         return n;
     }
 
@@ -231,6 +237,11 @@ private:
     __hostdev__ void shiftRange(int a, const Coord &d, int &sLo, int &sHi) const
     {
         const int64_t first = int64_t(lo[a]) - int64_t(LeafDim) * d[a], last = int64_t(hi[a]) - int64_t(LeafDim) * d[a];
+        if (first > LeafDim - 1 || last < 1 - LeafDim) {// out of reach, and first or last may not fit in int
+            sLo = 1;
+            sHi = 0;
+            return;
+        }
         sLo = int(first < 1 - LeafDim ? 1 - LeafDim : first);
         sHi = int(last > LeafDim - 1 ? LeafDim - 1 : last);
     }
