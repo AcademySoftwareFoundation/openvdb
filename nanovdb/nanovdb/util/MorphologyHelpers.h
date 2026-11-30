@@ -30,7 +30,7 @@ namespace morphology {
 template<int di, int dj, int dk>
 struct NearestNeighborBitMask {
     static_assert( (di>=-1) && (di<=1) && (dj>=-1) && (dj<=1) && (dk>=-1) && (dk<=1) );
-    static constexpr uint32_t value = 1u << (di+1)*9+(dj+1)*3+dk+1;
+    static constexpr uint32_t value = 1u << ((di+1)*9+(dj+1)*3+dk+1);
 };
 
 template<tools::morphology::NearestNeighbors nnType>
