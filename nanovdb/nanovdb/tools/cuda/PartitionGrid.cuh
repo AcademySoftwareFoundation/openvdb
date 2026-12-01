@@ -337,8 +337,7 @@ private:
     // The label that splits [lo, hi) in two, by voxel count.
     uint32_t pivotLabel(uint32_t lo, uint32_t hi) const;
 
-    // One split of d_grid at pivot, into two grids: the first holds the voxels with a label below pivot, the second
-    // the rest.
+    // Splits d_grid at pivot into two grids: the first holds the voxels with a label below pivot, the second the rest.
     template<typename LabelT, typename BufferT>
     std::array<GridHandle<BufferT>, 2> splitAt(const LabelT* d_srcLabels, const GridT* d_grid, uint32_t pivot,
                                                const BufferT& pool);
@@ -506,7 +505,7 @@ namespace partition::detail {
 ///        the pivot. One warp per leaf, lane i testing voxels i, i + 32, ..., so that a warp reads the labels of 32
 ///        consecutive voxels at once.
 template <typename BuildT, typename LabelT>
-struct LabelBelowPivotFunctor
+struct SelectionMaskFunctor
 {
     // Intended to be called via nanovdb::util::cuda::lambdaKernel, with one warp (32 threads) per leaf: the thread
     // count is a multiple of 32, so warps past the last leaf exit whole, and the full-mask ballot below is safe
@@ -547,14 +546,15 @@ std::array<GridHandle<BufferT>, 2>
 PartitionGrid<BuildT, ResourceT>::splitAt(const LabelT* d_srcLabels, const GridT* d_grid, uint32_t pivot,
                                           const BufferT& pool)
 {
+    // Select the voxels with a label below pivot, one mask per leaf, and let PartitionGridBinary split on that mask
     const uint32_t leafCount = util::cuda::DeviceGridTraits<BuildT>::getTreeData(d_grid, mStream).mNodeCount[0];
     BufT<Mask<3>> d_leafMasks(mStream, this->ref(), leafCount, nanovdb::cuda::noInit);
     if (leafCount) {
-        using MaskFunctorT = partition::detail::LabelBelowPivotFunctor<BuildT, LabelT>;
+        using SelectionMaskFunctorT = partition::detail::SelectionMaskFunctor<BuildT, LabelT>;
         static constexpr unsigned int threadsPerBlock = 128;
         const size_t threadCount = size_t(leafCount) * 32; // one warp per leaf
         util::cuda::lambdaKernel<<<util::cuda::blocksPerGrid(threadCount, threadsPerBlock), threadsPerBlock, 0, mStream>>>(
-            threadCount, MaskFunctorT(), d_grid, mDeviceSrcGrid, d_srcLabels, pivot, d_leafMasks.data());
+            threadCount, SelectionMaskFunctorT(), d_grid, mDeviceSrcGrid, d_srcLabels, pivot, d_leafMasks.data());
         cudaCheckError();
     }
     return PartitionGridBinary<BuildT, ResourceT>(d_grid, d_leafMasks.data(), mStream, *mResource).getHandles(pool);
