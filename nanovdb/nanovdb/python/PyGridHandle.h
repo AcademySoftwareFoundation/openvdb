@@ -13,32 +13,114 @@
 
 #include <vector>
 
+#include <string>
+
 namespace nb = nanobind;
 
 namespace pynanovdb {
 
-// Polymorphic host-side `handle.grid(n)`: dispatch on gridType(n) to the
-// matching NanoGrid<BuildT> subclass bound in Python. Returns None when the
-// BuildT is not bound (see BuildTypes.def). The returned object is parented
-// to the handle so the handle is kept alive at least as long as the grid.
-template<typename BufferT>
-struct PyHostGridOp
+// Polymorphic `handle.grid(n)` and `handle.deviceGrid(n)`: dispatch on
+// gridType(n) to the matching NanoGrid<BuildT> subclass bound in Python.
+// Returns None when n is out of range, the BuildT is not bound (see
+// BuildTypes.def), or the handle holds no copy of the grid on that side. The
+// returned object is parented to the handle so the handle is kept alive at
+// least as long as the grid. HandleT is a GridHandle or the Python
+// DeviceGridHandle.
+template<typename HandleT, bool OnDevice = false>
+struct PyGridOp
 {
     template<typename BuildT>
-    static nb::object known(nb::handle py_handle, nanovdb::GridHandle<BufferT>& handle, uint32_t n)
+    static nb::object known(nb::handle py_handle, HandleT& handle, uint32_t n)
     {
-        auto* grid = handle.template grid<BuildT>(n);
+        nanovdb::NanoGrid<BuildT>* grid = nullptr;
+        if constexpr (OnDevice) {
+            grid = handle.template deviceGrid<BuildT>(n);
+        } else {
+            grid = handle.template grid<BuildT>(n);
+        }
         return grid ? nb::cast(grid, nb::rv_policy::reference, py_handle) : nb::none();
     }
-    static nb::object unknown(nb::handle, nanovdb::GridHandle<BufferT>&, uint32_t) { return nb::none(); }
+    static nb::object unknown(nb::handle, HandleT&, uint32_t) { return nb::none(); }
 };
 
-template<typename BufferT>
-inline nb::object pyHostGrid(nb::handle py_handle, uint32_t n)
+template<typename HandleT, bool OnDevice = false>
+inline nb::object pyGrid(nb::handle py_handle, uint32_t n)
 {
-    auto& handle = nb::cast<nanovdb::GridHandle<BufferT>&>(py_handle);
+    auto& handle = nb::cast<HandleT&>(py_handle);
     if (n >= handle.gridCount()) return nb::none();
-    return callPyBuildT<PyHostGridOp<BufferT>>(handle.gridType(n), py_handle, handle, n);
+    return callPyBuildT<PyGridOp<HandleT, OnDevice>>(handle.gridType(n), py_handle, handle, n);
+}
+
+// Methods shared by GridHandle and DeviceGridHandle: emptiness, metadata and
+// the sequence protocol over the typed grids.
+template<typename HandleT> void defineGridHandleCommon(nb::class_<HandleT>& cls)
+{
+    cls.def("reset", &HandleT::reset,
+            "Drop the underlying buffer; the handle becomes empty.")
+        .def("size", &HandleT::bufferSize,
+            "Total byte size of the buffer backing this handle (sum of "
+            "every grid plus any internal padding).")
+        .def("empty", &HandleT::empty,
+            "True iff the handle owns no buffer.")
+        .def("isEmpty", &HandleT::empty,
+            "Same as empty(). The C++ GridHandle::isEmpty() is deprecated "
+            "in favor of empty(); the Python name is kept.")
+        .def(
+            "__bool__",
+            [](const HandleT& handle) { return !handle.empty(); },
+            nb::is_operator(),
+            "True iff the handle owns a non-empty buffer (`not empty()`).")
+        .def("grid", &pyGrid<HandleT>, nb::arg("n") = 0,
+             nb::keep_alive<0, 1>(),
+             "Return the n-th grid as a typed Grid subclass selected by "
+             "gridType(n), or None if the BuildT is not bound in Python. "
+             "The returned grid keeps this handle alive.")
+        .def("__len__", &HandleT::gridCount,
+            "Number of grids stored in this handle (same as gridCount()).")
+        .def(
+            "__getitem__",
+            [](nb::handle py_handle, Py_ssize_t i) {
+                auto& handle = nb::cast<HandleT&>(py_handle);
+                const Py_ssize_t count = static_cast<Py_ssize_t>(handle.gridCount());
+                if (i < 0) i += count;
+                if (i < 0 || i >= count)
+                    throw nb::index_error("GridHandle index out of range [-gridCount(), gridCount()).");
+                return pyGrid<HandleT>(py_handle, static_cast<uint32_t>(i));
+            },
+            nb::arg("i"),
+            nb::keep_alive<0, 1>(),
+            "handle[i] -> the i-th grid as a typed Grid subclass (same "
+            "dispatch as grid(n)); negative indices count from the end. "
+            "Raises IndexError when out of range, which also makes handles "
+            "iterable via the sequence protocol (`for grid in handle`). "
+            "Grids whose BuildT is not bound in Python are returned as "
+            "None, matching grid(n).")
+        .def("isPadded", &HandleT::isPadded,
+            "True iff this handle's buffer is aligned past the natural "
+            "GridData alignment (used by the I/O code path).")
+        .def("gridCount", &HandleT::gridCount,
+            "Number of grids stored in this handle.")
+        .def(
+            "gridSize",
+            [](const HandleT& handle, uint32_t n) {
+                // GridHandle::gridSize(n) indexes its metadata unchecked.
+                if (n >= handle.gridCount())
+                    throw nb::index_error("gridSize: grid index out of range [0, gridCount()).");
+                return handle.gridSize(n);
+            },
+            nb::arg("n") = 0,
+            "Byte size of the n-th grid (without padding).")
+        .def(
+            "gridType",
+            [](const HandleT& handle, uint32_t n) {
+                // GridHandle::gridType(n) indexes its metadata unchecked.
+                if (n >= handle.gridCount())
+                    throw nb::index_error("gridType: grid index out of range [0, gridCount()).");
+                return handle.gridType(n);
+            },
+            nb::arg("n") = 0,
+            "GridType enumerator of the n-th grid (e.g. GridType.Float). "
+            "Cheap to query — does not require materializing the grid.");
 }
 
 // Free functions splitGrids / mergeGrids exposed at module scope. Templated
@@ -84,86 +166,20 @@ template<typename BufferT> void defineGridHandleUtilities(nb::module_& m)
 
 template<typename BufferT> nb::class_<nanovdb::GridHandle<BufferT>> defineGridHandle(nb::module_& m, const char* name)
 {
-    return nb::class_<nanovdb::GridHandle<BufferT>>(m, name,
+    nb::class_<nanovdb::GridHandle<BufferT>> cls(m, name,
             "Owns a buffer holding one or more serialized NanoVDB grids. "
             "Construct via nanovdb.tools.create* factories or nanovdb.io.readGrid(s); "
-            "access individual grids via handle.grid(n), handle[i], or iteration.")
-        .def(nb::init<>(),
+            "access individual grids via handle.grid(n), handle[i], or iteration.");
+    cls.def(nb::init<>(),
             "Construct an empty handle. Use the nanovdb.tools.create* "
-            "factories or nanovdb.io.readGrid(s) instead in normal use.")
-        .def("reset", &nanovdb::GridHandle<BufferT>::reset,
-            "Drop the underlying buffer; the handle becomes empty.")
-        .def("size", &nanovdb::GridHandle<BufferT>::bufferSize,
-            "Total byte size of the buffer backing this handle (sum of "
-            "every grid plus any internal padding).")
-        .def("isEmpty", &nanovdb::GridHandle<BufferT>::isEmpty,
-            "True iff the handle owns no buffer.")
-        .def("empty", &nanovdb::GridHandle<BufferT>::empty,
-            "Same as isEmpty(). Retained for parity with the C++ "
-            "GridHandle::empty() member.")
-        .def(
-            "__bool__",
-            [](const nanovdb::GridHandle<BufferT>& handle) { return !handle.empty(); },
-            nb::is_operator(),
-            "True iff the handle owns a non-empty buffer (`not isEmpty()`).")
+            "factories or nanovdb.io.readGrid(s) instead in normal use.");
+    defineGridHandleCommon(cls);
+    return cls
         .def("copy",
              [](const nanovdb::GridHandle<BufferT>& handle) {
                  return handle.template copy<BufferT>();
              },
              "Return a deep copy of this GridHandle backed by a freshly-allocated buffer.")
-        .def("grid", &pyHostGrid<BufferT>, nb::arg("n") = 0,
-             nb::keep_alive<0, 1>(),
-             "Return the n-th grid as a typed Grid subclass selected by "
-             "gridType(n), or None if the BuildT is not bound in Python. "
-             "The returned grid keeps this handle alive.")
-        .def("__len__", &nanovdb::GridHandle<BufferT>::gridCount,
-            "Number of grids stored in this handle (same as gridCount()).")
-        .def(
-            "__getitem__",
-            [](nb::handle py_handle, Py_ssize_t i) {
-                auto& handle = nb::cast<nanovdb::GridHandle<BufferT>&>(py_handle);
-                const Py_ssize_t count = static_cast<Py_ssize_t>(handle.gridCount());
-                if (i < 0) i += count;
-                if (i < 0 || i >= count)
-                    throw nb::index_error("GridHandle index out of range [-gridCount(), gridCount()).");
-                return pyHostGrid<BufferT>(py_handle, static_cast<uint32_t>(i));
-            },
-            nb::arg("i"),
-            nb::keep_alive<0, 1>(),
-            "handle[i] -> the i-th grid as a typed Grid subclass (same "
-            "dispatch as grid(n)); negative indices count from the end. "
-            "Raises IndexError when out of range, which also makes handles "
-            "iterable via the sequence protocol (`for grid in handle`). "
-            "Grids whose BuildT is not bound in Python are returned as "
-            "None, matching grid(n).")
-        .def("isPadded", &nanovdb::GridHandle<BufferT>::isPadded,
-            "True iff this handle's buffer is aligned past the natural "
-            "GridData alignment (used by the I/O code path).")
-        .def("gridCount", &nanovdb::GridHandle<BufferT>::gridCount,
-            "Number of grids stored in this handle.")
-        .def(
-            "gridSize",
-            [](const nanovdb::GridHandle<BufferT>& handle, uint32_t n) {
-                // GridHandle::gridSize(n) indexes mMetaData[n] unchecked, so an
-                // out-of-range n (including any n on an empty handle) is UB.
-                if (n >= handle.gridCount())
-                    throw nb::index_error("gridSize: grid index out of range [0, gridCount()).");
-                return handle.gridSize(n);
-            },
-            nb::arg("n") = 0,
-            "Byte size of the n-th grid (without padding).")
-        .def(
-            "gridType",
-            [](const nanovdb::GridHandle<BufferT>& handle, uint32_t n) {
-                // GridHandle::gridType(n) indexes mMetaData[n] unchecked, so an
-                // out-of-range n (including any n on an empty handle) is UB.
-                if (n >= handle.gridCount())
-                    throw nb::index_error("gridType: grid index out of range [0, gridCount()).");
-                return handle.gridType(n);
-            },
-            nb::arg("n") = 0,
-            "GridType enumerator of the n-th grid (e.g. GridType.Float). "
-            "Cheap to query — does not require materializing the grid.")
         .def(
             "gridData",
             [](nanovdb::GridHandle<BufferT>& handle, uint32_t n) {

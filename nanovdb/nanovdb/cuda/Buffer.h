@@ -48,7 +48,7 @@ struct StreamHolder<true> { cudaStream_t mStream = 0; };
 /// @tparam R memory resource, either stream-ordered (AsyncResource concept,
 ///         see is_async_resource) or synchronous (Resource concept, see
 ///         is_resource). When @c R provides both interfaces the stream-ordered
-///         one is used.
+///         one is used. The resource must provide operator==.
 /// @details With a stream-ordered resource the Buffer retains the stream of
 ///          the most recent allocation (or the one supplied via set_stream)
 ///          and orders its deallocation on that stream. Buffer is move-only.
@@ -69,6 +69,10 @@ class Buffer : private detail::StreamHolder<is_async_resource<R>::value>
 {
     static_assert(is_async_resource<R>::value || is_resource<R>::value,
                   "Buffer requires R to model the AsyncResource or the Resource concept");
+    static_assert(is_equality_comparable_resource<R>::value,
+                  "a memory resource needs operator==: add friend bool operator==(const R&, const R&), true when memory "
+                  "allocated through one may be deallocated through the other (always, for a stateless resource), "
+                  "and operator!= for cuda::mr under C++17");
     static_assert(std::is_trivially_copyable<T>::value,
                   "Buffer requires a trivially copyable T: elements are copied bytewise and never constructed or destroyed");
 
@@ -220,13 +224,13 @@ public:
     ///        @c stream, which becomes the retained stream: the prefix copy is
     ///        the old block's last use, so that is the stream its free must be
     ///        ordered on.
-    /// @param count number of elements
     /// @param stream cuda stream the reallocation is ordered on
+    /// @param count number of elements
     /// @warning The caller is responsible for ordering @c stream after any
     ///          in-flight work on the previously retained stream that uses the
     ///          buffer's memory.
     template<typename S = R, std::enable_if_t<is_async_resource<S>::value, int> = 0>
-    void resize(size_t count, cudaStream_t stream)
+    void resize(cudaStream_t stream, size_t count)
     {
         if (count != mSize) {
             // No member is mutated until every throwing operation has
@@ -310,11 +314,6 @@ public:
         mSize = 0;
     }
 
-    /// @brief Frees the buffer memory (if any) and resets to the empty state.
-    /// @deprecated Use destroy(): the handles now dispatch to it directly.
-    [[deprecated("Use cuda::Buffer::destroy instead")]]
-    void clear() { this->destroy(); }
-
     /// @brief Frees the buffer memory (if any) on @c stream and resets to the
     ///        empty state. @c stream becomes the retained stream.
     /// @param stream cuda stream the deallocation is ordered on
@@ -342,13 +341,14 @@ public:
 
 private:
     /// @brief Returns @c count * sizeof(T), throwing std::runtime_error if the
-    ///        byte size would overflow size_t instead of silently wrapping into
-    ///        a tiny allocation.
+    ///        byte size would exceed PTRDIFF_MAX, which also rejects a byte size
+    ///        that would overflow size_t and a negative count converted to
+    ///        size_t.
     /// @param count number of elements
     static size_t checkedBytes(size_t count)
     {
-        if (count > std::numeric_limits<size_t>::max() / sizeof(T))
-            throw std::runtime_error("nanovdb::cuda::Buffer: element count overflows the byte size");
+        if (count > size_t(std::numeric_limits<std::ptrdiff_t>::max()) / sizeof(T))
+            throw std::runtime_error("nanovdb::cuda::Buffer: element count exceeds the maximum buffer size");
         return count * sizeof(T);
     }
 
@@ -430,11 +430,6 @@ public:
         mData = nullptr;
         mSize = 0;
     }
-
-    /// @brief Detaches the view.
-    /// @deprecated Use destroy(): the handles now dispatch to it directly.
-    [[deprecated("Use cuda::BufferView::destroy instead")]]
-    void clear() { this->destroy(); }
 }; // BufferView<T> class
 
 } // namespace cuda
@@ -460,7 +455,6 @@ struct BufferTraits;
 template<typename T, typename R>
 struct BufferTraits<cuda::Buffer<T, R>>
 {
-    static constexpr bool hasDeviceDual   = false;
     // Device-resident storage; the byte-addressed requirement is enforced by
     // the single-space GridHandle constructor, so trait queries stay
     // answerable for any element type.

@@ -19,12 +19,6 @@ message(STATUS "--------- Configuring NanoVDB Unit Test ------------")
 message(STATUS "----------------------------------------------------")
 
 ###############################################################################
-# TODO: Benchmark should probably not require gtest.
-if(NOT TARGET GTest::GTest)
-  message(WARNING " - GTest required to build unittests. Skipping.")
-  return()
-endif()
-
 # -----------------------------------------------------------------------------
 # workaround for win32 bug when nvcc "--keep" is used.
 if(WIN32 AND NANOVDB_CUDA_KEEP_PTX)
@@ -40,10 +34,57 @@ if (MSVC)
 endif()
 
 # -----------------------------------------------------------------------------
+# Compiles each installed C++ header, except any that calls
+# NANOVDB_DEPRECATED_HEADER(...) to forward to its replacement,
+# as the first include of its own CUDA translation unit, so a header that does
+# not compile on its own under nvcc (a missing or cyclic include) fails the
+# build. The C headers are skipped, and tools/NanoToOpenVDB.h needs OpenVDB.
+
+if(NANOVDB_USE_CUDA)
+  set(NANOVDB_HEADER_CHECK_SKIP CNanoVDB.h PNanoVDB.h math/CSampleFromVoxels.h)
+  if(NOT NANOVDB_USE_OPENVDB)
+    list(APPEND NANOVDB_HEADER_CHECK_SKIP tools/NanoToOpenVDB.h)
+  endif()
+  set(NANOVDB_HEADER_CHECK_SOURCES)
+  foreach(header ${NANOVDB_INCLUDE_FILES} ${NANOVDB_INCLUDE_IO_FILES} ${NANOVDB_INCLUDE_MATH_FILES}
+                 ${NANOVDB_INCLUDE_TOOLS_FILES} ${NANOVDB_INCLUDE_UTIL_FILES} ${NANOVDB_INCLUDE_CUDA_FILES}
+                 ${NANOVDB_INCLUDE_TOOLS_CUDA_FILES} ${NANOVDB_INCLUDE_UTIL_CUDA_FILES})
+    if(header IN_LIST NANOVDB_HEADER_CHECK_SKIP)
+      continue()
+    endif()
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../${header}" deprecated REGEX "^NANOVDB_DEPRECATED_HEADER\\(")
+    if(deprecated)
+      continue()
+    endif()
+    string(MAKE_C_IDENTIFIER "${header}" name)
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/header_check/${name}.cu")
+    file(CONFIGURE OUTPUT "${source}" CONTENT "#include <nanovdb/${header}>\n")
+    list(APPEND NANOVDB_HEADER_CHECK_SOURCES "${source}")
+  endforeach()
+  add_library(nanovdb_cuda_header_check OBJECT ${NANOVDB_HEADER_CHECK_SOURCES})
+  target_link_libraries(nanovdb_cuda_header_check PRIVATE nanovdb)
+endif()
+
+# TODO: Benchmark should probably not require gtest.
+if(NOT TARGET GTest::GTest)
+  message(WARNING " - GTest required to build unittests. Skipping.")
+  return()
+endif()
+
+# -----------------------------------------------------------------------------
 
 add_executable(nanovdb_test_nanovdb "TestNanoVDB.cc")
 target_link_libraries(nanovdb_test_nanovdb PRIVATE nanovdb GTest::GTest GTest::Main)
+# Layout tests use offsetof on compressed leaf types that are not standard-layout.
+target_compile_options(nanovdb_test_nanovdb PRIVATE
+  "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-Wno-invalid-offsetof>")
 add_test(nanovdb_unit_test nanovdb_test_nanovdb)
+
+if(NANOVDB_USE_BLOSC)
+  add_executable(nanovdb_test_blosc "TestBlosc.cc")
+  target_link_libraries(nanovdb_test_blosc PRIVATE nanovdb GTest::GTest GTest::Main)
+  add_test(nanovdb_blosc_unit_test nanovdb_test_blosc)
+endif()
 
 # -----------------------------------------------------------------------------
 

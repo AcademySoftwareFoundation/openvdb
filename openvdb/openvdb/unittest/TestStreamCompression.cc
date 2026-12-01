@@ -8,37 +8,15 @@
 
 #include <gtest/gtest.h>
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
-#ifdef __clang__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-macros"
-#endif
-// Boost.Interprocess uses a header-only portion of Boost.DateTime
-#define BOOST_DATE_TIME_NO_LIB
-#ifdef __clang__
-#pragma GCC diagnostic pop
-#endif
-#include <boost/interprocess/file_mapping.hpp>
-#include <boost/interprocess/mapped_region.hpp>
-#include <boost/iostreams/device/array.hpp>
-#include <boost/iostreams/stream.hpp>
-
-#ifdef _WIN32
-#include <boost/interprocess/detail/os_file_functions.hpp> // open_existing_file(), close_file()
-#include <windows.h>
-#else
-#include <sys/types.h> // for struct stat
-#include <sys/stat.h> // for stat()
-#include <unistd.h> // for unlink()
-#endif
-#endif // OPENVDB_USE_DELAYED_LOADING
-
 #include <atomic>
+#include <cstring> // for std::memcmp()
 #include <fstream>
 #include <numeric> // for std::iota()
 
-#ifdef OPENVDB_USE_BLOSC
-#include <blosc.h>
+#include <openvdb_blosc.h>
+
+#ifdef _WIN32
+#include <windows.h>
 #endif
 
 using namespace openvdb;
@@ -56,12 +34,7 @@ public:
 
 TEST_F(TestStreamCompression, testBlosc)
 {
-    // ensure that the library and unit tests are both built with or without Blosc enabled
-#ifdef OPENVDB_USE_BLOSC
     EXPECT_TRUE(bloscCanCompress());
-#else
-    EXPECT_TRUE(!bloscCanCompress());
-#endif
 
     const int count = 256;
 
@@ -82,7 +55,6 @@ TEST_F(TestStreamCompression, testBlosc)
         std::unique_ptr<char[]> compressedBuffer = bloscCompress(
             reinterpret_cast<char*>(uncompressedBuffer.get()), uncompressedBytes, compressedBytes);
 
-#ifdef OPENVDB_USE_BLOSC
         EXPECT_TRUE(compressedBytes < uncompressedBytes);
         EXPECT_TRUE(compressedBuffer);
         EXPECT_EQ(testCompressedBytes, compressedBytes);
@@ -101,23 +73,12 @@ TEST_F(TestStreamCompression, testBlosc)
             bloscDecompress(compressedBuffer.get(), 1), openvdb::RuntimeError);
 
         EXPECT_TRUE(newUncompressedBuffer);
-#else
-        EXPECT_TRUE(!compressedBuffer);
-        EXPECT_EQ(testCompressedBytes, size_t(0));
 
-        // uncompressedSize
-
-        EXPECT_THROW(bloscUncompressedSize(compressedBuffer.get()), openvdb::RuntimeError);
-
-        // decompress
-
-        std::unique_ptr<char[]> newUncompressedBuffer;
-        EXPECT_THROW(
-            newUncompressedBuffer = bloscDecompress(compressedBuffer.get(), uncompressedBytes),
+        // bitshuffle is not supported, so a header with the bitshuffle flag
+        // (0x04 in the flags byte) must be rejected
+        compressedBuffer.get()[2] |= 0x04;
+        EXPECT_THROW(bloscDecompress(compressedBuffer.get(), uncompressedBytes),
             openvdb::RuntimeError);
-
-        EXPECT_TRUE(!newUncompressedBuffer);
-#endif
     }
 
     { // one value (below minimum bytes)
@@ -141,7 +102,6 @@ TEST_F(TestStreamCompression, testBlosc)
             std::unique_ptr<char[]> newTest(new char[paddedCount]);
             for (int i = 0; i < paddedCount; i++)  newTest.get()[i] = char(0);
 
-#ifdef OPENVDB_USE_BLOSC
             size_t compressedBytes;
             std::unique_ptr<char[]> compressedBuffer = bloscCompress(
                 newTest.get(), paddedCount, compressedBytes);
@@ -155,7 +115,7 @@ TEST_F(TestStreamCompression, testBlosc)
             EXPECT_EQ(compressedSizeBytes, compressedBytes);
 
             // no compression performed due to buffer being too small
-            if (paddedCount <= BLOSC_MINIMUM_BYTES) {
+            if (paddedCount <= OPENVDB_BLOSC_MINIMUM_BYTES) {
                 EXPECT_TRUE(!compressedBuffer);
             }
             else {
@@ -172,7 +132,6 @@ TEST_F(TestStreamCompression, testBlosc)
                     EXPECT_EQ((uncompressedBuffer.get())[i], newTest[i]);
                 }
             }
-#endif
         }
     }
 
@@ -200,7 +159,6 @@ TEST_F(TestStreamCompression, testBlosc)
 
         // decompress
 
-#ifdef OPENVDB_USE_BLOSC
         std::unique_ptr<char[]> compressedBuffer = bloscCompress(
             reinterpret_cast<char*>(&smallBuffer[0]), count * sizeof(int), testCompressedBytes);
 
@@ -213,7 +171,6 @@ TEST_F(TestStreamCompression, testBlosc)
         EXPECT_THROW(bloscDecompress(
             reinterpret_cast<char*>(compressedBuffer.get()), count * sizeof(int) + 1),
             openvdb::RuntimeError);
-#endif
     }
 
     { // uncompressible buffer
@@ -311,10 +268,6 @@ TestStreamCompression::testPagedStreams()
         size_t compressedSize = compression::bloscCompressedSize(
             reinterpret_cast<const char*>(&values[0]), values.size());
 
-#ifndef OPENVDB_USE_BLOSC
-        compressedSize = values.size();
-#endif
-
         EXPECT_EQ(ostr.tellp(), std::streampos(compressedSize));
 
         ostream.write(reinterpret_cast<const char*>(&values[0]), values.size());
@@ -345,21 +298,12 @@ TestStreamCompression::testPagedStreams()
         ostreamSizeOnly.write(reinterpret_cast<const char*>(&values[0]), values.size());
         ostreamSizeOnly.flush();
 
-#ifdef OPENVDB_USE_BLOSC
         // two integers - compressed size and uncompressed size
         EXPECT_EQ(ss.tellp(), std::streampos(sizeof(int)*2));
-#else
-        // one integer - uncompressed size
-        EXPECT_EQ(ss.tellp(), std::streampos(sizeof(int)));
-#endif
 
         PagedOutputStream ostream(ss);
         ostream.write(reinterpret_cast<const char*>(&values[0]), values.size());
         ostream.flush();
-
-#ifndef OPENVDB_USE_BLOSC
-        EXPECT_EQ(ss.tellp(), std::streampos(PageSize+sizeof(int)));
-#endif
 
         // read
 
@@ -370,19 +314,10 @@ TestStreamCompression::testPagedStreams()
 
         PageHandle::Ptr handle = istream.createHandle(values.size());
 
-#ifdef OPENVDB_USE_BLOSC
         // two integers - compressed size and uncompressed size
         EXPECT_EQ(ss.tellg(), std::streampos(sizeof(int)*2));
-#else
-        // one integer - uncompressed size
-        EXPECT_EQ(ss.tellg(), std::streampos(sizeof(int)));
-#endif
 
         istream.read(handle, values.size(), false);
-
-#ifndef OPENVDB_USE_BLOSC
-        EXPECT_EQ(ss.tellg(), std::streampos(PageSize+sizeof(int)));
-#endif
 
         std::unique_ptr<uint8_t[]> newValues(reinterpret_cast<uint8_t*>(handle->read().release()));
 
@@ -440,11 +375,7 @@ TestStreamCompression::testPagedStreams()
             }
             ostreamSizeOnly.flush();
 
-#ifdef OPENVDB_USE_BLOSC
             int pages = static_cast<int>(fileout.tellp() / (sizeof(int)*2));
-#else
-            int pages = static_cast<int>(fileout.tellp() / (sizeof(int)));
-#endif
 
             EXPECT_EQ(pages, 10);
 
@@ -462,106 +393,82 @@ TestStreamCompression::testPagedStreams()
             }
 
             ostream.flush();
-
-#ifndef OPENVDB_USE_BLOSC
-            EXPECT_EQ(fileout.tellp(), std::streampos(values.size()+sizeof(int)*pages));
-#endif
-
-
-#ifdef OPENVDB_USE_DELAYED_LOADING
-            auto mappedFile = TestMappedFile::create(filename);
-
-            // read
-            std::ifstream filein(filename.c_str(), std::ios_base::in | std::ios_base::binary);
-            io::setStreamMetadataPtr(filein, streamMetadata);
-            io::setMappedFilePtr(filein, mappedFile);
-
-            EXPECT_EQ(filein.tellg(), std::streampos(0));
-
-            PagedInputStream istreamSizeOnly(filein);
-            istreamSizeOnly.setSizeOnly(true);
-
-            std::vector<PageHandle::Ptr> handles;
-
-            for (size_t i = 0; i < values.size(); i += increment) {
-                if (size_t(i+increment) > values.size()) {
-                    handles.push_back(istreamSizeOnly.createHandle(values.size() - i));
-                }
-                else {
-                    handles.push_back(istreamSizeOnly.createHandle(increment));
-                }
-            }
-
-#ifdef OPENVDB_USE_BLOSC
-            // two integers - compressed size and uncompressed size
-            EXPECT_EQ(filein.tellg(), std::streampos(pages*sizeof(int)*2));
-#else
-            // one integer - uncompressed size
-            EXPECT_EQ(filein.tellg(), std::streampos(pages*sizeof(int)));
-#endif
-
-            PagedInputStream istream(filein);
-
-            int pageHandle = 0;
-
-            for (size_t i = 0; i < values.size(); i += increment) {
-                if (size_t(i+increment) > values.size()) {
-                    istream.read(handles[pageHandle++], values.size() - i);
-                }
-                else {
-                    istream.read(handles[pageHandle++], increment);
-                }
-            }
-
-            // first three handles live in the same page
-
-            Page& page0 = handles[0]->page();
-            Page& page1 = handles[1]->page();
-            Page& page2 = handles[2]->page();
-            Page& page3 = handles[3]->page();
-
-            EXPECT_TRUE(page0.isOutOfCore());
-            EXPECT_TRUE(page1.isOutOfCore());
-            EXPECT_TRUE(page2.isOutOfCore());
-            EXPECT_TRUE(page3.isOutOfCore());
-
-            handles[0]->read();
-
-            // store the Page shared_ptr
-
-            Page::Ptr page = handles[0]->mPage;
-
-            // verify use count is four (one plus three handles)
-
-            EXPECT_EQ(page.use_count(), long(4));
-
-            // on reading from the first handle, all pages referenced
-            // in the first three handles are in-core
-
-            EXPECT_TRUE(!page0.isOutOfCore());
-            EXPECT_TRUE(!page1.isOutOfCore());
-            EXPECT_TRUE(!page2.isOutOfCore());
-            EXPECT_TRUE(page3.isOutOfCore());
-
-            handles[1]->read();
-
-            EXPECT_TRUE(handles[0]->mPage);
-
-            handles[2]->read();
-
-            handles.erase(handles.begin());
-            handles.erase(handles.begin());
-            handles.erase(handles.begin());
-
-            // after all three handles have been read,
-            // page should have just one use count (itself)
-
-            EXPECT_EQ(page.use_count(), long(1));
-
-#endif // OPENVDB_USE_DELAYED_LOADING
         }
         std::remove(filename.c_str());
     }
 }
 
 TEST_F(TestStreamCompression, testPagedStreams) { testPagedStreams(); }
+
+
+TEST_F(TestStreamCompression, testPagedStreamsInvalid)
+{
+    // a 1024-byte compressible payload
+    std::vector<uint8_t> values(1024);
+    for (size_t i = 0; i < values.size(); ++i)  values[i] = uint8_t(i % 16);
+
+    size_t compressedBytes = 0;
+    std::unique_ptr<char[]> compressedBuffer = bloscCompress(
+        reinterpret_cast<const char*>(values.data()), values.size(), compressedBytes);
+    ASSERT_TRUE(compressedBuffer);
+    ASSERT_TRUE(compressedBytes > 0);
+
+    // write a page header followed by the compressed payload
+    auto writePage = [&](int headerCompressedBytes, int headerUncompressedBytes) {
+        std::ostringstream ostr(std::ios_base::binary);
+        ostr.write(reinterpret_cast<const char*>(&headerCompressedBytes), sizeof(int));
+        ostr.write(reinterpret_cast<const char*>(&headerUncompressedBytes), sizeof(int));
+        ostr.write(compressedBuffer.get(), compressedBytes);
+        return ostr.str();
+    };
+
+    // read a single handle of handleBytes from the page
+    auto readPage = [&](const std::string& data, std::streamsize handleBytes) {
+        std::istringstream istr(data, std::ios_base::binary);
+        PagedInputStream sizeStream(istr);
+        sizeStream.setSizeOnly(true);
+        PageHandle::Ptr handle = sizeStream.createHandle(handleBytes);
+        PagedInputStream dataStream(istr);
+        dataStream.read(handle, handleBytes, false);
+        return handle->read();
+    };
+
+    const int valueBytes = int(values.size());
+
+    { // valid page
+        const std::string data = writePage(int(compressedBytes), valueBytes);
+        std::unique_ptr<char[]> buffer;
+        EXPECT_NO_THROW(buffer = readPage(data, valueBytes));
+        ASSERT_TRUE(buffer);
+        EXPECT_EQ(0, std::memcmp(buffer.get(), values.data(), values.size()));
+    }
+
+    { // handle larger than the page
+        const std::string data = writePage(int(compressedBytes), valueBytes);
+        EXPECT_THROW(readPage(data, 16384), IoError);
+    }
+
+    { // page header advertises more uncompressed bytes than the payload decodes to
+        const std::string data = writePage(int(compressedBytes), 1 << 20);
+        EXPECT_THROW(readPage(data, 16384), RuntimeError);
+    }
+
+    { // zero or negative sizes in the page header
+        std::string data = writePage(0, valueBytes);
+        EXPECT_THROW(readPage(data, valueBytes), IoError);
+        data = writePage(int(compressedBytes), 0);
+        EXPECT_THROW(readPage(data, valueBytes), IoError);
+        data = writePage(int(compressedBytes), -1);
+        EXPECT_THROW(readPage(data, valueBytes), IoError);
+    }
+
+    { // page header advertises fewer compressed bytes than the blosc header reports
+        const std::string data = writePage(OPENVDB_BLOSC_MIN_HEADER_LENGTH, valueBytes);
+        EXPECT_THROW(readPage(data, valueBytes), IoError);
+    }
+
+    { // compressed page smaller than a blosc header
+        const std::string data = writePage(4, valueBytes);
+        EXPECT_THROW(readPage(data, valueBytes), IoError);
+    }
+}

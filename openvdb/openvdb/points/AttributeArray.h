@@ -15,7 +15,7 @@
 #include <openvdb/util/Name.h>
 #include <openvdb/util/logging.h>
 #include <openvdb/util/Assert.h>
-#include <openvdb/io/io.h> // MappedFile
+#include <openvdb/io/io.h>
 #include <openvdb/io/Compression.h> // COMPRESS_BLOSC
 
 #include "IndexIterator.h"
@@ -130,7 +130,7 @@ public:
 
     template <typename ValueType, typename CodecType> friend class AttributeHandle;
 
-    AttributeArray(): mPageHandle() { mOutOfCore = 0; }
+    AttributeArray(): mPageHandle() { }
     virtual ~AttributeArray()
     {
         // if this AttributeArray has been partially read, zero the compressed bytes,
@@ -189,11 +189,10 @@ public:
     /// Return the number of bytes of memory used by this attribute.
     virtual size_t memUsage() const = 0;
 
-    /// Return the number of bytes of memory used by this attribute array once it
-    /// has been deserialized (this may be different to memUsage() if delay-loading
-    /// is in use). Note that this method does NOT consider the fact that a
-    /// uniform attribute could be expanded and only deals with delay-loading.
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+    OPENVDB_DEPRECATED_MESSAGE("Use memUsage() instead. This method is deprecated and will be removed. Delayed loading is no longer supported.")
     virtual size_t memUsageIfLoaded() const = 0;
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     /// Create a new attribute array of the given (registered) type, length and stride.
     /// @details If @a lock is non-null, the AttributeArray registry mutex
@@ -311,15 +310,20 @@ public:
 
     /// Read attribute buffers from a paged stream.
     virtual void readPagedBuffers(compression::PagedInputStream&) = 0;
+    /// Skip attribute buffers in a paged stream without reading or
+    /// allocating any data.
+    void skipPagedBuffers(compression::PagedInputStream&);
     /// Write attribute buffers to a paged stream.
     /// @param outputTransient if true, write out transient attributes
     virtual void writePagedBuffers(compression::PagedOutputStream&, bool outputTransient) const = 0;
 
-    /// Ensures all data is in-core
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+    OPENVDB_DEPRECATED_MESSAGE("This method is deprecated and will be removed. Delayed loading is no longer supported.")
     virtual void loadData() const = 0;
 
-    /// Return @c true if all data has been loaded
+    OPENVDB_DEPRECATED_MESSAGE("This method is deprecated and will be removed. Delayed loading is no longer supported.")
     virtual bool isDataLoaded() const = 0;
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     /// Check the compressed bytes and flags. If they are equal, perform a deeper
     /// comparison check necessary on the inherited types (TypedAttributeArray)
@@ -366,10 +370,12 @@ protected:
     mutable tbb::spin_mutex mMutex;
     uint8_t mFlags = 0;
     uint8_t mUsePagedRead = 0;
-    std::atomic<Index32> mOutOfCore; // interpreted as bool
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+    std::atomic<Index32> mOutOfCore{0}; // interpreted as bool
+#endif
     /// used for out-of-core, paged reading
     union {
-        compression::PageHandle::Ptr mPageHandle;
+        std::unique_ptr<compression::PageHandle> mPageHandle;
         size_t mCompressedBytes;
     };
 }; // class AttributeArray
@@ -611,11 +617,10 @@ public:
     /// Return the number of bytes of memory used by this attribute.
     size_t memUsage() const override;
 
-    /// Return the number of bytes of memory used by this attribute array once it
-    /// has been deserialized (this may be different to memUsage() if delay-loading
-    /// is in use). Note that this method does NOT consider the fact that a
-    /// uniform attribute could be expanded and only deals with delay-loading.
-    size_t memUsageIfLoaded() const override;
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+    OPENVDB_DEPRECATED_MESSAGE("Use memUsage() instead. This method is deprecated and will be removed. Delayed loading is no longer supported.")
+    size_t memUsageIfLoaded() const override { return memUsage(); }
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     /// Return the value at index @a n (assumes in-core)
     ValueType getUnsafe(Index n) const;
@@ -696,14 +701,13 @@ public:
     /// @param outputTransient if true, write out transient attributes
     void writePagedBuffers(compression::PagedOutputStream& os, bool outputTransient) const override;
 
-    /// Return @c true if this buffer's values have not yet been read from disk.
-    inline bool isOutOfCore() const;
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+    OPENVDB_DEPRECATED_MESSAGE("This method is deprecated and will be removed. Delayed loading is no longer supported.")
+    void loadData() const override { }
 
-    /// Ensures all data is in-core
-    void loadData() const override;
-
-    /// Return @c true if all data has been loaded
-    bool isDataLoaded() const override;
+    OPENVDB_DEPRECATED_MESSAGE("Always returns true. This method is deprecated and will be removed. Delayed loading is no longer supported.")
+    bool isDataLoaded() const override { return true; }
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     /// Return the raw data buffer
     inline const StorageType* constData() const { return this->data(); }
@@ -716,17 +720,12 @@ protected:
     inline const StorageType* data() const { OPENVDB_ASSERT(validData()); return mData.get(); }
 
     /// Verify that data is not out-of-core or in a partially-read state
-    inline bool validData() const { return !(isOutOfCore() || (flags() & PARTIALREAD)); }
+    inline bool validData() const { return !((flags() & PARTIALREAD)); }
 
 private:
     friend class ::TestAttributeArray;
 
     TypedAttributeArray(const TypedAttributeArray&, const tbb::spin_mutex::scoped_lock&);
-
-    /// Load data from memory-mapped file.
-    inline void doLoad() const;
-    /// Load data from memory-mapped file (unsafe as this function is not protected by a mutex).
-    inline void doLoadUnsafe() const;
 
     /// Toggle out-of-core state
     inline void setOutOfCore(const bool);
@@ -962,8 +961,6 @@ void AttributeArray::doCopyValues(const AttributeArray& sourceArray, const IterT
 {
     // ensure both arrays have float-float or integer-integer value types
     OPENVDB_ASSERT(sourceArray.valueTypeIsFloatingPoint() == this->valueTypeIsFloatingPoint());
-    // ensure both arrays have been loaded from disk (if delay-loaded)
-    OPENVDB_ASSERT(sourceArray.isDataLoaded() && this->isDataLoaded());
     // ensure storage size * stride matches on both arrays
     OPENVDB_ASSERT(this->storageTypeSize()*this->stride() ==
         sourceArray.storageTypeSize()*sourceArray.stride());
@@ -1023,10 +1020,6 @@ void AttributeArray::copyValues(const AttributeArray& sourceArray, const IterT& 
     if (bytes != this->storageTypeSize()) {
         OPENVDB_THROW(TypeError, "Cannot copy array data due to mis-match in storage type sizes.");
     }
-
-    // ensure both arrays have been loaded from disk
-    sourceArray.loadData();
-    this->loadData();
 
     // if the target array is uniform, expand it first
     this->expand();
@@ -1206,8 +1199,6 @@ template<typename ValueType_, typename Codec_>
 size_t
 TypedAttributeArray<ValueType_, Codec_>::arrayMemUsage() const
 {
-    if (this->isOutOfCore())        return 0;
-
     return (mIsUniform ? 1 : this->dataSize()) * sizeof(StorageType);
 }
 
@@ -1232,11 +1223,6 @@ template<typename ValueType_, typename Codec_>
 void
 TypedAttributeArray<ValueType_, Codec_>::deallocate()
 {
-    // detach from file if delay-loaded
-    if (this->isOutOfCore()) {
-        this->setOutOfCore(false);
-        this->mPageHandle.reset();
-    }
     if (mData)      mData.reset();
 }
 
@@ -1305,14 +1291,6 @@ TypedAttributeArray<ValueType_, Codec_>::memUsage() const
 
 
 template<typename ValueType_, typename Codec_>
-size_t
-TypedAttributeArray<ValueType_, Codec_>::memUsageIfLoaded() const
-{
-    return sizeof(*this) + (mIsUniform ? 1 : this->dataSize()) * sizeof(StorageType);
-}
-
-
-template<typename ValueType_, typename Codec_>
 typename TypedAttributeArray<ValueType_, Codec_>::ValueType
 TypedAttributeArray<ValueType_, Codec_>::getUnsafe(Index n) const
 {
@@ -1329,7 +1307,6 @@ typename TypedAttributeArray<ValueType_, Codec_>::ValueType
 TypedAttributeArray<ValueType_, Codec_>::get(Index n) const
 {
     if (n >= this->dataSize())           OPENVDB_THROW(IndexError, "Out-of-range access.");
-    if (this->isOutOfCore())            this->doLoad();
 
     return this->getUnsafe(n);
 }
@@ -1366,7 +1343,6 @@ void
 TypedAttributeArray<ValueType_, Codec_>::setUnsafe(Index n, const ValueType& val)
 {
     OPENVDB_ASSERT(n < this->dataSize());
-    OPENVDB_ASSERT(!this->isOutOfCore());
     OPENVDB_ASSERT(!this->isUniform());
 
     // this unsafe method assumes the data is not uniform, however if it is, this redirects the index
@@ -1381,7 +1357,6 @@ void
 TypedAttributeArray<ValueType_, Codec_>::set(Index n, const ValueType& val)
 {
     if (n >= this->dataSize())           OPENVDB_THROW(IndexError, "Out-of-range access.");
-    if (this->isOutOfCore())            this->doLoad();
     if (this->isUniform())              this->expand();
 
     this->setUnsafe(n, val);
@@ -1486,12 +1461,6 @@ template<typename ValueType_, typename Codec_>
 void
 TypedAttributeArray<ValueType_, Codec_>::fill(const ValueType& value)
 {
-    if (this->isOutOfCore()) {
-        tbb::spin_mutex::scoped_lock lock(mMutex);
-        this->deallocate();
-        this->allocate();
-    }
-
     const Index size = mIsUniform ? 1 : this->dataSize();
     for (Index i = 0; i < size; ++i)  {
         Codec::encode(value, this->data()[i]);
@@ -1504,54 +1473,6 @@ void
 TypedAttributeArray<ValueType_, Codec_>::fill(AttributeArray* array, const ValueType& value)
 {
     static_cast<TypedAttributeArray<ValueType, Codec>*>(array)->fill(value);
-}
-
-
-template<typename ValueType_, typename Codec_>
-bool
-TypedAttributeArray<ValueType_, Codec_>::isOutOfCore() const
-{
-    return mOutOfCore;
-}
-
-
-template<typename ValueType_, typename Codec_>
-void
-TypedAttributeArray<ValueType_, Codec_>::setOutOfCore(const bool b)
-{
-    mOutOfCore = b;
-}
-
-
-template<typename ValueType_, typename Codec_>
-void
-TypedAttributeArray<ValueType_, Codec_>::doLoad() const
-{
-    if (!(this->isOutOfCore()))     return;
-
-    TypedAttributeArray<ValueType_, Codec_>* self =
-        const_cast<TypedAttributeArray<ValueType_, Codec_>*>(this);
-
-    // This lock will be contended at most once, after which this buffer
-    // will no longer be out-of-core.
-    tbb::spin_mutex::scoped_lock lock(self->mMutex);
-    this->doLoadUnsafe();
-}
-
-
-template<typename ValueType_, typename Codec_>
-void
-TypedAttributeArray<ValueType_, Codec_>::loadData() const
-{
-    this->doLoad();
-}
-
-
-template<typename ValueType_, typename Codec_>
-bool
-TypedAttributeArray<ValueType_, Codec_>::isDataLoaded() const
-{
-    return !this->isOutOfCore();
 }
 
 
@@ -1572,6 +1493,9 @@ TypedAttributeArray<ValueType_, Codec_>::readMetadata(std::istream& is)
 
     Index64 bytes = Index64(0);
     is.read(reinterpret_cast<char*>(&bytes), sizeof(Index64));
+    if (bytes < /*flags*/sizeof(Int16) + /*size*/sizeof(Index)) {
+        OPENVDB_THROW(IoError, "Invalid attribute array byte count for VDB file format.");
+    }
     bytes = bytes - /*flags*/sizeof(Int16) - /*size*/sizeof(Index);
 
     uint8_t flags = uint8_t(0);
@@ -1612,6 +1536,21 @@ TypedAttributeArray<ValueType_, Codec_>::readMetadata(std::istream& is)
     else {
         mStrideOrTotalSize = 1;
     }
+
+    // size and stride come from the file, so reject values that make dataSize()
+    // overflow or be smaller than size(), as point indices are checked against size()
+    if (mSize == 0) {
+        OPENVDB_THROW(IoError, "Invalid attribute array size for VDB file format.");
+    }
+    if (this->hasConstantStride()) {
+        if (mStrideOrTotalSize == 0 ||
+            Index64(mSize) * Index64(mStrideOrTotalSize) > Index64(std::numeric_limits<Index>::max())) {
+            OPENVDB_THROW(IoError, "Invalid attribute array stride for VDB file format.");
+        }
+    }
+    else if (mStrideOrTotalSize < mSize) {
+        OPENVDB_THROW(IoError, "Invalid attribute array total size for VDB file format.");
+    }
 }
 
 
@@ -1624,14 +1563,21 @@ TypedAttributeArray<ValueType_, Codec_>::readBuffers(std::istream& is)
         OPENVDB_THROW(IoError, "Cannot read paged AttributeArray buffers.");
     }
 
-    tbb::spin_mutex::scoped_lock lock(mMutex);
-
     this->deallocate();
 
     uint8_t bloscCompressed(0);
     if (!mIsUniform)    is.read(reinterpret_cast<char*>(&bloscCompressed), sizeof(uint8_t));
 
     OPENVDB_ASSERT(mFlags & PARTIALREAD);
+
+    // the byte count and the element count are independent fields in the file,
+    // so check that uncompressed data holds every element
+    // (the blosc path checks the decompressed size instead)
+    if (bloscCompressed != uint8_t(1) && mCompressedBytes < this->arrayMemUsage()) {
+        OPENVDB_THROW(IoError, "Attribute array data is smaller than the array size.");
+    }
+
+    const size_t bytesRead = mCompressedBytes;
     std::unique_ptr<char[]> buffer(new char[mCompressedBytes]);
     is.read(buffer.get(), mCompressedBytes);
     mCompressedBytes = 0;
@@ -1643,6 +1589,7 @@ TypedAttributeArray<ValueType_, Codec_>::readBuffers(std::istream& is)
 
         // decompress buffer
 
+        compression::bloscValidateCompressedBytes(buffer.get(), bytesRead);
         const size_t inBytes = this->dataSize() * sizeof(StorageType);
         std::unique_ptr<char[]> newBuffer = compression::bloscDecompress(buffer.get(), inBytes);
         if (newBuffer)  buffer.reset(newBuffer.release());
@@ -1663,15 +1610,12 @@ TypedAttributeArray<ValueType_, Codec_>::readPagedBuffers(compression::PagedInpu
         return;
     }
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
-    // If this array is being read from a memory-mapped file, delay loading of its data
-    // until the data is actually accessed.
-    io::MappedFile::Ptr mappedFile = io::getMappedFilePtr(is.getInputStream());
-    const bool delayLoad = (mappedFile.get() != nullptr);
-#endif
-
     if (is.sizeOnly())
     {
+        // the paged buffer becomes the array data, so it must hold every element
+        if (mCompressedBytes < this->arrayMemUsage()) {
+            OPENVDB_THROW(IoError, "Attribute array data is smaller than the array size.");
+        }
         size_t compressedBytes(mCompressedBytes);
         mCompressedBytes = 0; // if not set to zero, mPageHandle will attempt to destroy invalid memory
         mFlags = static_cast<uint8_t>(mFlags & ~PARTIALREAD); // mark data read as having completed
@@ -1682,26 +1626,55 @@ TypedAttributeArray<ValueType_, Codec_>::readPagedBuffers(compression::PagedInpu
 
     OPENVDB_ASSERT(mPageHandle);
 
-    tbb::spin_mutex::scoped_lock lock(mMutex);
-
     this->deallocate();
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
-    this->setOutOfCore(delayLoad);
-    is.read(mPageHandle, std::streamsize(mPageHandle->size()), delayLoad);
-#else
     is.read(mPageHandle, std::streamsize(mPageHandle->size()), false);
-#endif // OPENVDB_USE_DELAYED_LOADING
+    std::unique_ptr<char[]> buffer = mPageHandle->read();
+    mData.reset(reinterpret_cast<StorageType*>(buffer.release()));
+    mPageHandle.reset();
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
-    if (!delayLoad) {
-#endif
-        std::unique_ptr<char[]> buffer = mPageHandle->read();
-        mData.reset(reinterpret_cast<StorageType*>(buffer.release()));
-        mPageHandle.reset();
-#ifdef OPENVDB_USE_DELAYED_LOADING
+    // clear page state
+
+    mUsePagedRead = 0;
+}
+
+
+inline void
+AttributeArray::skipPagedBuffers(compression::PagedInputStream& is)
+{
+    if (!mUsePagedRead) {
+        if (!is.sizeOnly()) {
+            // for non-paged data, seek past the raw data in the stream
+            std::istream& inputStream = is.getInputStream();
+            uint8_t bloscCompressed(0);
+            if (!mIsUniform)    inputStream.read(reinterpret_cast<char*>(&bloscCompressed), sizeof(uint8_t));
+            auto meta = io::getStreamMetadataPtr(inputStream);
+            if (meta && meta->seekable()) {
+                inputStream.seekg(mCompressedBytes, std::ios_base::cur);
+            } else {
+                std::vector<char> tempData(mCompressedBytes);
+                inputStream.read(tempData.data(), mCompressedBytes);
+            }
+            mCompressedBytes = 0;
+            mFlags = static_cast<uint8_t>(mFlags & ~PARTIALREAD);
+        }
+        return;
     }
-#endif
+
+    if (is.sizeOnly())
+    {
+        size_t compressedBytes(mCompressedBytes);
+        mCompressedBytes = 0;
+        mFlags = static_cast<uint8_t>(mFlags & ~PARTIALREAD);
+        OPENVDB_ASSERT(!mPageHandle);
+        mPageHandle = is.createHandle(compressedBytes);
+        return;
+    }
+
+    OPENVDB_ASSERT(mPageHandle);
+
+    is.skip(mPageHandle, std::streamsize(mPageHandle->size()));
+    mPageHandle.reset();
 
     // clear page state
 
@@ -1743,9 +1716,6 @@ TypedAttributeArray<ValueType_, Codec_>::writeMetadata(std::ostream& os, bool ou
     bool strideOfOne(this->stride() == 1);
 
     bool bloscCompression = io::getDataCompression(os) & io::COMPRESS_BLOSC;
-
-    // any compressed data needs to be loaded if out-of-core
-    if (bloscCompression)    this->doLoad();
 
     size_t compressedBytes = 0;
 
@@ -1795,8 +1765,6 @@ TypedAttributeArray<ValueType_, Codec_>::writeBuffers(std::ostream& os, bool out
         OPENVDB_THROW(IoError, "Cannot write out a partially-read AttributeArray.");
     }
 
-    this->doLoad();
-
     if (this->isUniform()) {
         os.write(reinterpret_cast<const char*>(this->data()), sizeof(StorageType));
     }
@@ -1833,7 +1801,7 @@ TypedAttributeArray<ValueType_, Codec_>::writePagedBuffers(compression::PagedOut
 {
     if (!outputTransient && this->isTransient())    return;
 
-    // paged compression only available when Blosc is enabled
+    // paged compression only applies when Blosc compression is requested
     bool bloscCompression = io::getDataCompression(os.getOutputStream()) & io::COMPRESS_BLOSC;
     if (!bloscCompression) {
         if (!os.sizeOnly())   this->writeBuffers(os.getOutputStream(), outputTransient);
@@ -1844,34 +1812,7 @@ TypedAttributeArray<ValueType_, Codec_>::writePagedBuffers(compression::PagedOut
         OPENVDB_THROW(IoError, "Cannot write out a partially-read AttributeArray.");
     }
 
-    this->doLoad();
-
     os.write(reinterpret_cast<const char*>(this->data()), this->arrayMemUsage());
-}
-
-
-template<typename ValueType_, typename Codec_>
-void
-TypedAttributeArray<ValueType_, Codec_>::doLoadUnsafe() const
-{
-    if (!(this->isOutOfCore())) return;
-
-    // this function expects the mutex to already be locked
-
-    auto* self = const_cast<TypedAttributeArray<ValueType_, Codec_>*>(this);
-
-    OPENVDB_ASSERT(self->mPageHandle);
-    OPENVDB_ASSERT(!(self->mFlags & PARTIALREAD));
-
-    std::unique_ptr<char[]> buffer = self->mPageHandle->read();
-
-    self->mData.reset(reinterpret_cast<StorageType*>(buffer.release()));
-
-    self->mPageHandle.reset();
-
-    // clear all write and out-of-core flags
-
-    self->mOutOfCore = false;
 }
 
 
@@ -1900,9 +1841,6 @@ TypedAttributeArray<ValueType_, Codec_>::isEqual(const AttributeArray& other) co
        this->mStrideOrTotalSize != otherT->mStrideOrTotalSize ||
        this->mIsUniform != otherT->mIsUniform ||
        this->attributeType() != this->attributeType()) return false;
-
-    this->doLoad();
-    otherT->doLoad();
 
     const StorageType *target = this->data(), *source = otherT->data();
     if (!target && !source) return true;
@@ -1994,10 +1932,6 @@ AttributeHandle<ValueType, CodecType>::AttributeHandle(const AttributeArray& arr
     if (!this->compatibleType<std::is_same<CodecType, UnknownCodec>::value>()) {
         OPENVDB_THROW(TypeError, "Cannot bind handle due to incompatible type of AttributeArray.");
     }
-
-    // load data if delay-loaded
-
-    mArray->loadData();
 
     // bind getter and setter methods
 

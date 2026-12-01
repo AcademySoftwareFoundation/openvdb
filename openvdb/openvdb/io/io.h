@@ -14,8 +14,6 @@
 #include <memory>
 #include <string>
 
-class TestMappedFile;
-
 namespace openvdb {
 OPENVDB_USE_VERSION_NAMESPACE
 namespace OPENVDB_VERSION_NAME {
@@ -73,11 +71,13 @@ public:
     bool countingPasses() const;
     void setCountingPasses(bool);
 
+    /// @brief Return @c true if readTopology() should allocate and zero-fill
+    /// leaf buffers after loading the tree structure (topology-only read mode).
+    bool allocateLeafBuffers() const;
+    void setAllocateLeafBuffers(bool);
+
     uint32_t pass() const;
     void setPass(uint32_t);
-
-    uint64_t leaf() const;
-    void setLeaf(uint64_t);
 
     //@{
     /// @brief Return a (reference to a) copy of the metadata of the grid
@@ -119,9 +119,9 @@ std::ostream& operator<<(std::ostream&, const StreamMetadata::AuxDataMap&);
 ////////////////////////////////////////
 
 
-/// @brief Leaf nodes that require multi-pass I/O must inherit from this struct.
-/// @sa Grid::hasMultiPassIO()
-struct MultiPass {};
+/// @brief Tag for multi-pass I/O. Only points::PointDataLeafNode may inherit from this.
+/// @sa Grid::hasMultiPassIO(), points::IsPointDataLeafNode
+struct PointDataGridMultiPass {};
 
 
 ////////////////////////////////////////
@@ -129,50 +129,7 @@ struct MultiPass {};
 
 class File;
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
 
-/// @brief Handle to control the lifetime of a memory-mapped .vdb file
-class OPENVDB_API MappedFile
-{
-public:
-    using Ptr = SharedPtr<MappedFile>;
-
-    ~MappedFile();
-    MappedFile(const MappedFile&) = delete; // not copyable
-    MappedFile& operator=(const MappedFile&) = delete;
-
-    /// Return the filename of the mapped file.
-    std::string filename() const;
-
-    /// @brief Return a new stream buffer for the mapped file.
-    /// @details Typical usage is
-    /// @code
-    /// openvdb::io::MappedFile::Ptr mappedFile = ...;
-    /// auto buf = mappedFile->createBuffer();
-    /// std::istream istrm{buf.get()};
-    /// // Read from istrm...
-    /// @endcode
-    /// The buffer must persist as long as the stream is open.
-    SharedPtr<std::streambuf> createBuffer() const;
-
-    using Notifier = std::function<void(std::string /*filename*/)>;
-    /// @brief Register a function that will be called with this file's name
-    /// when the file is unmapped.
-    void setNotifier(const Notifier&);
-    /// Deregister the notifier.
-    void clearNotifier();
-
-private:
-    friend class File;
-    friend class ::TestMappedFile;
-
-    explicit MappedFile(const std::string& filename, bool autoDelete = false);
-
-    class Impl;
-    std::unique_ptr<Impl> mImpl;
-}; // class MappedFile
-
-#endif // OPENVDB_USE_DELAYED_LOADING
 
 ////////////////////////////////////////
 
@@ -249,16 +206,6 @@ OPENVDB_API bool getWriteGridStatsMetadata(std::ios_base&);
 /// and store them as grid metadata when writing to the given stream.
 OPENVDB_API void setWriteGridStatsMetadata(std::ios_base&, bool writeGridStats);
 
-#ifdef OPENVDB_USE_DELAYED_LOADING
-/// @brief Return a shared pointer to the memory-mapped file with which the given stream
-/// is associated, or a null pointer if the stream is not associated with a memory-mapped file.
-OPENVDB_API SharedPtr<MappedFile> getMappedFilePtr(std::ios_base&);
-/// @brief Associate the given stream with (a shared pointer to) a memory-mapped file.
-/// @note The shared pointer object (not just the io::MappedFile object to which it points)
-/// must remain valid until the file is closed.
-OPENVDB_API void setMappedFilePtr(std::ios_base&, SharedPtr<MappedFile>&);
-#endif // OPENVDB_USE_DELAYED_LOADING
-
 /// @brief Return a shared pointer to an object that stores metadata (file format,
 /// compression scheme, etc.) for use when reading from or writing to the given stream.
 OPENVDB_API SharedPtr<StreamMetadata> getStreamMetadataPtr(std::ios_base&);
@@ -274,6 +221,27 @@ OPENVDB_API void setStreamMetadataPtr(std::ios_base&,
 /// @brief Dissociate the given stream from its metadata object (if it has one)
 /// and return a shared pointer to the object.
 OPENVDB_API SharedPtr<StreamMetadata> clearStreamMetadataPtr(std::ios_base&);
+
+/// @brief Replaces any StreamMetadata shared pointer associated with the stream
+/// with the given one for the lifetime of this object. When the destructor of this
+/// object is called, the StreamMetadata shared pointer is replaced with the prior one
+/// again.
+/// @details The stream only stores the address of the shared pointer, so this object
+/// owns it and cannot be copied or moved. The stream must outlive this object.
+class OPENVDB_API StreamMetadataScope
+{
+public:
+    StreamMetadataScope(std::ios_base&, SharedPtr<StreamMetadata>);
+    ~StreamMetadataScope();
+
+    StreamMetadataScope(const StreamMetadataScope&) = delete;
+    StreamMetadataScope& operator=(const StreamMetadataScope&) = delete;
+
+private:
+    std::ios_base& mStream;
+    SharedPtr<StreamMetadata> mMetadata;
+    void* mPrevious;
+}; // class StreamMetadataScope
 
 } // namespace io
 } // namespace OPENVDB_VERSION_NAME

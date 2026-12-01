@@ -138,6 +138,18 @@ readGridMetadataFromFile(const std::string& filename, const std::string& gridNam
 
 
 GridPtrVec
+readGridsFromFile(const std::string& filename, const std::string& gridName)
+{
+    io::File vdbFile(filename);
+    vdbFile.open();
+    GridPtrVecPtr grids = vdbFile.readGrids(gridName);
+    vdbFile.close();
+
+    return *grids;
+}
+
+
+GridPtrVec
 readAllGridMetadataFromFile(const std::string& filename)
 {
     io::File vdbFile(filename);
@@ -204,7 +216,6 @@ void axrun(const std::string& code, GridPtrVec& grids)
 
 std::string getLoggingLevel();
 void setLoggingLevel(const std::string& loggingLevel);
-void setProgramName(const std::string& name, bool color);
 
 
 std::string
@@ -243,13 +254,6 @@ setLoggingLevel(const std::string& loggingLevel)
         "expected logging level \"debug\", \"info\", \"warn\", \"error\", or \"fatal\","
         " got \"%s\"", levelStr.c_str());
     throw nb::python_error();
-}
-
-
-void
-setProgramName(const std::string& name, bool color)
-{
-    logging::setProgramName(name, color);
 }
 
 
@@ -402,6 +406,13 @@ NB_MODULE(openvdb, m)
         "from a .vdb file.",
         nb::arg("filename"), nb::arg("gridname"));
 
+    m.def("readGrids",
+        &_openvdbmodule::readGridsFromFile,
+        "Read a .vdb file and return a list of all grids whose stored name "
+        "is exactly the given name, in file order. The list is empty "
+        "if no grid has that name.",
+        nb::arg("filename"), nb::arg("gridname"));
+
     m.def("readAllGridMetadata",
         &_openvdbmodule::readAllGridMetadataFromFile,
         "Read a .vdb file and return a list of grids populated with "
@@ -428,10 +439,6 @@ NB_MODULE(openvdb, m)
         "or \"fatal\") for error messages.  Messages of lower severity "
         "will be suppressed.",
         nb::arg("level"));
-    m.def("setProgramName", &_openvdbmodule::setProgramName,
-        "Specify the program name to be displayed in error messages, "
-        "and optionally specify whether to print error messages in color.",
-        nb::arg("name"), nb::arg("color") = true);
 
     // Add some useful module-level constants.
     m.attr("LIBRARY_VERSION") = std::make_tuple(

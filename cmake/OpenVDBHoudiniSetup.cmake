@@ -51,8 +51,6 @@ overwrite user provided values.
 ``OPENEXR_LIBRARYDIR``
 ``TBB_INCLUDEDIR``
 ``TBB_LIBRARYDIR``
-``BLOSC_INCLUDEDIR``
-``BLOSC_LIBRARYDIR``
 ``JEMALLOC_LIBRARYDIR``
 
 Hints
@@ -277,15 +275,6 @@ if(NOT TBB_LIBRARYDIR)
   set(TBB_LIBRARYDIR ${HOUDINI_LIB_DIR})
 endif()
 
-# Blosc
-
-if(NOT BLOSC_INCLUDEDIR)
-  set(BLOSC_INCLUDEDIR ${HOUDINI_INCLUDE_DIR})
-endif()
-if(NOT BLOSC_LIBRARYDIR)
-  set(BLOSC_LIBRARYDIR ${HOUDINI_LIB_DIR})
-endif()
-
 # Jemalloc
 
 # * On Mac OSX, linking against Jemalloc < 4.3.0 seg-faults with this error:
@@ -304,9 +293,6 @@ endif()
 if(NOT OPENEXR_LIBRARYDIR)
   set(OPENEXR_LIBRARYDIR ${HOUDINI_LIB_DIR})
 endif()
-
-# Boost - currently must be provided as VDB is not fully configured to
-# use Houdini's namespaced hboost
 
 # Add the required suffix as part of the cmake lib suffix searches
 if(APPLE)

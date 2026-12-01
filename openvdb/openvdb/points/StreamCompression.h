@@ -36,11 +36,11 @@ namespace compression {
 
 // This is the minimum number of bytes below which Blosc compression is not used to
 // avoid unecessary computation, as Blosc offers minimal compression until this limit
-static const int BLOSC_MINIMUM_BYTES = 48;
+static const int OPENVDB_BLOSC_MINIMUM_BYTES = 48;
 
 // This is the minimum number of bytes below which the array is padded with zeros up
 // to this number of bytes to allow Blosc to perform compression with small arrays
-static const int BLOSC_PAD_BYTES = 128;
+static const int OPENVDB_BLOSC_PAD_BYTES = 128;
 
 
 /// @brief Returns true if compression is available
@@ -98,6 +98,15 @@ OPENVDB_API void bloscDecompress(char* uncompressedBuffer, const size_t expected
 OPENVDB_API std::unique_ptr<char[]> bloscDecompress(const char* buffer,
     const size_t expectedBytes, const bool resize = true);
 
+/// @brief Throws an IoError if the Blosc header of @a buffer does not fit in
+///        @a bufferBytes or reports more compressed bytes than @a bufferBytes.
+/// @note  Call this before decompressing data read from a stream, as Blosc
+///        trusts the sizes stored in its header.
+///
+/// @param buffer the compressed buffer
+/// @param bufferBytes the number of bytes available in @a buffer
+OPENVDB_API void bloscValidateCompressedBytes(const char* buffer, const size_t bufferBytes);
+
 
 ////////////////////////////////////////
 
@@ -114,10 +123,6 @@ class OPENVDB_API Page
 private:
     struct Info
     {
-#ifdef OPENVDB_USE_DELAYED_LOADING
-        io::MappedFile::Ptr mappedFile;
-#endif
-        SharedPtr<io::StreamMetadata> meta;
         std::streamoff filepos;
         long compressedBytes;
         long uncompressedBytes;
@@ -127,9 +132,6 @@ public:
     using Ptr = std::shared_ptr<Page>;
 
     Page() = default;
-
-    /// @brief load the Page into memory
-    void load() const;
 
     /// @brief Uncompressed bytes of the Paged data, available
     /// when the header has been read.
@@ -146,8 +148,9 @@ public:
     /// pointers will be stored to load the data lazily.
     void readBuffers(std::istream&, bool delayed);
 
-    /// @brief Test if the data is out-of-core
-    bool isOutOfCore() const;
+    /// @brief Skip the Page buffers by seeking past the compressed data
+    /// without reading or decompressing it.
+    void skipBuffers(std::istream&);
 
 private:
     /// @brief Convenience method to store a copy of the supplied buffer
@@ -155,9 +158,6 @@ private:
 
     /// @brief Decompress and store the supplied data
     void decompress(const std::unique_ptr<char[]>& temp);
-
-    /// @brief Thread-safe loading of the data
-    void doLoad() const;
 
     std::unique_ptr<Info> mInfo = std::unique_ptr<Info>(new Info);
     std::unique_ptr<char[]> mData;
@@ -228,6 +228,10 @@ public:
     /// current stream pointer position and if @a delayed is false performs
     /// an immediate read of the data.
     void read(PageHandle::Ptr& pageHandle, std::streamsize n, bool delayed = true);
+
+    /// @brief Skip past the page data referenced by @a pageHandle without
+    /// reading or decompressing it.
+    void skip(PageHandle::Ptr& pageHandle, std::streamsize n);
 
 private:
     int mByteIndex = 0;

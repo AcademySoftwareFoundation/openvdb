@@ -4,9 +4,12 @@
 
 #include <nanobind/stl/string.h>
 
+#include <type_traits>
+#include <utility>
+
 #include <nanovdb/tools/CreatePrimitives.h>
 #ifdef NANOVDB_USE_CUDA
-#include <nanovdb/cuda/DeviceBuffer.h>
+#include "cuda/PyDeviceGridHandle.h"
 #endif
 
 namespace nb = nanobind;
@@ -300,13 +303,26 @@ GridHandle<BufferT> createPointScatter(const NanoGrid<float>& srcGrid,
         srcGrid, pointsPerVoxel, name, mode);
 }
 
+// Primitives are built on the host. Returns @a fn itself when the Python
+// result is the host handle, otherwise a wrapper that moves the built handle
+// into an OutT, e.g. a DeviceGridHandle.
+template<typename OutT, typename... Args>
+auto returning(GridHandle<HostBuffer> (*fn)(Args...))
+{
+    if constexpr (std::is_same_v<OutT, GridHandle<HostBuffer>>) {
+        return fn;
+    } else {
+        return [fn](Args... args) { return OutT(fn(std::forward<Args>(args)...)); };
+    }
+}
+
 } // namespace
 
-template<typename BufferT> void definePrimitives(nb::module_& m)
+template<typename OutT> static void definePrimitivesAs(nb::module_& m)
 {
+    using BufferT = HostBuffer;
     m.def("createLevelSetSphere",
-          nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(
-              &createLevelSetSphere<BufferT>),
+          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createLevelSetSphere<BufferT>)),
           "gridType"_a = GridType::Float,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -319,7 +335,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Narrow-band level set of a sphere of the given radius and center.");
 
     m.def("createLevelSetTorus",
-          nb::overload_cast<GridType,
+          returning<OutT>(nb::overload_cast<GridType,
                             double,
                             double,
                             const Vec3d&,
@@ -328,7 +344,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
                             const Vec3d&,
                             const std::string&,
                             tools::StatsMode,
-                            CheckMode>(&createLevelSetTorus<BufferT>),
+                            CheckMode>(&createLevelSetTorus<BufferT>)),
           "gridType"_a = GridType::Float,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -342,8 +358,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Narrow-band level set of a torus with the given major and minor radii.");
 
     m.def("createFogVolumeSphere",
-          nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(
-              &createFogVolumeSphere<BufferT>),
+          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createFogVolumeSphere<BufferT>)),
           "gridType"_a = GridType::Float,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -356,7 +371,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Sparse fog volume of a sphere of the given radius and center.");
 
     m.def("createFogVolumeTorus",
-          nb::overload_cast<GridType,
+          returning<OutT>(nb::overload_cast<GridType,
                             double,
                             double,
                             const Vec3d&,
@@ -365,7 +380,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
                             const Vec3d&,
                             const std::string&,
                             tools::StatsMode,
-                            CheckMode>(&createFogVolumeTorus<BufferT>),
+                            CheckMode>(&createFogVolumeTorus<BufferT>)),
           "gridType"_a = GridType::Float,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -379,7 +394,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Sparse fog volume of a torus with the given major and minor radii.");
 
     // ---------- Level-set / fog-volume box / bbox / octahedron primitives ----
-    m.def("createLevelSetBox", &createLevelSetBox<BufferT>,
+    m.def("createLevelSetBox", returning<OutT>(&createLevelSetBox<BufferT>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -393,7 +408,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "cMode"_a = CheckMode::Default,
           "Narrow-band level set of an axis-aligned box.");
 
-    m.def("createLevelSetBBox", &createLevelSetBBox<BufferT>,
+    m.def("createLevelSetBBox", returning<OutT>(&createLevelSetBBox<BufferT>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -409,7 +424,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Narrow-band level set of a hollow box wireframe (BBox = bounding "
           "box edges with the given thickness).");
 
-    m.def("createLevelSetOctahedron", &createLevelSetOctahedron<BufferT>,
+    m.def("createLevelSetOctahedron", returning<OutT>(&createLevelSetOctahedron<BufferT>),
           "gridType"_a = GridType::Float,
           "scale"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -424,7 +439,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "cMode"_a = CheckMode::Default,
           "Narrow-band level set of an octahedron.");
 
-    m.def("createFogVolumeBox", &createFogVolumeBox<BufferT>,
+    m.def("createFogVolumeBox", returning<OutT>(&createFogVolumeBox<BufferT>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -439,7 +454,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Sparse fog volume of a box (exterior 0/inactive, interior active "
           "with values smoothly varying from 0 at the surface to 1 inside).");
 
-    m.def("createFogVolumeOctahedron", &createFogVolumeOctahedron<BufferT>,
+    m.def("createFogVolumeOctahedron", returning<OutT>(&createFogVolumeOctahedron<BufferT>),
           "gridType"_a = GridType::Float,
           "scale"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -452,7 +467,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Sparse fog volume of an octahedron.");
 
     // ---------- Point primitives ----------
-    m.def("createPointSphere", &createPointSphere<BufferT>,
+    m.def("createPointSphere", returning<OutT>(&createPointSphere<BufferT>),
           "pointsPerVoxel"_a = 1,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -464,7 +479,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "The output grid is always a UInt32 PointDataGrid; the "
           "intermediate level-set's value type is hard-coded to float.");
 
-    m.def("createPointTorus", &createPointTorus<BufferT>,
+    m.def("createPointTorus", returning<OutT>(&createPointTorus<BufferT>),
           "pointsPerVoxel"_a = 1,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -476,7 +491,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "PointDataGrid of points scattered on the surface of a torus. "
           "Always returns a UInt32 PointDataGrid.");
 
-    m.def("createPointBox", &createPointBox<BufferT>,
+    m.def("createPointBox", returning<OutT>(&createPointBox<BufferT>),
           "pointsPerVoxel"_a = 1,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -489,7 +504,7 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "PointDataGrid of points scattered on the surface of a box. "
           "Always returns a UInt32 PointDataGrid.");
 
-    m.def("createPointScatter", &createPointScatter<BufferT>,
+    m.def("createPointScatter", returning<OutT>(&createPointScatter<BufferT>),
           "srcGrid"_a,
           "pointsPerVoxel"_a = 1,
           "name"_a = "point_scatter",
@@ -501,9 +516,16 @@ template<typename BufferT> void definePrimitives(nb::module_& m)
           "Point coordinates are stored as blind data in world space.");
 }
 
-template void definePrimitives<HostBuffer>(nb::module_&);
+void definePrimitives(nb::module_& m)
+{
+    definePrimitivesAs<GridHandle<HostBuffer>>(m);
+}
+
 #ifdef NANOVDB_USE_CUDA
-template void definePrimitives<cuda::DualDeviceBuffer>(nb::module_&);
+void defineDevicePrimitives(nb::module_& m)
+{
+    definePrimitivesAs<DeviceGridHandle>(m);
+}
 #endif
 
 } // namespace pynanovdb

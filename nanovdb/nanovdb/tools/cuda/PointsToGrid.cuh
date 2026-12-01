@@ -15,20 +15,39 @@
 #ifndef NANOVDB_TOOLS_CUDA_POINTSTOGRID_CUH_HAS_BEEN_INCLUDED
 #define NANOVDB_TOOLS_CUDA_POINTSTOGRID_CUH_HAS_BEEN_INCLUDED
 
+// Older CCCL releases lack <cuda/version>, so report them with the same message
+#if !__has_include(<cuda/version>)
+#error "nanovdb/tools/cuda/PointsToGrid.cuh requires CCCL 3.2 or newer"
+#endif
+
+#include <cuda/version>
+
+#if CCCL_VERSION < 3002000
+#error "nanovdb/tools/cuda/PointsToGrid.cuh requires CCCL 3.2 or newer"
+#endif
+
 #include <cub/cub.cuh>
-#include <thrust/binary_search.h>
-#include <thrust/execution_policy.h>
-#include <thrust/iterator/transform_iterator.h>
+#include <cuda/iterator> // for ::cuda::make_counting_iterator, ::cuda::make_transform_iterator
+#include <cuda/std/algorithm> // for ::cuda::std::upper_bound
 #include <vector>
 #include <tuple>
 #include <cinttypes>
 #include <algorithm>
+#include <cmath> // for std::isfinite
+#include <cstddef> // for std::byte
+#include <stdexcept> // for std::invalid_argument
+#include <type_traits> // for the stream-argument check
+#include <iostream> // for std::cerr
+#include <limits> // for std::numeric_limits
+#include <string> // for std::string, std::to_string
+#include <utility> // for std::move
 
 #include <nanovdb/NanoVDB.h>
-#include <nanovdb/cuda/DeviceBuffer.h>
+#include <nanovdb/cuda/Buffer.h>
 #include <nanovdb/cuda/TempPool.h>
 #include <nanovdb/GridHandle.h>
 #include <nanovdb/cuda/HandleStorage.h>
+#include <nanovdb/cuda/GridHandle.cuh> // for merging the per-set grids in the point-set overloads
 #include <nanovdb/tools/cuda/GridChecksum.cuh>
 #include <nanovdb/util/cuda/Timer.h>
 #include <nanovdb/util/cuda/Util.h>
@@ -50,13 +69,14 @@ namespace tools::cuda {// ======================================================
 /// @param pointCount number of point in the list @c d_world
 /// @param voxelSize Size of a voxel in world units used for the output grid
 /// @param type Defined the way point information is represented in the output grid (see PointType enum NanoVDB.h)
-///             Should not be PointType::Disable!
+///             Must not be PointType::Disable
 /// @param buffer Instance of the device buffer used for memory allocation
 /// @param stream optional CUDA stream (defaults to CUDA stream 0)
 /// @return Returns a handle with a grid of type NanoGrid<Point> where point information, e.g. coordinates,
 ///         are represented as blind data defined by @c type.
-template<typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-GridHandle<BufferT>
+/// @throw std::invalid_argument if the point count is negative, or the voxel size is not positive and finite, or @c type is PointType::Disable
+template<typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>, typename ResourceT = nanovdb::cuda::DeviceResource>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
 pointsToGrid(const PtrT dWorldPoints,
              int pointCount,
              double voxelSize,
@@ -79,13 +99,14 @@ pointsToGrid(const PtrT dWorldPoints,
 /// @param maxIterations Maximum number of iterations used to search for a voxel size that produces a point density
 ///                      with specified tolerance takes.
 /// @param type Defined the way point information is represented in the output grid (see PointType enum in NanoVDB.h)
-///             Should not be PointType::Disable!
+///             Must not be PointType::Disable
 /// @param buffer Instance of the device buffer used for memory allocation
 /// @param stream optional CUDA stream (defaults to CUDA stream 0)
 /// @return Returns a handle with a grid of type NanoGrid<Point> where point information, e.g. coordinates,
 ///         are represented as blind data defined by @c type.
-template<typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-GridHandle<BufferT>
+/// @throw std::invalid_argument if the point count is negative, or the maximum points per voxel is not positive, or @c type is PointType::Disable
+template<typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>, typename ResourceT = nanovdb::cuda::DeviceResource>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
 pointsToGrid(const PtrT dWorldPoints,
              int pointCount,
              int maxPointPerVoxel,
@@ -97,15 +118,17 @@ pointsToGrid(const PtrT dWorldPoints,
 
 //-----------------------------------------------------------------------------------------------------
 
-template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-GridHandle<BufferT>
-pointsToGrid(std::vector<std::tuple<const PtrT,size_t,double,PointType>> pointSet,
+/// @note An empty @c pointSet yields an empty handle, and a set without points an empty grid.
+/// @throw std::invalid_argument if any set's voxel size is not positive and finite, or its point type is PointType::Disable
+template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>, typename ResourceT = nanovdb::cuda::DeviceResource>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
+pointsToGrid(const std::vector<std::tuple<const PtrT,size_t,double,PointType>> &pointSet,
             const BufferT &buffer = BufferT(),
             cudaStream_t stream = 0);
 
 //-----------------------------------------------------------------------------------------------------
 
-/// @brief Generates a NanoGrid of any type from a list of voxel coordinates on the device. Unlike @c cudaPointsToGrid
+/// @brief Generates a NanoGrid of any type from a list of voxel coordinates on the device. Unlike @c pointsToGrid
 ///        this method only builds the grid but does not encode the coordinates as blind data. It is mainly useful as a
 ///        means to generate a grid that is know to contain the voxels given in the list.
 /// @tparam BuildT Template type of the return grid
@@ -117,8 +140,9 @@ pointsToGrid(std::vector<std::tuple<const PtrT,size_t,double,PointType>> pointSe
 /// @param voxelSize Size of a voxel in world units used for the output grid
 /// @param buffer Instance of the device buffer used for memory allocation
 /// @return Returns a handle with the grid of type NanoGrid<BuildT>
-template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-GridHandle<BufferT>
+/// @throw std::invalid_argument if the voxel size is not positive and finite
+template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>, typename ResourceT = nanovdb::cuda::DeviceResource>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
 voxelsToGrid(const PtrT dGridVoxels,
              size_t voxelCount,
              double voxelSize = 1.0,
@@ -127,11 +151,80 @@ voxelsToGrid(const PtrT dGridVoxels,
 
 //-------------------------------------------------------------------------------------------------------
 
-template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-GridHandle<BufferT>
-voxelsToGrid(std::vector<std::tuple<const PtrT, size_t, double>> pointSet,
+/// @note An empty @c pointSet yields an empty handle, and a set without points an empty grid.
+/// @throw std::invalid_argument if any set's voxel size is not positive and finite
+template<typename BuildT, typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>, typename ResourceT = nanovdb::cuda::DeviceResource>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
+voxelsToGrid(const std::vector<std::tuple<const PtrT, size_t, double>> &pointSet,
              const BufferT &buffer = BufferT(),
              cudaStream_t stream = 0);
+
+//-------------------------------------------------------------------------------------------------------
+
+/// @brief Resource form of voxelsToGrid: the output and all internal scratch
+///        allocate through @c resource, on @c stream. Passing a cudaStream_t, or a
+///        non-buffer type that converts to one, selects this form (a literal 0 does not: write cudaStream_t(0)); the
+///        prototype-buffer form above keeps its call shape.
+/// @tparam ResourceT stream-ordered memory resource, held by value (a copy of
+///         default_resource<ResourceT>() when omitted); pass a
+///         cuda::ResourceRef<R> to allocate through a borrowed instance
+/// @return a handle over cuda::Buffer<std::byte, ResourceT> on the device
+/// @throw std::invalid_argument if the voxel size is not positive and finite
+template<typename BuildT, typename PtrT, typename ResourceT = nanovdb::cuda::DeviceResource>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+voxelsToGrid(const PtrT dGridVoxels,
+             size_t voxelCount,
+             double voxelSize,
+             cudaStream_t stream,
+             ResourceT resource = nanovdb::cuda::default_resource<ResourceT>());
+
+/// @brief Resource form of pointsToGrid for a fixed voxel size; see the
+///        resource form of voxelsToGrid.
+/// @throw std::invalid_argument if the point count is negative, or the voxel size is not positive and finite, or @c type is PointType::Disable
+template<typename PtrT, typename ResourceT = nanovdb::cuda::DeviceResource>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const PtrT dWorldPoints,
+             int pointCount,
+             double voxelSize,
+             PointType type,
+             cudaStream_t stream,
+             ResourceT resource = nanovdb::cuda::default_resource<ResourceT>());
+
+/// @brief Resource form of pointsToGrid targeting a maximum point density;
+///        see the resource form of voxelsToGrid.
+/// @throw std::invalid_argument if the point count is negative, or the maximum points per voxel is not positive, or @c type is PointType::Disable
+template<typename PtrT, typename ResourceT = nanovdb::cuda::DeviceResource>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const PtrT dWorldPoints,
+             int pointCount,
+             int maxPointsPerVoxel,
+             int tolerance,
+             int maxIterations,
+             PointType type,
+             cudaStream_t stream,
+             ResourceT resource = nanovdb::cuda::default_resource<ResourceT>());
+
+/// @brief Resource form of pointsToGrid over a point set: one grid per set,
+///        merged into one handle; see the single-set resource form of
+///        voxelsToGrid above.
+/// @note An empty @c pointSet yields an empty handle, and a set without points an empty grid.
+/// @throw std::invalid_argument if any set's voxel size is not positive and finite, or its point type is PointType::Disable
+template<typename BuildT, typename PtrT, typename ResourceT = nanovdb::cuda::DeviceResource>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const std::vector<std::tuple<const PtrT,size_t,double,PointType>> &pointSet,
+             cudaStream_t stream,
+             ResourceT resource = nanovdb::cuda::default_resource<ResourceT>());
+
+/// @brief Resource form of voxelsToGrid over a voxel set: one grid per set,
+///        merged into one handle; see the single-set resource form of
+///        voxelsToGrid above.
+/// @note An empty @c pointSet yields an empty handle, and a set without points an empty grid.
+/// @throw std::invalid_argument if any set's voxel size is not positive and finite
+template<typename BuildT, typename PtrT, typename ResourceT = nanovdb::cuda::DeviceResource>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+voxelsToGrid(const std::vector<std::tuple<const PtrT, size_t, double>> &pointSet,
+             cudaStream_t stream,
+             ResourceT resource = nanovdb::cuda::default_resource<ResourceT>());
 
 }// namespace tools::cuda ========================================================================
 
@@ -198,7 +291,7 @@ struct pointer_traits {
 template<typename Vec3T>
 __hostdev__ inline static void worldToVoxel(Vec3u8 &voxel, const Vec3T &world, const Map &indexToWorld)
 {
-    const Vec3d ijk = indexToWorld.applyInverseMap(world);// world -> index
+    const Vec3d ijk = Vec3d(indexToWorld.applyInverseMap(world));// world -> index
     static constexpr double encode = double((1<<8) - 1);
     voxel[0] = uint8_t( encode*(ijk[0] - math::Floor(ijk[0] + 0.5) + 0.5) );
     voxel[1] = uint8_t( encode*(ijk[1] - math::Floor(ijk[1] + 0.5) + 0.5) );
@@ -213,7 +306,7 @@ __hostdev__ inline static void worldToVoxel(Vec3u8 &voxel, const Vec3T &world, c
 template<typename Vec3T>
 __hostdev__ inline static void worldToVoxel(Vec3u16 &voxel, const Vec3T &world, const Map &indexToWorld)
 {
-    const Vec3d ijk = indexToWorld.applyInverseMap(world);// world -> index
+    const Vec3d ijk = Vec3d(indexToWorld.applyInverseMap(world));// world -> index
     static constexpr double encode = double((1<<16) - 1);
     voxel[0] = uint16_t( encode*(ijk[0] - math::Floor(ijk[0] + 0.5) + 0.5) );
     voxel[1] = uint16_t( encode*(ijk[1] - math::Floor(ijk[1] + 0.5) + 0.5) );
@@ -228,7 +321,7 @@ __hostdev__ inline static void worldToVoxel(Vec3u16 &voxel, const Vec3T &world, 
 template<typename Vec3T>
 __hostdev__ inline static void worldToVoxel(Vec3f &voxel, const Vec3T &world, const Map &indexToWorld)
 {
-    const Vec3d ijk = indexToWorld.applyInverseMap(world);// world -> index
+    const Vec3d ijk = Vec3d(indexToWorld.applyInverseMap(world));// world -> index
     voxel[0] = float( ijk[0] - math::Floor(ijk[0] + 0.5) );
     voxel[1] = float( ijk[1] - math::Floor(ijk[1] + 0.5) );
     voxel[2] = float( ijk[2] - math::Floor(ijk[2] + 0.5) );
@@ -293,6 +386,34 @@ struct PointsToGridData {
 };// PointsToGridData
 
 
+namespace detail {
+
+/// @brief Argument checks for the PointsToGrid constructors (map, voxel size,
+///        density target) and the pointsToGrid free functions (point count).
+inline double checkVoxelSize(double voxelSize, const char* tool)
+{
+    if (!(voxelSize > 0.0) || !std::isfinite(voxelSize))
+        throw std::invalid_argument(std::string(tool) + ": voxel size must be positive and finite");
+    return voxelSize;
+}
+inline void checkMap(const Map& map, const char* tool)
+{
+    const double* m = map.mMatD;
+    const double det = m[0]*(m[4]*m[8] - m[5]*m[7]) - m[1]*(m[3]*m[8] - m[5]*m[6]) + m[2]*(m[3]*m[7] - m[4]*m[6]);
+    if (!(det != 0.0) || !std::isfinite(det))
+        throw std::invalid_argument(std::string(tool) + ": the map must be invertible and finite");
+}
+inline void checkPointCount(int pointCount, const char* tool)
+{
+    if (pointCount < 0) throw std::invalid_argument(std::string(tool) + ": negative point count");
+}
+inline void checkMaxPointsPerVoxel(int maxPointsPerVoxel, const char* tool)
+{
+    if (maxPointsPerVoxel <= 0) throw std::invalid_argument(std::string(tool) + ": maximum points per voxel must be positive");
+}
+
+}// namespace detail
+
 template<typename BuildT, typename ResourceT = nanovdb::cuda::DeviceResource>
 class PointsToGrid
 {
@@ -302,21 +423,22 @@ public:
     /// @brief Map constructor, which other constructors might call
     /// @param map Map to be used for the output device grid
     /// @param stream optional CUDA stream (defaults to CUDA stream 0)
+    /// @throw std::invalid_argument if @c map is singular or not finite
     PointsToGrid(const Map &map, cudaStream_t stream = 0, ResourceT& resource = nanovdb::cuda::default_resource<ResourceT>())
-        : mStream(stream)
+        : mStream((detail::checkMap(map, "PointsToGrid"), stream))
         , mResource(&resource)
         , mTimer(stream)
         , mPointType(util::is_same<BuildT,Point>::value ? PointType::Default : PointType::Disable)
-        , mDeviceDataBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 1, nanovdb::cuda::noInit)
-        , mKeysBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mTileKeysBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mLeafKeysBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mLowerKeysBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mIndxBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mPointsPerVoxelBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mPointsPerVoxelPrefixBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mPointsPerLeafBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
-        , mPointsPerLeafPrefixBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(resource), 0, nanovdb::cuda::noInit)
+        , mDeviceDataBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 1, nanovdb::cuda::noInit)
+        , mKeysBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mTileKeysBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mLeafKeysBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mLowerKeysBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mIndxBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mPointsPerVoxelBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mPointsPerVoxelPrefixBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mPointsPerLeafBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
+        , mPointsPerLeafPrefixBuf(stream, nanovdb::cuda::detail::borrowInternal(resource), 0, nanovdb::cuda::noInit)
         , mTempDevicePool(resource)
     {
         mData.map = map;
@@ -327,14 +449,16 @@ public:
     /// @param scale Voxel size in world units
     /// @param trans Translation of origin in world units
     /// @param stream optional CUDA stream (defaults to CUDA stream 0)
+    /// @throw std::invalid_argument if @c scale is not positive
     PointsToGrid(const double scale = 1.0, const Vec3d &trans = Vec3d(0.0), cudaStream_t stream = 0, ResourceT& resource = nanovdb::cuda::default_resource<ResourceT>())
-        : PointsToGrid(Map(scale, trans), stream, resource){}
+        : PointsToGrid(Map(detail::checkVoxelSize(scale, "PointsToGrid"), trans), stream, resource){}
 
     /// @brief Constructor from a target maximum number of particles per voxel. Calls the Map constructor defined above
     /// @param maxPointsPerVoxel Maximum number of points oer voxel
     /// @param stream optional CUDA stream (defaults to CUDA stream 0)
+    /// @throw std::invalid_argument if @c maxPointsPerVoxel is not positive
     PointsToGrid(int maxPointsPerVoxel, int tolerance = 1, int maxIterations = 10, cudaStream_t stream = 0, ResourceT& resource = nanovdb::cuda::default_resource<ResourceT>())
-        : PointsToGrid(Map(1.0), stream, resource)
+        : PointsToGrid((detail::checkMaxPointsPerVoxel(maxPointsPerVoxel, "PointsToGrid"), Map(1.0)), stream, resource)
     {
         mMaxPointsPerVoxel = maxPointsPerVoxel;
         mTolerance = tolerance;
@@ -354,9 +478,14 @@ public:
     /// @param name name of the output grid
     void setGridName(const std::string &name) {mGridName = name;}
 
-    // only available when BuildT == Point
+    /// @brief Set how the output grid represents the points, only available when BuildT == Point
+    /// @throw std::invalid_argument if @c type is PointType::Disable, which would leave a point grid without points
     template<typename T = BuildT> typename util::enable_if<util::is_same<T, Point>::value>::type
-    setPointType(PointType type) { mPointType = type; }
+    setPointType(PointType type)
+    {
+        if (type == PointType::Disable) throw std::invalid_argument("PointsToGrid<Point>: the point type must not be PointType::Disable");
+        mPointType = type;
+    }
 
     /// @brief Creates a handle to a grid with the specified build type from a list of points in index or world space
     /// @tparam BuildT Build type of the output grid, i.e NanoGrid<BuildT>
@@ -364,12 +493,27 @@ public:
     /// @tparam BufferT Buffer type used for allocation of the grid handle
     /// @param points device point to an array of points in world space
     /// @param pointCount number of input points or voxels
-    /// @param buffer optional buffer (currently ignored)
+    /// @param buffer prototype buffer whose resource allocates the output
     /// @return returns a handle with a grid of type NanoGrid<BuildT>
-    template<typename PtrT, typename BufferT = nanovdb::cuda::DualDeviceBuffer>
+    /// @note An empty input (@c pointCount == 0) yields a valid empty grid.
+    template<typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte>>
     GridHandle<BufferT> getHandle(const PtrT points,
                                   size_t pointCount,
                                   const BufferT &buffer = BufferT());
+
+    /// @brief Resource form of getHandle: the grid allocates through this
+    ///        builder's resource, the one its scratch uses, on its stream.
+    /// @return a handle over cuda::Buffer<std::byte, ResourceRef<ResourceT>>,
+    ///         which borrows the resource: it must outlive the handle
+    /// @param points device point to an array of points in world space
+    /// @param pointCount number of input points or voxels
+    /// @note An empty input (@c pointCount == 0) yields a valid empty grid.
+    template<typename PtrT>
+    GridHandle<nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ResourceRef<ResourceT>>> build(const PtrT points, size_t pointCount)
+    {
+        using BufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ResourceRef<ResourceT>>;
+        return this->getHandle(points, pointCount, BufferT(mStream, this->ref(), 0, nanovdb::cuda::noInit));
+    }
 
     template<typename PtrT>
     void countNodes(const PtrT points, size_t pointCount);
@@ -407,7 +551,7 @@ private:
 
     template<typename T>
     using BufT = nanovdb::cuda::Buffer<T, nanovdb::cuda::ResourceRef<ResourceT>>;
-    nanovdb::cuda::ResourceRef<ResourceT> ref() { return nanovdb::cuda::ResourceRef<ResourceT>(*mResource); }
+    nanovdb::cuda::ResourceRef<ResourceT> ref() { return nanovdb::cuda::detail::borrowInternal(*mResource); }
 
     cudaStream_t             mStream{0};
     ResourceT*               mResource;// non-owning; all device allocations (mDeviceData + scratch) route through this resource instance
@@ -515,20 +659,22 @@ PointsToGrid<BuildT, ResourceT>::getHandle(const PtrT points,
     if (mVerbose==1) mTimer.restart("Process grid,tree,root");
     this->processGridTreeRoot(points, pointCount);
 
-    if (mVerbose==1) mTimer.restart("Process upper nodes");
-    this->processUpperNodes();
+    if (pointCount > 0) {// no points: the headers alone form a valid empty grid
+        if (mVerbose==1) mTimer.restart("Process upper nodes");
+        this->processUpperNodes();
 
-    if (mVerbose==1) mTimer.restart("Process lower nodes");
-    this->processLowerNodes();
+        if (mVerbose==1) mTimer.restart("Process lower nodes");
+        this->processLowerNodes();
 
-    if (mVerbose==1) mTimer.restart("Process leaf nodes");
-    this->processLeafNodes(pointCount);
+        if (mVerbose==1) mTimer.restart("Process leaf nodes");
+        this->processLeafNodes(pointCount);
 
-    if (mVerbose==1) mTimer.restart("Process points");
-    this->processPoints(points, pointCount);
+        if (mVerbose==1) mTimer.restart("Process points");
+        this->processPoints(points, pointCount);
 
-    if (mVerbose==1) mTimer.restart("Process bbox");
-    this->processBBox();
+        if (mVerbose==1) mTimer.restart("Process bbox");
+        this->processBBox();
+    }
     if (mVerbose==1) mTimer.stop();
 
     if (mVerbose==1) mTimer.restart("Computation of checksum");
@@ -551,71 +697,128 @@ struct ShiftRight
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
+namespace detail {
+
+/// @brief Key of the root tile containing @a ijk: 21 bits per axis, offset so negative coordinates sort first
+__hostdev__ inline uint64_t tileKey(const Coord &ijk)
+{
+    // Note: int32_t has a range of -2^31 to 2^31 - 1 whereas uint32_t has a range of 0 to 2^32 - 1
+    static constexpr int64_t kOffset = int64_t(1) << 31;
+    return (uint64_t(uint32_t(int64_t(ijk[2]) + kOffset) >> 12)      ) | // z is the lower 21 bits
+           (uint64_t(uint32_t(int64_t(ijk[1]) + kOffset) >> 12) << 21) | // y is the middle 21 bits
+           (uint64_t(uint32_t(int64_t(ijk[0]) + kOffset) >> 12) << 42);  // x is the upper 21 bits
+}
+
+/// @brief Offset of @a ijk within its root tile: upper (15 bits), lower (12) and leaf (9) offsets
+template<typename BuildT>
+__hostdev__ inline uint64_t tileOffsetKey(const Coord &ijk)
+{
+    return uint64_t(NanoUpper<BuildT>::CoordToOffset(ijk)) << 21 |
+           uint64_t(NanoLower<BuildT>::CoordToOffset(ijk)) <<  9 |
+           uint64_t(NanoLeaf< BuildT>::CoordToOffset(ijk));
+}
+
+/// @brief Index-space voxel of point @a i, mapped from world space first when BuildT is Point
+///
+/// @note Every key kernel calls this one out-of-line body, so all of them round a point to the
+///       same voxel. Inlined copies could contract the inverse map into FMAs differently.
+template<typename BuildT, typename PtrT>
+__device__ __noinline__ Coord pointToVoxel(const PointsToGridData<BuildT> *d_data, const PtrT points, size_t i)
+{
+    using Vec3T = typename util::remove_const<typename pointer_traits<PtrT>::element_type>::type;
+    Vec3T p = points[i];
+    if constexpr(util::is_same<BuildT, Point>::value) p = util::is_same<Vec3T, Vec3f>::value ? d_data->map.applyInverseMapF(p) : d_data->map.applyInverseMap(p);
+    return p.round();
+}
+
+}// namespace detail
+
 template<typename BuildT, typename PtrT>
 struct TileKeyFunctor {
-    using Vec3T = typename util::remove_const<typename pointer_traits<PtrT>::element_type>::type;
-
     __device__
     void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, uint64_t* d_keys, uint32_t* d_indx) {
-        auto coordToKey = [](const Coord &ijk)->uint64_t{
-            // Note: int32_t has a range of -2^31 to 2^31 - 1 whereas uint32_t has a range of 0 to 2^32 - 1
-            static constexpr int64_t kOffset = 1 << 31;
-            return (uint64_t(uint32_t(int64_t(ijk[2]) + kOffset) >> 12)      ) | // z is the lower 21 bits
-                   (uint64_t(uint32_t(int64_t(ijk[1]) + kOffset) >> 12) << 21) | // y is the middle 21 bits
-                   (uint64_t(uint32_t(int64_t(ijk[0]) + kOffset) >> 12) << 42); //  x is the upper 21 bits
-        };// coordToKey lambda functor
         d_indx[tid] = uint32_t(tid);
-        uint64_t &key = d_keys[tid];
-        if constexpr(util::is_same<BuildT, Point>::value) {// points are in world space
-            if constexpr(util::is_same<Vec3T, Vec3f>::value) {
-                key = coordToKey(d_data->map.applyInverseMapF(points[tid]).round());
-            } else {// points are Vec3d
-                key = coordToKey(d_data->map.applyInverseMap(points[tid]).round());
-            }
-        } else if constexpr(util::is_same<Vec3T, Coord>::value) {// points Coord are in index space
-            key = coordToKey(points[tid]);
-        } else {// points are Vec3f or Vec3d in index space
-            key = coordToKey(points[tid].round());
-        }
+        d_keys[tid] = detail::tileKey(detail::pointToVoxel(d_data, points, tid));
     }
 };
 
 template<typename BuildT, typename PtrT>
 struct VoxelKeyFunctor {
-    using Vec3T = typename util::remove_const<typename pointer_traits<PtrT>::element_type>::type;
-
     __device__
     void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, uint64_t id, uint64_t *d_keys, const uint32_t *d_indx) {
-        auto voxelKey = [] __device__ (uint64_t tileID, const Coord &ijk){
-            return tileID << 36 |                                       // upper offset: 64-15-12-9=28, i.e. last 28 bits
-                uint64_t(NanoUpper<BuildT>::CoordToOffset(ijk)) << 21 | // lower offset: 32^3 = 2^15,   i.e. next 15 bits
-                uint64_t(NanoLower<BuildT>::CoordToOffset(ijk)) <<  9 | // leaf  offset: 16^3 = 2^12,   i.e. next 12 bits
-                uint64_t(NanoLeaf< BuildT>::CoordToOffset(ijk));        // voxel offset:  8^3 =  2^9,   i.e. first 9 bits
-        };// voxelKey lambda functor
-        Vec3T p = points[d_indx[tid]];
-        if constexpr(util::is_same<BuildT, Point>::value) p = util::is_same<Vec3T, Vec3f>::value ? d_data->map.applyInverseMapF(p) : d_data->map.applyInverseMap(p);
-        d_keys[tid] = voxelKey(id, p.round());
+        d_keys[tid] = id << 36 | detail::tileOffsetKey<BuildT>(detail::pointToVoxel(d_data, points, d_indx[tid]));
     }
 };
 
 template<typename BuildT, typename PtrT>
 struct BulkVoxelKeyFunctor {
-    using Vec3T = typename util::remove_const<typename pointer_traits<PtrT>::element_type>::type;
-
     __device__
     void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, const uint32_t *d_tile_offsets, uint32_t numTiles, uint64_t *d_keys, const uint32_t *d_indx, uint32_t tileIdOffset) {
-        auto voxelKey = [] __device__ (uint64_t tileID, const Coord &ijk){
-            return tileID << 36 |                                       // upper offset: 64-15-12-9=28, i.e. last 28 bits
-                uint64_t(NanoUpper<BuildT>::CoordToOffset(ijk)) << 21 | // lower offset: 32^3 = 2^15,   i.e. next 15 bits
-                uint64_t(NanoLower<BuildT>::CoordToOffset(ijk)) <<  9 | // leaf  offset: 16^3 = 2^12,   i.e. next 12 bits
-                uint64_t(NanoLeaf< BuildT>::CoordToOffset(ijk));        // voxel offset:  8^3 =  2^9,   i.e. first 9 bits
-        };// voxelKey lambda functor
-        const uint64_t tileID = tileIdOffset + (thrust::upper_bound(thrust::seq, d_tile_offsets, d_tile_offsets + numTiles + 1, uint32_t(tid)) - d_tile_offsets - 1);
-        Vec3T p = points[d_indx[tid]];
-        if constexpr(util::is_same<BuildT, Point>::value) p = util::is_same<Vec3T, Vec3f>::value ? d_data->map.applyInverseMapF(p) : d_data->map.applyInverseMap(p);
-        d_keys[tid] = voxelKey(tileID, p.round());
+        const uint64_t tileID = tileIdOffset + (::cuda::std::upper_bound(d_tile_offsets, d_tile_offsets + numTiles + 1, uint32_t(tid)) - d_tile_offsets - 1);
+        d_keys[tid] = tileID << 36 | detail::tileOffsetKey<BuildT>(detail::pointToVoxel(d_data, points, d_indx[tid]));
     }
 };
+
+namespace detail {
+
+/// @brief Writes each point's in-tile offset key and the identity permutation
+template<typename BuildT, typename PtrT>
+struct TileOffsetKeyFunctor {
+    __device__
+    void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, uint64_t *d_keys, uint32_t *d_indx) {
+        d_indx[tid] = uint32_t(tid);
+        d_keys[tid] = tileOffsetKey<BuildT>(pointToVoxel(d_data, points, tid));
+    }
+};
+
+/// @brief Writes the tile key of each point, taken in the order of @a d_indx
+template<typename BuildT, typename PtrT>
+struct PermutedTileKeyFunctor {
+    __device__
+    void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, const uint32_t *d_indx, uint64_t *d_keys) {
+        d_keys[tid] = tileKey(pointToVoxel(d_data, points, d_indx[tid]));
+    }
+};
+
+/// @brief 1 where a sorted key differs from its predecessor, else 0
+struct TileStartFlag {
+    const uint64_t *keys;
+    __hostdev__ uint32_t operator()(uint32_t i) const { return i == 0 || keys[i] != keys[i - 1]; }
+};
+
+/// @brief Replaces each point's sorted tile key with its voxel key, the tile index (28 bits)
+///        above the in-tile offset (36 bits), and gathers each tile's key at its index.
+///        @a d_tileRank is the inclusive scan of TileStartFlag, so it is one past the tile index.
+template<typename BuildT, typename PtrT>
+struct RankedVoxelKeyFunctor {
+    __device__
+    void operator()(size_t tid, const PointsToGridData<BuildT> *d_data, const PtrT points, const uint32_t *d_indx,
+                    const uint32_t *d_tileRank, uint64_t *d_keys, uint64_t *d_tileKeys) {
+        const uint32_t tile = d_tileRank[tid] - 1u;
+        if (tid == 0 || d_tileRank[tid - 1] != d_tileRank[tid]) d_tileKeys[tile] = d_keys[tid];
+        d_keys[tid] = uint64_t(tile) << 36 | tileOffsetKey<BuildT>(pointToVoxel(d_data, points, d_indx[tid]));
+    }
+};
+
+/// @brief Counts of leaf, lower and upper nodes and of voxels
+struct NodeCounts { uint32_t leaf, lower, upper, voxel; };
+
+/// @brief Nodes and voxels that begin at sorted voxel key @a i
+struct NodeStarts {
+    const uint64_t *keys;
+    __hostdev__ NodeCounts operator()(uint32_t i) const {
+        const uint64_t diff = i == 0 ? ~uint64_t(0) : keys[i] ^ keys[i - 1];// bits above a level's offset differ iff a node of that level starts here
+        return {uint32_t(diff >> 9 != 0), uint32_t(diff >> 21 != 0), uint32_t(diff >> 36 != 0), uint32_t(diff != 0)};
+    }
+};
+
+struct SumNodeCounts {
+    __hostdev__ NodeCounts operator()(const NodeCounts &a, const NodeCounts &b) const {
+        return {a.leaf + b.leaf, a.lower + b.lower, a.upper + b.upper, a.voxel + b.voxel};
+    }
+};
+
+}// namespace detail
 
 template<typename BuildT, typename ResourceT>
 template<typename PtrT>
@@ -627,6 +830,12 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
     } else {
         static_assert(util::is_same<Vec3T, Coord, Vec3f, Vec3d>::value, "Voxel coordinates should be represented as Coord, Vec3f or Vec3d");
     }
+    if (pointCount == 0) {// no points: no nodes and no voxels
+        mData.nodeCount[0] = mData.nodeCount[1] = mData.nodeCount[2] = 0;
+        mData.voxelCount = 0;
+        mMaxPointsPerLeaf = 0u;
+        return;
+    }
 
     mMaxPointsPerVoxel = math::Min(mMaxPointsPerVoxel, pointCount);
     int iterCounter = 0;
@@ -636,24 +845,18 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
         bool operator<(const Foo &rhs) const {return density < rhs.density || (density == rhs.density && dx < rhs.dx);}
     } min{0.0, 1}, max{0.0, 0};// min: as dx -> 0 density -> 1 point per voxel, max: density is 0 i.e. undefined
 
-    // Declared ahead of the search loop below: d_keys and d_node_count carry
-    // results past it, and the event is recorded and re-used across iterations
-    // (previously it was re-created per iteration, leaking the prior handle).
+    // Points are sorted by their offset within a root tile, then stably by tile, which leaves
+    // them in voxel order without the host knowing the tile count. Every node and voxel count
+    // is then computed on the device and read back in one copy, which sizes the per-level
+    // arrays exactly. Point grids also read back their densities, for the voxel-size search
+    // and the points-per-leaf limit.
     BufT<uint64_t> keysScratch(mStream, this->ref(), 0, nanovdb::cuda::noInit);
     BufT<uint32_t> indxScratch(mStream, this->ref(), 0, nanovdb::cuda::noInit);
-    BufT<uint32_t> nodeCountScratch(mStream, this->ref(), 0, nanovdb::cuda::noInit);
+    BufT<detail::NodeCounts> countsScratch(mStream, this->ref(), 1, nanovdb::cuda::noInit);
+    BufT<uint32_t> runCountScratch(mStream, this->ref(), 1, nanovdb::cuda::noInit);// run counts the host already has
     uint64_t *d_keys = nullptr;
-    uint32_t *d_indx = nullptr, *d_points_per_tile = nullptr, *d_node_count = nullptr;
-    // Owns the copy event so the too-many-points-per-leaf throw below cannot
-    // leak the handle.
-    struct EventGuard {
-        cudaEvent_t event;
-        EventGuard() { cudaCheck(cudaEventCreate(&event)); }
-        ~EventGuard() { cudaCheck(cudaEventDestroy(event)); }
-        EventGuard(const EventGuard&) = delete;
-        EventGuard& operator=(const EventGuard&) = delete;
-    } eventGuard;
-    cudaEvent_t copyEvent = eventGuard.event;
+    uint32_t *d_indx = nullptr;
+    const auto pointIndex = ::cuda::make_counting_iterator<uint32_t>(0);
 
     // Bisection search for the voxel size dx that yields the target point
     // density: each iteration builds tile and voxel keys at the current dx,
@@ -672,81 +875,55 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
         d_keys = keysScratch.data();
         d_indx = indxScratch.data();
 
+        if (mVerbose==2) mTimer.restart("Generate in-tile offset keys");
+        util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, detail::TileOffsetKeyFunctor<BuildT, PtrT>(), mDeviceData, points, d_keys, d_indx);
+        cudaCheckError();
+        if (mVerbose==2) mTimer.restart("DeviceRadixSort of "+std::to_string(pointCount)+" in-tile offset keys");
+        CALL_CUBS(DeviceRadixSort::SortPairs, d_keys, mData.d_keys, d_indx, mData.d_indx, pointCount, 0, 36);// 15+12+9 bits
+
         if (mVerbose==2) mTimer.restart("Generate tile keys");
-        util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, TileKeyFunctor<BuildT, PtrT>(), mDeviceData, points, d_keys, d_indx);
+        util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, detail::PermutedTileKeyFunctor<BuildT, PtrT>(), mDeviceData, points, mData.d_indx, d_keys);
         cudaCheckError();
         if (mVerbose==2) mTimer.restart("DeviceRadixSort of "+std::to_string(pointCount)+" tile keys");
-        CALL_CUBS(DeviceRadixSort::SortPairs, d_keys, mData.d_keys, d_indx, mData.d_indx, pointCount, 0, 63);// 21 bits per coord
-        mIndxBuf.swap(indxScratch);// the sorted indices' owner is now indxScratch
-        d_indx = indxScratch.data();// sorted indices
-        mData.d_indx = mIndxBuf.data();// receives the voxel-sorted indices below
+        CALL_CUBS(DeviceRadixSort::SortPairs, d_keys, mData.d_keys, mData.d_indx, d_indx, pointCount, 0, 63);// 21 bits per coord; stable, so each tile stays in voxel order
+        mIndxBuf.swap(indxScratch);// mIndxBuf now owns the voxel-sorted indices
+        mData.d_indx = mIndxBuf.data();
+        d_indx = indxScratch.data();// free: receives the tile ranks
 
-        if (mVerbose==2) mTimer.restart("Allocate runs");
-        BufT<uint32_t> pointsPerTileScratch(mStream, this->ref(), pointCount, nanovdb::cuda::noInit);
-        d_points_per_tile = pointsPerTileScratch.data();
-        nodeCountScratch = BufT<uint32_t>(mStream, this->ref(), 3, nanovdb::cuda::noInit);
-        d_node_count = nodeCountScratch.data();
+        if (mVerbose==2) mTimer.restart("Generate voxel keys");
+        CALL_CUBS(DeviceScan::InclusiveSum, ::cuda::make_transform_iterator(pointIndex, detail::TileStartFlag{mData.d_keys}), d_indx, pointCount);
+        util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, detail::RankedVoxelKeyFunctor<BuildT, PtrT>(), mDeviceData, points, mData.d_indx, d_indx, mData.d_keys, d_keys);
+        cudaCheckError();
+        indxScratch.destroy(); d_indx = nullptr;
 
-        if (mVerbose==2) mTimer.restart("DeviceRunLengthEncode tile keys");
-        CALL_CUBS(DeviceRunLengthEncode::Encode, mData.d_keys, d_keys, d_points_per_tile, d_node_count+2, pointCount);
-        cudaCheck(cudaMemcpyAsync(mData.nodeCount+2, d_node_count+2, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
+        if (mVerbose==2) mTimer.restart("Count nodes and voxels");
+        CALL_CUBS(DeviceReduce::Reduce, ::cuda::make_transform_iterator(pointIndex, detail::NodeStarts{mData.d_keys}), countsScratch.data(), pointCount, detail::SumNodeCounts(), detail::NodeCounts{0u, 0u, 0u, 0u});
+        detail::NodeCounts counts;
+        cudaCheck(cudaMemcpyAsync(&counts, countsScratch.data(), sizeof(counts), cudaMemcpyDeviceToHost, mStream));
         cudaCheck(cudaStreamSynchronize(mStream));
+        mData.nodeCount[0] = counts.leaf;
+        mData.nodeCount[1] = counts.lower;
+        mData.nodeCount[2] = counts.upper;
+        mData.voxelCount   = counts.voxel;
+
         mTileKeysBuf = BufT<uint64_t>(mStream, this->ref(), mData.nodeCount[2], nanovdb::cuda::noInit);
         mData.d_tile_keys = mTileKeysBuf.data();
         cudaCheck(cudaMemcpyAsync(mData.d_tile_keys, d_keys, mData.nodeCount[2]*sizeof(uint64_t), cudaMemcpyDeviceToDevice, mStream));
 
-        static constexpr uint32_t SEGMENTED_SORT_TILE_THRESHOLD = 32;
-        if (mData.nodeCount[2] >= SEGMENTED_SORT_TILE_THRESHOLD) {
-            // Bulk segmented sort: one kernel launch + one segmented radix sort (faster for many tiles)
-            if (mVerbose==2) mTimer.restart("Segmented radix sort of " + std::to_string(pointCount) + " voxel keys in " + std::to_string(mData.nodeCount[2]) + " tiles");
-            BufT<uint32_t> tileOffsetsScratch(mStream, this->ref(), mData.nodeCount[2]+1, nanovdb::cuda::noInit);
-            auto *d_tile_offsets = tileOffsetsScratch.data();
-            cudaCheck(cudaMemsetAsync(d_tile_offsets, 0, sizeof(uint32_t), mStream));
-            CALL_CUBS(DeviceScan::InclusiveSum, d_points_per_tile, d_tile_offsets + 1, mData.nodeCount[2]);
-            pointsPerTileScratch.destroy(); d_points_per_tile = nullptr;
-
-            util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, BulkVoxelKeyFunctor<BuildT, PtrT>(), mDeviceData, points, d_tile_offsets, mData.nodeCount[2], d_keys, d_indx, uint32_t(0));
-            cudaCheckError();
-            CALL_CUBS(DeviceSegmentedRadixSort::SortPairs, d_keys, mData.d_keys, d_indx, mData.d_indx, (int)pointCount, (int)mData.nodeCount[2], d_tile_offsets, d_tile_offsets + 1, 0, 36);
-        } else {
-            // Serial per-tile sort: individual kernel + sort per tile (lower overhead for few tiles)
-            if (mVerbose==2) mTimer.restart("DeviceRadixSort of " + std::to_string(pointCount) + " voxel keys in " + std::to_string(mData.nodeCount[2]) + " tiles");
-            uint32_t *points_per_tile = new uint32_t[mData.nodeCount[2]];
-            cudaCheck(cudaMemcpyAsync(points_per_tile, d_points_per_tile, mData.nodeCount[2]*sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
-            pointsPerTileScratch.destroy(); d_points_per_tile = nullptr;
-            for (uint32_t id = 0, offset = 0; id < mData.nodeCount[2]; ++id) {
-                const uint32_t count = points_per_tile[id];
-                util::cuda::offsetLambdaKernel<<<numBlocks(count), mNumThreads, 0, mStream>>>(count, offset, VoxelKeyFunctor<BuildT, PtrT>(), mDeviceData, points, id, d_keys, d_indx);
-                cudaCheckError();
-                CALL_CUBS(DeviceRadixSort::SortPairs, d_keys + offset, mData.d_keys + offset, d_indx + offset, mData.d_indx + offset, count, 0, 36);
-                offset += count;
-            }
-            delete [] points_per_tile;
-        }
-        indxScratch.destroy(); d_indx = nullptr;// tile-order copy, superseded by the voxel sort
-
         if (mVerbose==2) mTimer.restart("Count points per voxel");
-
-        mPointsPerVoxelBuf = BufT<uint32_t>(mStream, this->ref(), pointCount, nanovdb::cuda::noInit);
+        mPointsPerVoxelBuf = BufT<uint32_t>(mStream, this->ref(), mData.voxelCount, nanovdb::cuda::noInit);
         mData.pointsPerVoxel = mPointsPerVoxelBuf.data();
-        BufT<uint32_t> voxelCountScratch(mStream, this->ref(), 1, nanovdb::cuda::noInit);
-        uint32_t *d_voxel_count = voxelCountScratch.data();
-        CALL_CUBS(DeviceRunLengthEncode::Encode, mData.d_keys, d_keys, mData.pointsPerVoxel, d_voxel_count, pointCount);
-        cudaCheck(cudaMemcpyAsync(&mData.voxelCount, d_voxel_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
-        cudaCheck(cudaEventRecord(copyEvent, mStream));
-        voxelCountScratch.destroy(); d_voxel_count = nullptr;
+        CALL_CUBS(DeviceRunLengthEncode::Encode, mData.d_keys, d_keys, mData.pointsPerVoxel, runCountScratch.data(), pointCount);
 
         if (util::is_same<BuildT, Point>::value) {
             if (mVerbose==2) mTimer.restart("Count max points per voxel");
             BufT<uint32_t> maxPointsPerVoxelScratch(mStream, this->ref(), 1, nanovdb::cuda::noInit);
             uint32_t *d_maxPointsPerVoxel = maxPointsPerVoxelScratch.data(), maxPointsPerVoxel;
-            cudaCheck(cudaEventSynchronize(copyEvent));
             CALL_CUBS(DeviceReduce::Max, mData.pointsPerVoxel, d_maxPointsPerVoxel, mData.voxelCount);
             cudaCheck(cudaMemcpyAsync(&maxPointsPerVoxel, d_maxPointsPerVoxel, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
-            cudaCheck(cudaEventRecord(copyEvent, mStream));
+            cudaCheck(cudaStreamSynchronize(mStream));
             maxPointsPerVoxelScratch.destroy(); d_maxPointsPerVoxel = nullptr;
             double dx = mData.map.getVoxelSize()[0];
-            cudaCheck(cudaEventSynchronize(copyEvent));
             if (++iterCounter >= mMaxIterations || pointCount == 1u || math::Abs((int)maxPointsPerVoxel - (int)mMaxPointsPerVoxel) <= mTolerance) {
                 mMaxPointsPerVoxel = maxPointsPerVoxel;
             } else {
@@ -771,7 +948,6 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
                 mIndxBuf.destroy();          mData.d_indx = nullptr;
                 keysScratch.destroy();       d_keys = nullptr;
                 mTileKeysBuf.destroy();      mData.d_tile_keys = nullptr;
-                nodeCountScratch.destroy();  d_node_count = nullptr;
                 mPointsPerVoxelBuf.destroy();mData.pointsPerVoxel = nullptr;
                 continue;
             }
@@ -781,45 +957,35 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
     if (iterCounter>1 && mVerbose) std::cerr << "Used " << iterCounter << " attempts to determine dx that produces a target dpoint denisty\n\n";
 
     if (mVerbose==2) mTimer.restart("Compute prefix sum of points per voxel");
-    cudaCheck(cudaEventSynchronize(copyEvent));
     mPointsPerVoxelPrefixBuf = BufT<uint32_t>(mStream, this->ref(), mData.voxelCount, nanovdb::cuda::noInit);
     mData.pointsPerVoxelPrefix = mPointsPerVoxelPrefixBuf.data();
     CALL_CUBS(DeviceScan::ExclusiveSum, mData.pointsPerVoxel, mData.pointsPerVoxelPrefix, mData.voxelCount);
 
-    mPointsPerLeafBuf = BufT<uint32_t>(mStream, this->ref(), pointCount, nanovdb::cuda::noInit);
+    mPointsPerLeafBuf = BufT<uint32_t>(mStream, this->ref(), mData.nodeCount[0], nanovdb::cuda::noInit);
     mData.pointsPerLeaf = mPointsPerLeafBuf.data();
-    CALL_CUBS(DeviceRunLengthEncode::Encode, thrust::make_transform_iterator(mData.d_keys, ShiftRight<9>()), d_keys, mData.pointsPerLeaf, d_node_count, pointCount);
-    cudaCheck(cudaMemcpyAsync(mData.nodeCount, d_node_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
-    cudaCheck(cudaEventRecord(copyEvent, mStream));
+    mLeafKeysBuf = BufT<uint64_t>(mStream, this->ref(), mData.nodeCount[0], nanovdb::cuda::noInit);
+    mData.d_leaf_keys = mLeafKeysBuf.data();
+    CALL_CUBS(DeviceRunLengthEncode::Encode, ::cuda::make_transform_iterator(mData.d_keys, ShiftRight<9>()), mData.d_leaf_keys, mData.pointsPerLeaf, runCountScratch.data(), pointCount);
 
     if constexpr(util::is_same<BuildT, Point>::value) {
         BufT<uint32_t> maxPointsPerLeafScratch(mStream, this->ref(), 1, nanovdb::cuda::noInit);
         uint32_t *d_maxPointsPerLeaf = maxPointsPerLeafScratch.data();
-        cudaCheck(cudaEventSynchronize(copyEvent));
         CALL_CUBS(DeviceReduce::Max, mData.pointsPerLeaf, d_maxPointsPerLeaf, mData.nodeCount[0]);
         cudaCheck(cudaMemcpyAsync(&mMaxPointsPerLeaf, d_maxPointsPerLeaf, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
+        cudaCheck(cudaStreamSynchronize(mStream));
         //printf("\n Leaf count = %u, max points per leaf = %u\n", mData.nodeCount[0], mMaxPointsPerLeaf);
         if (mMaxPointsPerLeaf > std::numeric_limits<uint16_t>::max()) {
             throw std::runtime_error("Too many points per leaf: "+std::to_string(mMaxPointsPerLeaf));
         }
     }
 
-    cudaCheck(cudaEventSynchronize(copyEvent));
     mPointsPerLeafPrefixBuf = BufT<uint32_t>(mStream, this->ref(), mData.nodeCount[0], nanovdb::cuda::noInit);
     mData.pointsPerLeafPrefix = mPointsPerLeafPrefixBuf.data();
     CALL_CUBS(DeviceScan::ExclusiveSum, mData.pointsPerLeaf, mData.pointsPerLeafPrefix, mData.nodeCount[0]);
 
-    cudaCheck(cudaStreamSynchronize(mStream));
-    mLeafKeysBuf = BufT<uint64_t>(mStream, this->ref(), mData.nodeCount[0], nanovdb::cuda::noInit);
-    mData.d_leaf_keys = mLeafKeysBuf.data();
-    cudaCheck(cudaMemcpyAsync(mData.d_leaf_keys, d_keys, mData.nodeCount[0]*sizeof(uint64_t), cudaMemcpyDeviceToDevice, mStream));
-
-    CALL_CUBS(DeviceSelect::Unique, thrust::make_transform_iterator(mData.d_leaf_keys, ShiftRight<12>()), d_keys, d_node_count+1, mData.nodeCount[0]);// count lower nodes
-    cudaCheck(cudaMemcpyAsync(mData.nodeCount+1, d_node_count+1, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
-    cudaCheck(cudaStreamSynchronize(mStream));
     mLowerKeysBuf = BufT<uint64_t>(mStream, this->ref(), mData.nodeCount[1], nanovdb::cuda::noInit);
     mData.d_lower_keys = mLowerKeysBuf.data();
-    cudaCheck(cudaMemcpyAsync(mData.d_lower_keys, d_keys, mData.nodeCount[1]*sizeof(uint64_t), cudaMemcpyDeviceToDevice, mStream));
+    CALL_CUBS(DeviceSelect::Unique, ::cuda::make_transform_iterator(mData.d_leaf_keys, ShiftRight<12>()), mData.d_lower_keys, runCountScratch.data(), mData.nodeCount[0]);// lower nodes
 
     if (mVerbose==2) mTimer.stop();
 
@@ -855,11 +1021,11 @@ inline BufferT PointsToGrid<BuildT, ResourceT>::getBuffer(const PtrT, size_t poi
     mData.leaf  = mData.lower + NanoLower<BuildT>::memUsage()*mData.nodeCount[1]; // lower internal nodes ends and leaf nodes begin
     mData.meta  = mData.leaf  + NanoLeaf<BuildT>::DataType::memUsage()*mData.nodeCount[0];// leaf nodes end and blind meta data begins
     mData.blind = mData.meta  + sizeof(GridBlindMetaData)*int( mPointType!=PointType::Disable ); // meta data ends and blind data begins
-    mData.size  = mData.blind + pointCount*sizeofPoint();// end of buffer
+    // padded like GridBlindMetaData::blindDataSize, so the grid size stays a multiple of
+    // NANOVDB_DATA_ALIGNMENT and the next grid in a multi-grid buffer starts aligned
+    mData.size  = mData.blind + math::AlignUp<NANOVDB_DATA_ALIGNMENT>(pointCount*sizeofPoint());// end of buffer
 
-    int device = 0;
-    cudaGetDevice(&device);
-    auto buffer = nanovdb::cuda::detail::createDeviceStorage<BufferT>(mData.size, &pool, device, mStream); // only allocate buffer on the device
+    auto buffer = nanovdb::cuda::detail::createDeviceStorage<BufferT>(mData.size, &pool, mStream);
 
     mData.d_bufferPtr = nanovdb::cuda::detail::deviceStorageData(buffer);
     if (mData.d_bufferPtr == nullptr) throw std::runtime_error("The grid buffer type produced no device-accessible memory");
@@ -893,9 +1059,15 @@ struct BuildGridTreeRootFunctor
         // process Tree
         auto &tree = d_data->getTree();
         tree.setRoot(&root);
-        tree.setFirstNode(&d_data->getUpper(0));
-        tree.setFirstNode(&d_data->getLower(0));
-        tree.setFirstNode(&d_data->getLeaf(0));
+        if (d_data->nodeCount[0]) {
+            tree.setFirstNode(&d_data->getUpper(0));
+            tree.setFirstNode(&d_data->getLower(0));
+            tree.setFirstNode(&d_data->getLeaf(0));
+        } else {// empty grid
+            tree.template setFirstNode<NanoUpper<BuildT>>(nullptr);
+            tree.template setFirstNode<NanoLower<BuildT>>(nullptr);
+            tree.template setFirstNode<NanoLeaf<BuildT>>(nullptr);
+        }
         tree.mNodeCount[2] = d_data->nodeCount[2];
         tree.mNodeCount[1] = d_data->nodeCount[1];
         tree.mNodeCount[0] = d_data->nodeCount[0];
@@ -907,12 +1079,14 @@ struct BuildGridTreeRootFunctor
         // process Grid
         auto &grid = d_data->getGrid();
         grid.init({GridFlags::HasBBox, GridFlags::IsBreadthFirst}, d_data->size, d_data->map, toGridType<BuildT>());
+        if (d_data->nodeCount[0] == 0) grid.mFlags.setMaskOff(GridFlags::HasBBox);// an empty grid has no bbox
         grid.mChecksum = ~uint64_t(0);// set all bits on which means it's disabled
-        grid.mBlindMetadataCount  = util::is_same<BuildT, Point>::value;// ? 1u : 0u;
+        grid.mBlindMetadataCount  = util::is_same<BuildT, Point>::value && pointType != PointType::Disable;
         grid.mBlindMetadataOffset = d_data->meta;
         if (pointType != PointType::Disable) {
-            const auto lastLeaf = tree.mNodeCount[0] - 1;
-            grid.mData1 = d_data->pointsPerLeafPrefix[lastLeaf] + d_data->pointsPerLeaf[lastLeaf];
+            if (const uint32_t leafCount = tree.mNodeCount[0]) {
+                grid.mData1 = d_data->pointsPerLeafPrefix[leafCount - 1] + d_data->pointsPerLeaf[leafCount - 1];
+            }
             auto &meta = d_data->getMeta();
             meta.mDataOffset = sizeof(GridBlindMetaData);// blind data is placed right after this meta data
             meta.mValueCount = pointCount;
@@ -1001,6 +1175,7 @@ struct BuildGridTreeRootFunctor
             }
         } else if constexpr(BuildTraits<BuildT>::is_onindex) {
             grid.mGridClass = GridClass::IndexGrid;
+            if (d_data->nodeCount[0] == 0) grid.mData1 = 1u;// the background value only
         } else if constexpr(BuildTraits<BuildT>::is_offindex) {
             grid.mData1 = 1u + 512u*d_data->nodeCount[0];
             grid.mGridClass = GridClass::IndexGrid;
@@ -1309,7 +1484,7 @@ inline void PointsToGrid<BuildT, ResourceT>::encodePoints(const PtrT points, siz
         break;
     case PointType::Default:
         util::cuda::lambdaKernel<<<numBlocks(pointCount), mNumThreads, 0, mStream>>>(pointCount, [=] __device__(size_t tid, PointsToGridData<Point> *d_data) {
-            d_data->template getPoint<typename pointer_traits<PtrT>::element_type>(tid) = points[d_data->d_indx[tid]];
+            d_data->template getPoint<typename util::remove_const<typename pointer_traits<PtrT>::element_type>::type>(tid) = points[d_data->d_indx[tid]];
         }, mDeviceData); cudaCheckError();
         break;
     default:
@@ -1416,10 +1591,29 @@ inline void PointsToGrid<BuildT, ResourceT>::processBBox()
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
+namespace detail {
+
+/// @brief Merges the per-set handles built by the point-set overloads,
+///        allocating the result through @c buffer's resource; merging no
+///        handles gives an empty handle over that resource.
+template<typename BufferT>
+GridHandle<BufferT> mergeBuiltHandles(const std::vector<GridHandle<BufferT>> &handles, const BufferT &buffer, cudaStream_t stream)
+{
+    static_assert(BufferHasDeviceSingle<BufferT>::value, "the point-set overloads build into a single-space device buffer");
+    // explicit template arguments: MSVC cannot deduce the template-template VectorT
+    return nanovdb::cuda::mergeGridHandles<BufferT, std::vector>(handles, stream, &buffer);
+}
+
+}// namespace detail
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
 template<typename BuildT, typename PtrT, typename BufferT, typename ResourceT>
-GridHandle<BufferT>// Grid<BuildT>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>// Grid<BuildT>
 voxelsToGrid(const PtrT d_ijk, size_t voxelCount, double voxelSize, const BufferT &buffer, cudaStream_t stream)
 {
+    static_assert(!std::is_arithmetic<BufferT>::value && !std::is_null_pointer<BufferT>::value,
+                  "voxelsToGrid: pass a cudaStream_t, e.g. cudaStream_t(0), to select the resource form");
     PointsToGrid<BuildT, ResourceT> converter(voxelSize, Vec3d(0.0), stream);
     return converter.getHandle(d_ijk, voxelCount, buffer);
 }
@@ -1427,9 +1621,26 @@ voxelsToGrid(const PtrT d_ijk, size_t voxelCount, double voxelSize, const Buffer
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 template<typename PtrT, typename BufferT, typename ResourceT>
-GridHandle<BufferT>// Grid<Point> with PointType coordinates as blind data
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>// Grid<Point> with PointType coordinates as blind data
+pointsToGrid(const PtrT d_xyz, int pointCount, double voxelSize, PointType type, const BufferT &buffer, cudaStream_t stream)
+{
+    static_assert(!std::is_arithmetic<BufferT>::value && !std::is_null_pointer<BufferT>::value,
+                  "pointsToGrid: pass a cudaStream_t, e.g. cudaStream_t(0), to select the resource form");
+    detail::checkPointCount(pointCount, "PointsToGrid");
+    PointsToGrid<Point, ResourceT> converter(voxelSize, Vec3d(0.0), stream);
+    converter.setPointType(type);
+    return converter.getHandle(d_xyz, pointCount, buffer);
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename PtrT, typename BufferT, typename ResourceT>
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>// Grid<Point> with PointType coordinates as blind data
 pointsToGrid(const PtrT d_xyz, int pointCount, int maxPointsPerVoxel, int tolerance, int maxIterations, PointType type, const BufferT &buffer, cudaStream_t stream)
 {
+    static_assert(!std::is_arithmetic<BufferT>::value && !std::is_null_pointer<BufferT>::value,
+                  "pointsToGrid: pass a cudaStream_t, e.g. cudaStream_t(0), to select the resource form");
+    detail::checkPointCount(pointCount, "PointsToGrid");
     PointsToGrid<Point, ResourceT> converter(maxPointsPerVoxel, tolerance, maxIterations, stream);
     converter.setPointType(type);
     return converter.getHandle(d_xyz, pointCount, buffer);
@@ -1438,79 +1649,117 @@ pointsToGrid(const PtrT d_xyz, int pointCount, int maxPointsPerVoxel, int tolera
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 template<typename BuildT, typename PtrT, typename BufferT, typename ResourceT>
-GridHandle<BufferT>
-pointsToGrid(std::vector<std::tuple<const PtrT,size_t,double,PointType>> vec, const BufferT &buffer, cudaStream_t stream)
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
+pointsToGrid(const std::vector<std::tuple<const PtrT,size_t,double,PointType>> &vec, const BufferT &buffer, cudaStream_t stream)
 {
+    static_assert(!std::is_arithmetic<BufferT>::value && !std::is_null_pointer<BufferT>::value,
+                  "pointsToGrid: pass a cudaStream_t, e.g. cudaStream_t(0), to select the resource form");
+    static_assert(util::is_same<BuildT, Point>::value, "pointsToGrid over a point set builds NanoGrid<Point>");
     std::vector<GridHandle<BufferT>> handles;
-    for (auto &p : vec) handles.push_back(pointsToGrid<BuildT, PtrT, BufferT, ResourceT>(std::get<0>(p), std::get<1>(p), std::get<2>(p), std::get<3>(p), buffer, stream));
-    return mergeDeviceGrids(handles, stream);
+    for (auto &p : vec) {
+        PointsToGrid<Point, ResourceT> converter(std::get<2>(p), Vec3d(0.0), stream);
+        converter.setPointType(std::get<3>(p));
+        handles.push_back(converter.getHandle(std::get<0>(p), std::get<1>(p), buffer));
+    }
+    return detail::mergeBuiltHandles(handles, buffer, stream);
 }
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 template<typename BuildT, typename PtrT, typename BufferT, typename ResourceT>
-GridHandle<BufferT>
-voxelsToGrid(std::vector<std::tuple<const PtrT,size_t,double>> vec, const BufferT &buffer, cudaStream_t stream)
+nanovdb::cuda::detail::PrototypeFormResult<BufferT, GridHandle<BufferT>>
+voxelsToGrid(const std::vector<std::tuple<const PtrT,size_t,double>> &vec, const BufferT &buffer, cudaStream_t stream)
 {
+    static_assert(!std::is_arithmetic<BufferT>::value && !std::is_null_pointer<BufferT>::value,
+                  "voxelsToGrid: pass a cudaStream_t, e.g. cudaStream_t(0), to select the resource form");
     std::vector<GridHandle<BufferT>> handles;
     for (auto &p : vec) handles.push_back(voxelsToGrid<BuildT, PtrT, BufferT, ResourceT>(std::get<0>(p), std::get<1>(p), std::get<2>(p), buffer, stream));
-    return mergeDeviceGrids(handles, stream);
+    return detail::mergeBuiltHandles(handles, buffer, stream);
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename BuildT, typename PtrT, typename ResourceT>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+voxelsToGrid(const PtrT d_ijk, size_t voxelCount, double voxelSize, cudaStream_t stream, ResourceT resource)
+{
+    static_assert(nanovdb::cuda::is_async_resource<ResourceT>::value,
+                  "the GPU tools allocate stream-ordered scratch: pass an AsyncResource, or wrap a synchronous one in cuda::AsyncFromSync");
+    using BufferT = nanovdb::cuda::Buffer<std::byte, ResourceT>;
+    PointsToGrid<BuildT, ResourceT> converter(voxelSize, Vec3d(0.0), stream, resource);
+    return converter.getHandle(d_ijk, voxelCount, BufferT(stream, resource, 0, nanovdb::cuda::noInit));
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename PtrT, typename ResourceT>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const PtrT d_xyz, int pointCount, double voxelSize, PointType type, cudaStream_t stream, ResourceT resource)
+{
+    static_assert(nanovdb::cuda::is_async_resource<ResourceT>::value,
+                  "the GPU tools allocate stream-ordered scratch: pass an AsyncResource, or wrap a synchronous one in cuda::AsyncFromSync");
+    detail::checkPointCount(pointCount, "PointsToGrid");
+    using BufferT = nanovdb::cuda::Buffer<std::byte, ResourceT>;
+    PointsToGrid<Point, ResourceT> converter(voxelSize, Vec3d(0.0), stream, resource);
+    converter.setPointType(type);
+    return converter.getHandle(d_xyz, pointCount, BufferT(stream, resource, 0, nanovdb::cuda::noInit));
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename PtrT, typename ResourceT>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const PtrT d_xyz, int pointCount, int maxPointsPerVoxel, int tolerance, int maxIterations, PointType type,
+             cudaStream_t stream, ResourceT resource)
+{
+    static_assert(nanovdb::cuda::is_async_resource<ResourceT>::value,
+                  "the GPU tools allocate stream-ordered scratch: pass an AsyncResource, or wrap a synchronous one in cuda::AsyncFromSync");
+    detail::checkPointCount(pointCount, "PointsToGrid");
+    using BufferT = nanovdb::cuda::Buffer<std::byte, ResourceT>;
+    PointsToGrid<Point, ResourceT> converter(maxPointsPerVoxel, tolerance, maxIterations, stream, resource);
+    converter.setPointType(type);
+    return converter.getHandle(d_xyz, pointCount, BufferT(stream, resource, 0, nanovdb::cuda::noInit));
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename BuildT, typename PtrT, typename ResourceT>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+pointsToGrid(const std::vector<std::tuple<const PtrT,size_t,double,PointType>> &vec, cudaStream_t stream, ResourceT resource)
+{
+    static_assert(nanovdb::cuda::is_async_resource<ResourceT>::value,
+                  "the GPU tools allocate stream-ordered scratch: pass an AsyncResource, or wrap a synchronous one in cuda::AsyncFromSync");
+    static_assert(util::is_same<BuildT, Point>::value, "pointsToGrid over a point set builds NanoGrid<Point>");
+    using BufferT = nanovdb::cuda::Buffer<std::byte, ResourceT>;
+    const BufferT proto(stream, resource, 0, nanovdb::cuda::noInit);
+    std::vector<GridHandle<BufferT>> handles;
+    for (auto &p : vec) {
+        PointsToGrid<Point, ResourceT> converter(std::get<2>(p), Vec3d(0.0), stream, resource);
+        converter.setPointType(std::get<3>(p));
+        handles.push_back(converter.getHandle(std::get<0>(p), std::get<1>(p), proto));
+    }
+    return detail::mergeBuiltHandles(handles, proto, stream);
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+template<typename BuildT, typename PtrT, typename ResourceT>
+typename util::enable_if<(nanovdb::cuda::is_resource<ResourceT>::value || nanovdb::cuda::is_async_resource<ResourceT>::value), GridHandle<nanovdb::cuda::Buffer<std::byte, ResourceT>>>::type
+voxelsToGrid(const std::vector<std::tuple<const PtrT,size_t,double>> &vec, cudaStream_t stream, ResourceT resource)
+{
+    static_assert(nanovdb::cuda::is_async_resource<ResourceT>::value,
+                  "the GPU tools allocate stream-ordered scratch: pass an AsyncResource, or wrap a synchronous one in cuda::AsyncFromSync");
+    using BufferT = nanovdb::cuda::Buffer<std::byte, ResourceT>;
+    const BufferT proto(stream, resource, 0, nanovdb::cuda::noInit);
+    std::vector<GridHandle<BufferT>> handles;
+    for (auto &p : vec) {
+        PointsToGrid<BuildT, ResourceT> converter(std::get<2>(p), Vec3d(0.0), stream, resource);
+        handles.push_back(converter.getHandle(std::get<0>(p), std::get<1>(p), proto));
+    }
+    return detail::mergeBuiltHandles(handles, proto, stream);
 }
 
 }// namespace tools::cuda ======================================================================================================================================
-
-//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-template<typename PtrT, typename BufferT = cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-[[deprecated("Use cuda::pointsToGrid instead")]]
-GridHandle<BufferT>
-cudaPointsToGrid(const PtrT dWorldPoints,
-                 int pointCount,
-                 double voxelSize = 1.0,
-                 PointType type = PointType::Default,
-                 const BufferT &buffer = BufferT(),
-                 cudaStream_t stream = 0)
-{
-    return tools::cuda::pointsToGrid<PtrT, BufferT, ResourceT>(dWorldPoints, pointCount, voxelSize, type, buffer, stream);
-}
-
-//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-template<typename BuildT, typename PtrT, typename BufferT = cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-[[deprecated("Use cuda::pointsToGrid instead")]]
-GridHandle<BufferT>
-cudaPointsToGrid(std::vector<std::tuple<const PtrT,size_t,double,PointType>> pointSet,
-                 const BufferT &buffer = BufferT(),
-                 cudaStream_t stream = 0)
-{
-    return tools::cuda::pointsToGrid<BuildT, PtrT, BufferT, ResourceT>(pointSet, buffer, stream);
-}
-
-//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-template<typename BuildT, typename PtrT, typename BufferT = cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-[[deprecated("Use cuda::voxelsToGrid instead")]]
-GridHandle<BufferT>
-cudaVoxelsToGrid(const PtrT dGridVoxels,
-                 size_t voxelCount,
-                 double voxelSize = 1.0,
-                 const BufferT &buffer = BufferT(),
-                 cudaStream_t stream = 0)
-{
-    return tools::cuda::voxelsToGrid<BuildT, PtrT, BufferT, ResourceT>(dGridVoxels, voxelCount, voxelSize, buffer, stream);
-}
-
-//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-template<typename BuildT, typename PtrT, typename BufferT = cuda::DualDeviceBuffer, typename ResourceT = nanovdb::cuda::DeviceResource>
-[[deprecated("Use cuda::voxelsToGrid instead")]]
-GridHandle<BufferT>
-cudaVoxelsToGrid(std::vector<std::tuple<const PtrT, size_t, double>> pointSet,
-                 const BufferT &buffer = BufferT(),
-                 cudaStream_t stream = 0)
-{
-    return tools::cuda::voxelsToGrid<BuildT, PtrT, BufferT, ResourceT>(pointSet, buffer, stream);
-}
 
 }// namespace nanovdb
 

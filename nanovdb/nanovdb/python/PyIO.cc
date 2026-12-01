@@ -4,12 +4,16 @@
 
 #include <nanovdb/io/IO.h>
 #ifdef NANOVDB_USE_CUDA
-#include <nanovdb/cuda/DeviceBuffer.h>
+#include "cuda/PyDeviceGridHandle.h"
 #endif
 
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/bind_vector.h>
+
+#include <stdexcept> // for std::runtime_error
+#include <utility> // for std::forward, std::move
+#include <vector>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -76,7 +80,7 @@ void defineFileGridMetaData(nb::module_& m)
         "List of FileGridMetaData entries, one per grid in a .nvdb file.");
 }
 
-template<typename BufferT> void defineReadWriteGrid(nb::module_& m)
+void defineReadWriteGrid(nb::module_& m)
 {
     m.def("hasGrid", nb::overload_cast<const std::string&, const std::string&>(&io::hasGrid), "fileName"_a, "gridName"_a,
           "Return True iff the .nvdb file at fileName contains a grid named gridName.");
@@ -94,14 +98,34 @@ template<typename BufferT> nb::list readGrids(const std::string& fileName, int v
     return handleList;
 }
 
-template<typename BufferT> void writeGrids(const std::string& fileName, nb::list handles, io::Codec codec, int verbose)
+// Calls f with the handle holding the host copy of the grids.
+template<typename F> void withHostHandle(const GridHandle<HostBuffer>& handle, const char*, F&& f)
 {
+    f(handle);
+}
+#ifdef NANOVDB_USE_CUDA
+template<typename F> void withHostHandle(const DeviceGridHandle& handle, const char* caller, F&& f)
+{
+    handle.withHost(caller, std::forward<F>(f));
+}
+#endif
+
+template<typename HandleT> void writeGrids(const std::string& fileName, nb::list handles, io::Codec codec, int verbose)
+{
+    // check every handle before truncating the file
+    std::vector<const HandleT*> hostHandles;
+    for (size_t i = 0; i < handles.size(); ++i) {
+        hostHandles.push_back(&nb::cast<const HandleT&>(handles[i]));
+        withHostHandle(*hostHandles.back(), "writeGrids", [](const auto& h) {
+            if (h.gridCount() == 0) throw std::runtime_error("writeGrids: a handle holds no grids");
+        });
+    }
     std::ofstream os(fileName, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!os.is_open()) {
         throw std::ios_base::failure("Unable to open file named \"" + fileName + "\" for output");
     }
-    for (size_t i = 0; i < handles.size(); ++i) {
-        nanovdb::io::writeGrid(os, nb::cast<const GridHandle<BufferT>&>(handles[i]), codec);
+    for (const HandleT* handle : hostHandles) {
+        withHostHandle(*handle, "writeGrids", [&](const auto& h) { nanovdb::io::writeGrid(os, h, codec); });
     }
     if (verbose) {
         std::cout << "Wrote " << handles.size() << " nanovdb::Grid(s) to file named \"" << fileName << "\"" << std::endl;
@@ -111,7 +135,7 @@ template<typename BufferT> void writeGrids(const std::string& fileName, nb::list
 void defineHostReadWriteGrid(nb::module_& m)
 {
     using BufferT = HostBuffer;
-    defineReadWriteGrid<BufferT>(m);
+    defineReadWriteGrid(m);
 
     m.def("writeGrid",
           nb::overload_cast<const std::string&, const GridHandle<BufferT>&, io::Codec, int>(&io::template writeGrid<BufferT>),
@@ -120,7 +144,7 @@ void defineHostReadWriteGrid(nb::module_& m)
           "codec"_a = io::Codec::NONE,
           "verbose"_a = 0,
           "Write the grids in handle to the .nvdb file at fileName using the given codec.");
-    m.def("writeGrids", &writeGrids<BufferT>, "fileName"_a, "handles"_a, "codec"_a = io::Codec::NONE, "verbose"_a = 0,
+    m.def("writeGrids", &writeGrids<GridHandle<BufferT>>, "fileName"_a, "handles"_a, "codec"_a = io::Codec::NONE, "verbose"_a = 0,
           "Write every GridHandle in the handles list to the .nvdb file at fileName.");
     m.def("readGrid",
           [](const std::string& fileName, int n, int verbose) {
@@ -143,38 +167,44 @@ void defineHostReadWriteGrid(nb::module_& m)
 }
 
 #ifdef NANOVDB_USE_CUDA
+void writeDeviceGrid(const std::string& fileName, const DeviceGridHandle& handle, io::Codec codec, int verbose)
+{
+    handle.withHost("writeGrid", [&](const auto& h) { io::writeGrid(fileName, h, codec, verbose); });
+}
+
+nb::list readDeviceGrids(const std::string& fileName, int verbose)
+{
+    auto     handles = io::readGrids<HostBuffer>(fileName, verbose);
+    nb::list handleList;
+    for (auto& h : handles) handleList.append(DeviceGridHandle(std::move(h)));
+    return handleList;
+}
+
+// The grids are read into the handle's host side.
 void defineDeviceReadWriteGrid(nb::module_& m)
 {
-    using BufferT = cuda::DualDeviceBuffer;
-    defineReadWriteGrid<BufferT>(m);
-
-    m.def("deviceWriteGrid",
-          nb::overload_cast<const std::string&, const GridHandle<BufferT>&, io::Codec, int>(&io::template writeGrid<BufferT>),
-          "fileName"_a,
-          "handle"_a,
-          "codec"_a = io::Codec::NONE,
-          "verbose"_a = 0,
-          "Write the grids in a device-backed handle to the .nvdb file at fileName.");
-    m.def("deviceWriteGrids", &writeGrids<BufferT>, "fileName"_a, "handles"_a, "codec"_a = io::Codec::NONE, "verbose"_a = 0,
-          "Write every device-backed GridHandle in handles to the .nvdb file at fileName.");
-    m.def("deviceReadGrid",
-          [](const std::string& fileName, int n, int verbose) {
-              return io::template readGrid<BufferT>(fileName, n, verbose);
-          },
-          "fileName"_a,
-          "n"_a = 0,
-          "verbose"_a = 0,
-          "Read the n-th grid from the .nvdb file at fileName into a fresh DeviceGridHandle.");
-    m.def("deviceReadGrid",
-          [](const std::string& fileName, const std::string& gridName, int verbose) {
-              return io::template readGrid<BufferT>(fileName, gridName, verbose);
-          },
-          "fileName"_a,
-          "gridName"_a,
-          "verbose"_a = 0,
-          "Read the grid named gridName from the .nvdb file at fileName into a fresh DeviceGridHandle.");
-    m.def("deviceReadGrids", &readGrids<BufferT>, "fileName"_a, "verbose"_a = 0,
-          "Read every grid from the .nvdb file at fileName into device-backed handles.");
+    m.def("deviceWriteGrid", &writeDeviceGrid, "fileName"_a, "handle"_a, "codec"_a = io::Codec::NONE, "verbose"_a = 0,
+          "Write the host copy of the grids in a DeviceGridHandle to the .nvdb file at fileName.");
+    m.def("deviceWriteGrids", &writeGrids<DeviceGridHandle>, "fileName"_a, "handles"_a, "codec"_a = io::Codec::NONE, "verbose"_a = 0,
+          "Write the host copy of every DeviceGridHandle in handles to the .nvdb file at fileName.");
+    m.def(
+        "deviceReadGrid",
+        [](const std::string& fileName, int n, int verbose) { return DeviceGridHandle(io::readGrid<HostBuffer>(fileName, n, verbose)); },
+        "fileName"_a,
+        "n"_a = 0,
+        "verbose"_a = 0,
+        "Read the n-th grid from the .nvdb file at fileName into the host side of a fresh DeviceGridHandle.");
+    m.def(
+        "deviceReadGrid",
+        [](const std::string& fileName, const std::string& gridName, int verbose) {
+            return DeviceGridHandle(io::readGrid<HostBuffer>(fileName, gridName, verbose));
+        },
+        "fileName"_a,
+        "gridName"_a,
+        "verbose"_a = 0,
+        "Read the grid named gridName from the .nvdb file at fileName into the host side of a fresh DeviceGridHandle.");
+    m.def("deviceReadGrids", &readDeviceGrids, "fileName"_a, "verbose"_a = 0,
+          "Read every grid from the .nvdb file at fileName into the host sides of fresh DeviceGridHandles.");
 }
 #endif
 

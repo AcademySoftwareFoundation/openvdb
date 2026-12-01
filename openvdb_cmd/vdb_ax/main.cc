@@ -466,7 +466,9 @@ void shortManPage [[noreturn]] (const ProgOptions& opts, int exitStatus = EXIT_F
     "usage: " << gProgName << " [command] [--help|-h] [-v] [<args>]\n" <<
     '\n' <<
     "CLI utility for processing OpenVDB data using AX.\n" <<
-    "Available [command] modes are: [execute|analyze|functions] (Default: execute).\n";
+    "Available [command] modes are: [execute|analyze|functions] (Default: execute).\n" <<
+    "    -debug|-info|-warn|-error|-fatal\n" <<
+    "        set the diagnostic message threshold (default: warn)\n";
     openvdb::ax::cli::usage(std::cerr, opts.mHelp.opts(), opts.mHelp.doc(), false);
     openvdb::ax::cli::usage(std::cerr, opts.mVerbose.opts(), opts.mVerbose.doc(), false);
     std::cerr << '\n';
@@ -791,9 +793,7 @@ main(int argc, char *argv[])
 
     if (opts.mMode.get() == openvdb::ax::VDB_AX_MODE::Execute) {
         // read vdb file data for
-        axlog("[INFO] Reading VDB data"
-            << (openvdb::io::Archive::isDelayedLoadingEnabled() ?
-                " (delay-load)" : "") << '\n');
+        axlog("[INFO] Reading VDB data" << '\n');
         for (const auto& filename : opts.mInputVDBFiles.get()) {
             openvdb::io::File file(filename);
             try {

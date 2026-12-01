@@ -10,7 +10,7 @@
 #include <nanovdb/HostBuffer.h>
 #include <nanovdb/tools/GridValidator.h>
 #ifdef NANOVDB_USE_CUDA
-#include <nanovdb/cuda/DeviceBuffer.h>
+#include "cuda/PyDeviceGridHandle.h"
 #endif
 
 #include <cstring>
@@ -32,7 +32,18 @@ template<typename BufferT> void defineValidateGrids(nb::module_& m)
 
 template void defineValidateGrids<HostBuffer>(nb::module_&);
 #ifdef NANOVDB_USE_CUDA
-template void defineValidateGrids<cuda::DualDeviceBuffer>(nb::module_&);
+// Validates the host copy of the grids.
+void defineDeviceValidateGrids(nb::module_& m)
+{
+    m.def(
+        "validateGrids",
+        [](const DeviceGridHandle& handle, CheckMode mode, bool verbose) {
+            return handle.withHost("validateGrids", [&](const auto& h) { return tools::validateGrids(h, mode, verbose); });
+        },
+        "handle"_a,
+        "mode"_a,
+        "verbose"_a);
+}
 #endif
 
 namespace {
@@ -99,10 +110,8 @@ void defineGridValidatorModule(nb::module_& toolsModule)
     // Single-grid validate. Takes a handle, a grid index, and the
     // usual mode + verbose flags. Returns true iff the grid passes all
     // tests for the given mode. Bound for both host and device handles
-    // (when CUDA is enabled), matching validateGrids' coverage —
-    // tools::validateGrid does host-side dispatch via callNanoGrid on
-    // the host-resident gridData() pointer that DeviceGridHandle also
-    // exposes, so the same overload pair is appropriate.
+    // (when CUDA is enabled), matching validateGrids' coverage. The
+    // device overload validates the handle's host copy.
     toolsModule.def("validateGrid",
         &tools::validateGrid<GridHandle<HostBuffer>>,
         "handle"_a, "gridID"_a,
@@ -117,13 +126,15 @@ void defineGridValidatorModule(nb::module_& toolsModule)
         "whole handle.");
 #ifdef NANOVDB_USE_CUDA
     toolsModule.def("validateGrid",
-        &tools::validateGrid<GridHandle<cuda::DualDeviceBuffer>>,
+        [](const DeviceGridHandle& handle, uint32_t gridID, CheckMode mode, bool verbose) {
+            return handle.withHost("validateGrid", [&](const auto& h) { return tools::validateGrid(h, gridID, mode, verbose); });
+        },
         "handle"_a, "gridID"_a,
         "mode"_a = CheckMode::Default, "verbose"_a = false,
         nb::call_guard<nb::gil_scoped_release>(),
-        "Validate the gridID'th grid in the device handle (uses the "
-        "host-resident copy of the grid metadata for the actual "
-        "checks). Same semantics as the host-handle overload.");
+        "Validate the gridID'th grid in the host copy of a "
+        "DeviceGridHandle. Same semantics as the host-handle overload; "
+        "raises RuntimeError if the handle has no host copy.");
 #endif
 
     // Polymorphic checkGrid — returns (ok, error_message). Mirrors the C++

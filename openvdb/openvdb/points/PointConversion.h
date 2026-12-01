@@ -134,7 +134,6 @@ populateAttribute(  PointDataTreeT& tree,
 /// @param pointOffsets         a vector of cumulative point offsets for each leaf
 /// @param startOffset          a value to shift all the point offsets by
 /// @param filter               an index filter
-/// @param inCoreOnly           true if out-of-core leaf nodes are to be ignored
 ///
 
 template <typename PositionAttribute, typename PointDataGridT, typename FilterT = NullFilter>
@@ -143,8 +142,7 @@ convertPointDataGridPosition(   PositionAttribute& positionAttribute,
                                 const PointDataGridT& grid,
                                 const std::vector<Index64>& pointOffsets,
                                 const Index64 startOffset,
-                                const FilterT& filter = NullFilter(),
-                                const bool inCoreOnly = false);
+                                const FilterT& filter = NullFilter());
 
 
 /// @brief Convert the attribute from a PointDataGrid
@@ -156,7 +154,6 @@ convertPointDataGridPosition(   PositionAttribute& positionAttribute,
 /// @param arrayIndex           the index in the Descriptor of the array to be converted.
 /// @param stride               the stride of the attribute
 /// @param filter               an index filter
-/// @param inCoreOnly           true if out-of-core leaf nodes are to be ignored
 template <typename TypedAttribute, typename PointDataTreeT, typename FilterT = NullFilter>
 inline void
 convertPointDataGridAttribute(  TypedAttribute& attribute,
@@ -165,8 +162,7 @@ convertPointDataGridAttribute(  TypedAttribute& attribute,
                                 const Index64 startOffset,
                                 const unsigned arrayIndex,
                                 const Index stride = 1,
-                                const FilterT& filter = NullFilter(),
-                                const bool inCoreOnly = false);
+                                const FilterT& filter = NullFilter());
 
 
 /// @brief Convert the group from a PointDataGrid
@@ -177,9 +173,7 @@ convertPointDataGridAttribute(  TypedAttribute& attribute,
 /// @param startOffset          a value to shift all the point offsets by
 /// @param index                the group index to be converted.
 /// @param filter               an index filter
-/// @param inCoreOnly           true if out-of-core leaf nodes are to be ignored
 ///
-
 template <typename Group, typename PointDataTreeT, typename FilterT = NullFilter>
 inline void
 convertPointDataGridGroup(  Group& group,
@@ -187,8 +181,7 @@ convertPointDataGridGroup(  Group& group,
                             const std::vector<Index64>& pointOffsets,
                             const Index64 startOffset,
                             const AttributeSet::Descriptor::GroupIndex index,
-                            const FilterT& filter = NullFilter(),
-                            const bool inCoreOnly = false);
+                            const FilterT& filter = NullFilter());
 
 // for internal use only - this traits class extracts T::value_type if defined,
 // otherwise falls back to using Vec3R

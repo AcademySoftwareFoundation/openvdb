@@ -33,6 +33,7 @@
 #include <nanovdb/NodeManager.h>
 #include <nanovdb/util/Timer.h>
 #include <nanovdb/tools/VoxelBlockManager.h>
+#include <nanovdb/math/HalfLite.h>
 
 #if !defined(_MSC_VER) // does not compile in msvc c++ due to zero-sized arrays.
 #include <nanovdb/CNanoVDB.h>
@@ -55,9 +56,9 @@ struct Sphere
            double                voxelSize = 1.0,
            double                halfWidth = 3.0)
         : mCenter(center)
-        , mRadius(radius)
-        , mVoxelSize(voxelSize)
-        , mBackground(voxelSize * halfWidth)
+        , mRadius(ValueT(radius))
+        , mVoxelSize(ValueT(voxelSize))
+        , mBackground(ValueT(voxelSize * halfWidth))
     {
     }
     ValueT background() const { return mBackground; }
@@ -92,7 +93,7 @@ private:
         xyz -= mCenter;
         return xyz.length() - mRadius;
     }
-    ValueT sdf(const nanovdb::Coord& ijk) const { return this->sdf(nanovdb::math::Vec3<ValueT>(ijk[0], ijk[1], ijk[2])); }
+    ValueT sdf(const nanovdb::Coord& ijk) const { return this->sdf(nanovdb::math::Vec3<ValueT>(ValueT(ijk[0]), ValueT(ijk[1]), ValueT(ijk[2]))); }
     static_assert(nanovdb::util::is_floating_point<float>::value, "Sphere: expect floating point");
     const nanovdb::math::Vec3<ValueT> mCenter;
     const ValueT                mRadius, mVoxelSize, mBackground;
@@ -114,7 +115,7 @@ public:
         {
             if (way == std::ios_base::cur)
             {
-                gbump(off);
+                gbump(static_cast<int>(off));
             }
             else if (way == std::ios_base::end)
             {
@@ -130,17 +131,17 @@ public:
         {
             if (way == std::ios_base::cur)
             {
-                pbump(off);
+                pbump(static_cast<int>(off));
             }
             else if (way == std::ios_base::end)
             {
                 setp(pbase(), epptr());
-                pbump(epptr() - pbase() + off);
+                pbump(static_cast<int>(epptr() - pbase() + off));
             }
             else if (way == std::ios_base::beg)
             {
                 setp(pbase(), epptr());
-                pbump(off);
+                pbump(static_cast<int>(off));
             }
         }
 
@@ -221,7 +222,7 @@ using MyTypes = ::testing::Types<float,//                     GridType::Float = 
                                  nanovdb::Vec3f,//            GridType::Vec3f = 6
                                  nanovdb::Vec3d,//            GridType::Vec3d = 7
                                  nanovdb::ValueMask,//        GridType::Mask = 8
-                                 //                           GridType::Half = 9
+                                 nanovdb::Half,//             GridType::Half = 9
                                  uint32_t,//                  GridType::UInt32 = 10
                                  bool,//                      GridType::Boolean = 11
                                  //                           GridType::RGBA8 = 12
@@ -305,7 +306,7 @@ TEST_F(TestNanoVDB, Version)
                 struct {uint16_t major, minor;};
             };
             T(uint32_t _major) : id(_major) {}
-            T(uint32_t _major, uint32_t _minor) : major(_major), minor(_minor) {}
+            T(uint32_t _major, uint32_t _minor) : major(static_cast<uint16_t>(_major)), minor(static_cast<uint16_t>(_minor)) {}
             T(uint32_t _major, uint32_t _minor, uint32_t _patch) : version(_major, _minor, _patch) {}
         };
         EXPECT_EQ( sizeof(uint32_t), sizeof(T) );
@@ -769,7 +770,7 @@ TEST_F(TestNanoVDB, forEach)
     for (int i=0; i<size; ++i) {
         EXPECT_EQ(0, array[i]);
     }
-    auto kernel = [&array](const nanovdb::util::Range1D &r){for (auto i=r.begin(); i!=r.end(); ++i) array[i]=i; };
+    auto kernel = [&array](const nanovdb::util::Range1D &r){for (auto i=r.begin(); i!=r.end(); ++i) array[i]=static_cast<int>(i); };
     nanovdb::util::forEach(array, kernel);
     for (int i=0; i<size; ++i) {
         EXPECT_EQ(i, array[i]);
@@ -1351,6 +1352,931 @@ TEST_F(TestNanoVDB, Vec4)
     EXPECT_NE(nanovdb::Vec4f(1, 2, 3, 4), nanovdb::Vec4f(1, 2, 3, 5));
 }// Vec4
 
+// ===========================> Math.h refactor tests <===========================
+// The tests below cover behaviour added/changed by the MatBase/VecBase refactors:
+//   - integer Min/Max precision (no fminf/fmaxf trap)
+//   - math::Round float/double parity at half-integers
+//   - Vec/Mat scalar aliasing, reciprocal division, and mixed-type dot promotion
+//   - Vec2 (no prior test) plus extended Vec3/Vec4 operator coverage
+//   - All five matrix classes' constructors/operators/transpose/inverse
+//   - Cross-shape matrix products (Mat2x3*Mat3x2, Mat3*Mat3x2, Mat4*Mat4, ...)
+//   - Public shape/value introspection on MatBase and VecBase
+
+TEST_F(TestNanoVDB, IntegerMinMax)
+{
+    // 2^24 + 1 cannot be represented exactly as float; the old fminf-based
+    // overload would round both inputs to the same float and return a value
+    // that is neither of the inputs.
+    const int32_t a32 = 16777217; // 2^24 + 1
+    const int32_t b32 = 16777218; // 2^24 + 2
+    EXPECT_EQ(a32, nanovdb::math::Min(a32, b32));
+    EXPECT_EQ(b32, nanovdb::math::Max(a32, b32));
+
+    // INT32_MAX through float can round up to 2^31 and convert back to INT_MIN
+    // (UB on x86). The ternary path returns the correct value.
+    const int32_t hi = (std::numeric_limits<int32_t>::max)();
+    EXPECT_EQ(hi, nanovdb::math::Max(hi, 0));
+    EXPECT_EQ(0,  nanovdb::math::Min(hi, 0));
+
+    // Same risk on the unsigned side: float(UINT_MAX) rounds to 2^32.
+    const uint32_t uhi = (std::numeric_limits<uint32_t>::max)();
+    EXPECT_EQ(uhi, nanovdb::math::Max(uhi, 0u));
+    EXPECT_EQ(0u,  nanovdb::math::Min(uhi, 0u));
+
+    // Sanity: float/double overloads still work.
+    EXPECT_EQ(1.0f, nanovdb::math::Min(1.0f, 2.0f));
+    EXPECT_EQ(2.0,  nanovdb::math::Max(1.0, 2.0));
+}// IntegerMinMax
+
+TEST_F(TestNanoVDB, Round)
+{
+    // Float and double round to the nearest integer with halfway cases toward
+    // +inf, so they agree at ties: -1.5 -> -1, -0.5 -> 0, 1.5 -> 2.
+    nanovdb::Vec3f vf(-1.5f, -0.5f, 1.5f);
+    nanovdb::Vec3d vd(-1.5,  -0.5,  1.5);
+
+    const auto rf = nanovdb::math::Round<nanovdb::Coord>(vf);
+    const auto rd = nanovdb::math::Round<nanovdb::Coord>(vd);
+
+    EXPECT_EQ(rf[0], rd[0]);
+    EXPECT_EQ(rf[1], rd[1]);
+    EXPECT_EQ(rf[2], rd[2]);
+
+    EXPECT_EQ(-1, rf[0]);
+    EXPECT_EQ( 0, rf[1]);
+    EXPECT_EQ( 2, rf[2]);
+    EXPECT_EQ(nanovdb::Coord(-1, 0, 2), vf.round());
+    EXPECT_EQ(nanovdb::Coord(-1, 0, 2), vd.round());
+
+    // Rounding must be exact. floor(x + 0.5) rounds the sum first, which moves
+    // the float just below 0.5 up to 1 and the odd integer 2^23 + 1 up to 2^23 + 2.
+    using nanovdb::math::Round;
+    const float  belowHalfF = std::nextafter(0.5f, 0.0f);
+    const double belowHalfD = std::nextafter(0.5, 0.0);
+    EXPECT_EQ(0, Round(belowHalfF));
+    EXPECT_EQ(0, Round(belowHalfD));
+    EXPECT_EQ(0, Round(-belowHalfF));
+    EXPECT_EQ(8388609,  Round(8388609.0f));
+    EXPECT_EQ(-8388609, Round(-8388609.0f));
+    EXPECT_EQ(nanovdb::Coord(0, 8388609, -8388609),
+              nanovdb::Vec3f(belowHalfF, 8388609.0f, -8388609.0f).round());
+    EXPECT_EQ(nanovdb::Coord(0, 8388609, -8388609),
+              nanovdb::math::Round<nanovdb::Coord>(nanovdb::Vec3f(belowHalfF, 8388609.0f, -8388609.0f)));
+    EXPECT_EQ(nanovdb::math::Coord2(0, 8388609), nanovdb::math::Vec2<float>(belowHalfF, 8388609.0f).round());
+
+    // Float and double agree on every float input, including values next to ties.
+    for (float x : {-2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 4194304.5f}) {
+        for (float y : {std::nextafter(x, -1e9f), x, std::nextafter(x, 1e9f)}) {
+            EXPECT_EQ(Round(double(y)), Round(y)) << "x = " << y;
+        }
+    }
+}// Round
+
+TEST_F(TestNanoVDB, VecMatScalarAliasing)
+{
+    using namespace nanovdb::math;
+
+    // The scalar operand may alias an element of the vector or matrix being
+    // updated; every element must use the original scalar value.
+    Vec2<float> v2(2, 4);        v2 /= v2[0]; EXPECT_EQ(Vec2<float>(1, 2), v2);
+    Vec3<float> v3(2, 4, 6);     v3 /= v3[0]; EXPECT_EQ(Vec3<float>(1, 2, 3), v3);
+    Vec4<float> v4(2, 4, 6, 8);  v4 /= v4[0]; EXPECT_EQ(Vec4<float>(1, 2, 3, 4), v4);
+    Vec3<int>   v3i(2, 4, 6);    v3i /= v3i[0]; EXPECT_EQ(Vec3<int>(1, 2, 3), v3i);
+    Vec3<float> s3(2, 3, 4);     s3 *= s3[0]; EXPECT_EQ(Vec3<float>(4, 6, 8), s3);
+
+    Mat2<float> m2(2, 4, 6, 8);  m2 /= m2[0][0]; EXPECT_EQ(Mat2<float>(1, 2, 3, 4), m2);
+    Mat2<int>   m2i(2, 4, 6, 8); m2i /= m2i[0][0]; EXPECT_EQ(Mat2<int>(1, 2, 3, 4), m2i);
+    Mat2<float> s2(2, 3, 4, 5);  s2 *= s2[0][0]; EXPECT_EQ(Mat2<float>(4, 6, 8, 10), s2);
+}// VecMatScalarAliasing
+
+TEST_F(TestNanoVDB, VecMatScalarDivision)
+{
+    using namespace nanovdb::math;
+
+    // Floating-point division multiplies by the reciprocal, matching v * (1/s).
+    const Vec3<float> v(3, 7, 9);
+    const float s = 10.0f;
+    EXPECT_EQ(v * (1.0f / s), v / s);
+    Vec3<float> acc = v; acc /= s;
+    EXPECT_EQ(v * (1.0f / s), acc);
+
+    const Mat2<double> m(3, 7, 9, 11);
+    const double sd = 10.0;
+    EXPECT_EQ(m * (1.0 / sd), m / sd);
+
+    // Integer division stays per-element.
+    EXPECT_EQ(Vec3<int>(3, 4, 5), Vec3<int>(6, 8, 10) / 2);
+    EXPECT_EQ(Mat2<int>(3, 4, 5, 6), Mat2<int>(6, 8, 10, 12) / 2);
+}// VecMatScalarDivision
+
+TEST_F(TestNanoVDB, VecDotPromotion)
+{
+    using namespace nanovdb::math;
+
+    // Mixed-type dot products accumulate in the promoted type and convert once.
+    // Truncating each partial sum to int would give 0 here instead of 1.
+    EXPECT_EQ(1, Vec2<int>(1, 1).dot(Vec2<double>(0.6, 0.6)));
+    EXPECT_EQ(1, Vec3<int>(1, 1, 1).dot(Vec3<double>(0.4, 0.4, 0.4)));
+    EXPECT_EQ(1, Vec4<int>(1, 1, 1, 1).dot(Vec4<double>(0.3, 0.3, 0.3, 0.3)));
+
+    // A float receiver keeps double precision in the partial sums: 1 + 1e-9
+    // rounds to 1 in float, which would cancel to 0 after adding -1.
+    const float d = Vec3<float>(1, 1, 1).dot(Vec3<double>(1.0, 1e-9, -1.0));
+    EXPECT_FLOAT_EQ(float((1.0 + 1e-9) - 1.0), d);
+}// VecDotPromotion
+
+namespace {
+// Each overload must sum right-to-left so the two large terms cancel before
+// the small one is added: 1 + (big + -big) == 1. Summing left-to-right loses
+// the 1 because big is far above the ulp of 1.
+template<typename T>
+void testMatMultCancellation(T big)
+{
+    using namespace nanovdb::math;
+    const Vec3<T> xyz(1, big, -big);
+    const T zero[3] = {0, 0, 0};
+    const T rows[9] = {1, 1, 1,  0, 1, 0,  0, 0, 1}; // row 0 is all ones
+    const T cols[9] = {1, 0, 0,  1, 1, 0,  1, 0, 1}; // column 0 is all ones
+    EXPECT_EQ(T(1), matMult(rows, xyz)[0]);
+    EXPECT_EQ(T(1), matMult(rows, zero, xyz)[0]);
+    EXPECT_EQ(T(1), matMultT(cols, xyz)[0]);
+    EXPECT_EQ(T(1), matMultT(cols, zero, xyz)[0]);
+}
+}// anonymous namespace
+
+TEST_F(TestNanoVDB, MatMultAssociation)
+{
+    testMatMultCancellation<float>(1e8f);
+    testMatMultCancellation<double>(1e17);
+
+    // The overloads stay usable in constant expressions.
+    constexpr float m[9] = {1, 1, 1,  0, 1, 0,  0, 0, 1};
+    constexpr float t[3] = {1, 2, 3};
+    static_assert(nanovdb::math::matMult(m, t, nanovdb::math::Vec3<float>(1, 2, 3))
+                  == nanovdb::math::Vec3<float>(7, 4, 6), "");
+}// MatMultAssociation
+
+namespace {
+// Downstream code derives from the Vec/Mat classes, e.g. fvdb-core's
+// over-aligned wrappers for vectorized loads, so they must stay non-final.
+template<typename T>
+struct alignas(4 * sizeof(T)) DerivedVec4 : nanovdb::math::Vec4<T>
+{
+    using Base = nanovdb::math::Vec4<T>;
+    DerivedVec4() : Base(T(0), T(0), T(0), T(0)) {}
+    DerivedVec4(const Base& b) : Base(b) {}
+};
+struct DerivedVec2 : nanovdb::math::Vec2<float> { using Vec2::Vec2; };
+struct DerivedVec3 : nanovdb::math::Vec3<float> { using Vec3::Vec3; };
+struct DerivedMat2 : nanovdb::math::Mat2<float> { using Mat2::Mat2; };
+struct DerivedMat4 : nanovdb::math::Mat4<float> { using Mat4::Mat4; };
+}// anonymous namespace
+
+TEST_F(TestNanoVDB, VecMatDerivation)
+{
+    static_assert(alignof(DerivedVec4<float>) == 16, "");
+    static_assert(std::is_standard_layout<DerivedVec4<float>>::value, "");
+    static_assert(std::is_trivially_copyable<DerivedVec4<float>>::value, "");
+    static_assert(std::is_standard_layout<DerivedMat4>::value, "");
+
+    const DerivedVec4<float> v(nanovdb::math::Vec4<float>(1, 2, 3, 4));
+    EXPECT_EQ(nanovdb::math::Vec4<float>(2, 4, 6, 8), v + v);
+    EXPECT_EQ(nanovdb::math::Vec2<float>(3, 4), DerivedVec2(1, 2) + DerivedVec2(2, 2));
+    EXPECT_EQ(14.0f, DerivedVec3(1, 2, 3).dot(DerivedVec3(1, 2, 3)));
+    EXPECT_EQ(nanovdb::math::Mat2<float>(7, 10, 15, 22), DerivedMat2(1, 2, 3, 4) * DerivedMat2(1, 2, 3, 4));
+}// VecMatDerivation
+
+namespace {
+// Node field offsets are part of the file format and must match PNanoVDB's table.
+// Node value arrays also start on a 32-byte boundary.
+template<typename BuildT>
+void testNodeLayout()
+{
+    using RootT  = typename nanovdb::NanoRoot<BuildT>::DataType;
+    using TileT  = typename RootT::Tile;
+    using UpperT = typename nanovdb::NanoUpper<BuildT>::DataType;
+    using LowerT = typename nanovdb::NanoLower<BuildT>::DataType;
+    using LeafT  = typename nanovdb::NanoLeaf<BuildT>::DataType;
+    static_assert(offsetof(UpperT, mTable) % 32 == 0, "");
+    static_assert(offsetof(LowerT, mTable) % 32 == 0, "");
+    static_assert(offsetof(LeafT, mValues) % 32 == 0, "");
+    static_assert(sizeof(LeafT) % 32 == 0, "");
+
+    const pnanovdb_grid_type_constants_t& c = pnanovdb_grid_type_constants[uint32_t(nanovdb::toGridType<BuildT>())];
+    SCOPED_TRACE("grid type " + std::to_string(uint32_t(nanovdb::toGridType<BuildT>())));
+    EXPECT_EQ(c.root_off_background, offsetof(RootT, mBackground));
+    EXPECT_EQ(c.root_off_min,        offsetof(RootT, mMinimum));
+    EXPECT_EQ(c.root_off_max,        offsetof(RootT, mMaximum));
+    EXPECT_EQ(c.root_off_ave,        offsetof(RootT, mAverage));
+    EXPECT_EQ(c.root_off_stddev,     offsetof(RootT, mStdDevi));
+    EXPECT_EQ(c.root_size,           sizeof(RootT));
+    EXPECT_EQ(c.root_tile_off_value, offsetof(TileT, value));
+    EXPECT_EQ(c.root_tile_size,      sizeof(TileT));
+    EXPECT_EQ(c.upper_off_min,       offsetof(UpperT, mMinimum));
+    EXPECT_EQ(c.upper_off_max,       offsetof(UpperT, mMaximum));
+    EXPECT_EQ(c.upper_off_ave,       offsetof(UpperT, mAverage));
+    EXPECT_EQ(c.upper_off_stddev,    offsetof(UpperT, mStdDevi));
+    EXPECT_EQ(c.upper_off_table,     offsetof(UpperT, mTable));
+    EXPECT_EQ(c.upper_size,          sizeof(UpperT));
+    EXPECT_EQ(c.lower_off_min,       offsetof(LowerT, mMinimum));
+    EXPECT_EQ(c.lower_off_max,       offsetof(LowerT, mMaximum));
+    EXPECT_EQ(c.lower_off_ave,       offsetof(LowerT, mAverage));
+    EXPECT_EQ(c.lower_off_stddev,    offsetof(LowerT, mStdDevi));
+    EXPECT_EQ(c.lower_off_table,     offsetof(LowerT, mTable));
+    EXPECT_EQ(c.lower_size,          sizeof(LowerT));
+    EXPECT_EQ(c.leaf_off_min,        offsetof(LeafT, mMinimum));
+    EXPECT_EQ(c.leaf_off_max,        offsetof(LeafT, mMaximum));
+    EXPECT_EQ(c.leaf_off_ave,        offsetof(LeafT, mAverage));
+    EXPECT_EQ(c.leaf_off_stddev,     offsetof(LeafT, mStdDevi));
+    EXPECT_EQ(c.leaf_off_table,      offsetof(LeafT, mValues));
+    EXPECT_EQ(c.leaf_size,           sizeof(LeafT));
+}
+}// anonymous namespace
+
+TEST_F(TestNanoVDB, NodeLayout)
+{
+    testNodeLayout<float>();
+    testNodeLayout<double>();
+    testNodeLayout<int32_t>();
+    testNodeLayout<int64_t>();
+    testNodeLayout<uint32_t>();
+    testNodeLayout<nanovdb::Vec3f>();
+    testNodeLayout<nanovdb::Vec3d>();
+    testNodeLayout<nanovdb::Vec4f>();
+    testNodeLayout<nanovdb::Vec4d>();
+
+    // Vec4 keeps its natural alignment, so its grid layout is unchanged.
+    static_assert(alignof(nanovdb::Vec4f) == alignof(float), "");
+    static_assert(alignof(nanovdb::Vec4d) == alignof(double), "");
+    static_assert(alignof(nanovdb::math::Vec2<float>) == alignof(float), "");
+    static_assert(alignof(nanovdb::math::Mat2<float>) == alignof(float), "");
+    static_assert(alignof(nanovdb::math::Mat4<float>) == alignof(float), "");
+}// NodeLayout
+
+TEST_F(TestNanoVDB, VecAlignedTypes)
+{
+    using namespace nanovdb::math;
+    static_assert(sizeof(Vec2Aligned<float>)  == 8  && alignof(Vec2Aligned<float>)  == 8,  "");
+    static_assert(sizeof(Vec2Aligned<double>) == 16 && alignof(Vec2Aligned<double>) == 16, "");
+    static_assert(sizeof(Vec3Aligned<float>)  == 16 && alignof(Vec3Aligned<float>)  == 16, "");
+    static_assert(sizeof(Vec3Aligned<double>) == 32 && alignof(Vec3Aligned<double>) == 32, "");
+    static_assert(sizeof(Vec4Aligned<float>)  == 16 && alignof(Vec4Aligned<float>)  == 16, "");
+    static_assert(sizeof(Vec4Aligned<double>) == 32 && alignof(Vec4Aligned<double>) == 32, "");
+    static_assert(std::is_standard_layout<Vec3Aligned<float>>::value, "");
+    static_assert(std::is_trivially_copyable<Vec3Aligned<float>>::value, "");
+    static_assert(std::is_trivially_copyable<Vec4Aligned<double>>::value, "");
+
+    Vec3Aligned<float> a(1, 2, 3);
+    Vec3Aligned<float> b = a + Vec3<float>(1, 1, 1); // Vec operators return the plain Vec
+    EXPECT_EQ(Vec3<float>(2, 3, 4), b);
+    Vec4Aligned<double> arr[2] = {Vec4<double>(1, 2, 3, 4), Vec4<double>(5, 6, 7, 8)};
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(&arr[1]) % 32u);
+    EXPECT_EQ(70.0, arr[0].dot(arr[1]));
+    EXPECT_EQ(Vec2<float>(0.6f, 0.8f), Vec2Aligned<float>(3, 4).normalized());
+}// VecAlignedTypes
+
+TEST_F(TestNanoVDB, Vec2)
+{
+    using Vec2d  = nanovdb::math::Vec2<double>;
+    using Vec2i  = nanovdb::math::Vec2<int>;
+    using Coord2 = nanovdb::math::Coord2;
+
+    static_assert(Vec2d::SIZE == 2, "");
+    static_assert(Vec2d::size == 2, ""); // openvdb::math::Tuple-compat alias
+    bool tt = nanovdb::util::is_same<double, Vec2d::ValueType>::value;
+    EXPECT_TRUE(tt);
+
+    Vec2d a(1.0, 2.0);
+    EXPECT_EQ(1.0, a[0]);
+    EXPECT_EQ(2.0, a[1]);
+
+    // construction from single scalar
+    EXPECT_EQ(Vec2d(5.0, 5.0), Vec2d(5.0));
+
+    // copy from Coord2
+    Coord2 c(3, 4);
+    Vec2d  fromC(c);
+    EXPECT_EQ(3.0, fromC[0]);
+    EXPECT_EQ(4.0, fromC[1]);
+
+    // equality
+    EXPECT_EQ(Vec2d(1, 2), Vec2d(1, 2));
+    EXPECT_NE(Vec2d(1, 2), Vec2d(1, 3));
+
+    // arithmetic
+    Vec2d b(3.0, 4.0);
+    EXPECT_EQ(Vec2d(4, 6),     a + b);
+    EXPECT_EQ(Vec2d(-2, -2),   a - b);
+    EXPECT_EQ(Vec2d(3, 8),     a * b);
+    EXPECT_EQ(Vec2d(2, 2),     b / Vec2d(1.5, 2.0));
+    EXPECT_EQ(Vec2d(-1, -2),   -a);
+    EXPECT_EQ(Vec2d(2, 4),     a * 2.0);
+    EXPECT_EQ(Vec2d(0.5, 1.0), a / 2.0);
+
+    Vec2d acc = a; acc += b;       EXPECT_EQ(Vec2d(4, 6), acc);
+    acc = a; acc -= b;             EXPECT_EQ(Vec2d(-2, -2), acc);
+    acc = a; acc *= 3.0;           EXPECT_EQ(Vec2d(3, 6), acc);
+    acc = Vec2d(8, 4); acc /= 2.0; EXPECT_EQ(Vec2d(4, 2), acc);
+
+    // mixed Vec2 / Coord2 (these used to take a 3D Coord -- bug #2)
+    EXPECT_EQ(Vec2d(4, 6),  a + c);
+    EXPECT_EQ(Vec2d(-2, -2), a - c);
+    acc = a; acc += c; EXPECT_EQ(Vec2d(4, 6), acc);
+    acc = a; acc -= c; EXPECT_EQ(Vec2d(-2, -2), acc);
+
+    // scalar*Vec free function
+    EXPECT_EQ(Vec2d(2, 4), 2.0 * a);
+
+    // dot/length
+    EXPECT_EQ(1.0 + 4.0,         a.lengthSqr());
+    EXPECT_EQ(std::sqrt(5.0),    a.length());
+    EXPECT_EQ(1.0*3.0 + 2.0*4.0, a.dot(b));
+
+    // normalized() — const, non-mutating, unit length
+    const Vec2d e(3, 4);
+    EXPECT_NEAR(1.0, e.normalized().length(), 1e-12);
+    EXPECT_EQ(Vec2d(3, 4), e);// source unchanged
+
+    // min/max scalar reductions
+    EXPECT_EQ(1.0, a.min());
+    EXPECT_EQ(2.0, a.max());
+
+    // minComponent / maxComponent (mutating)
+    Vec2d p(5.0, 1.0);
+    Vec2d q(2.0, 7.0);
+    Vec2d mn = p; mn.minComponent(q); EXPECT_EQ(Vec2d(2, 1), mn);
+    Vec2d mx = p; mx.maxComponent(q); EXPECT_EQ(Vec2d(5, 7), mx);
+
+    // floor / ceil / round
+    Vec2d r(-0.5, 1.5);
+    EXPECT_EQ(Coord2(-1, 1), r.floor());
+    EXPECT_EQ(Coord2( 0, 2), r.ceil());
+    // floor(x + 0.5): -0.5 -> 0, 1.5 -> 2
+    EXPECT_EQ(Coord2( 0, 2), r.round());
+
+    // asPointer
+    Vec2d u(7.0, 9.0);
+    EXPECT_EQ(7.0, u.asPointer()[0]);
+    EXPECT_EQ(9.0, u.asPointer()[1]);
+
+    // integer-T division must be per-element (not 1/s, which would give 0)
+    Vec2i vi(6, 8);
+    EXPECT_EQ(Vec2i(3, 4), vi / 2);
+    Vec2i vid = vi; vid /= 2;
+    EXPECT_EQ(Vec2i(3, 4), vid);
+}// Vec2
+
+TEST_F(TestNanoVDB, Vec3Ops)
+{
+    using Vec3d = nanovdb::math::Vec3<double>;
+    using Vec3i = nanovdb::math::Vec3<int>;
+
+    Vec3d a(1.0, 2.0, 3.0);
+    Vec3d b(4.0, 5.0, 6.0);
+
+    EXPECT_EQ(Vec3d(5,7,9),  a + b);
+    EXPECT_EQ(Vec3d(3,3,3),  b - a);
+    EXPECT_EQ(Vec3d(4,10,18), a * b);
+    EXPECT_EQ(Vec3d(2,1,1),  b / Vec3d(2.0, 5.0, 6.0));
+    EXPECT_EQ(Vec3d(-1,-2,-3), -a);
+    EXPECT_EQ(Vec3d(2,4,6),  a * 2.0);
+    EXPECT_EQ(Vec3d(0.5,1,1.5), a / 2.0);
+    EXPECT_EQ(Vec3d(2,4,6),  2.0 * a);
+
+    Vec3d acc = a; acc += b; EXPECT_EQ(Vec3d(5,7,9), acc);
+    acc = b; acc -= a;       EXPECT_EQ(Vec3d(3,3,3), acc);
+    acc = a; acc *= 2.0;     EXPECT_EQ(Vec3d(2,4,6), acc);
+    acc = Vec3d(8,4,2); acc /= 2.0; EXPECT_EQ(Vec3d(4,2,1), acc);
+
+    EXPECT_EQ(1.0*4 + 2*5 + 3*6, a.dot(b));
+
+    // cross and outer (3D-only)
+    Vec3d ex(1,0,0), ey(0,1,0);
+    EXPECT_EQ(Vec3d(0,0,1), ex.cross(ey));
+    auto M = ex.outer(ey);
+    EXPECT_EQ(0.0, M[0][0]);
+    EXPECT_EQ(1.0, M[0][1]);
+    EXPECT_EQ(0.0, M[2][2]);
+
+    // min/max scalar reductions
+    Vec3d p(3, 1, 4);
+    EXPECT_EQ(1.0, p.min());
+    EXPECT_EQ(4.0, p.max());
+
+    // minComponent / maxComponent
+    Vec3d q(2, 7, 1);
+    Vec3d mn = p; mn.minComponent(q); EXPECT_EQ(Vec3d(2,1,1), mn);
+    Vec3d mx = p; mx.maxComponent(q); EXPECT_EQ(Vec3d(3,7,4), mx);
+
+    // floor / ceil
+    Vec3d r(-1.4, 2.7, 3.0);
+    EXPECT_EQ(nanovdb::Coord(-2, 2, 3), r.floor());
+    EXPECT_EQ(nanovdb::Coord(-1, 3, 3), r.ceil());
+    // floor(x + 0.5)
+    Vec3d s(-1.5, -0.5, 1.5);
+    EXPECT_EQ(nanovdb::Coord(-1, 0, 2), s.round());
+
+    // mixed Vec3/Coord (3D Coord is correct here)
+    nanovdb::Coord ijk(1, 2, 3);
+    EXPECT_EQ(Vec3d(2, 4, 6), a + ijk);
+    EXPECT_EQ(Vec3d(0, 0, 0), a - ijk);
+    Vec3d acc2 = a; acc2 += ijk; EXPECT_EQ(Vec3d(2, 4, 6), acc2);
+    acc2 = a; acc2 -= ijk;       EXPECT_EQ(Vec3d(0, 0, 0), acc2);
+
+    // asPointer
+    const double* dp = a.asPointer();
+    EXPECT_EQ(1.0, dp[0]);
+    EXPECT_EQ(3.0, dp[2]);
+
+    // integer-T division per-element
+    Vec3i vi(6, 8, 10);
+    EXPECT_EQ(Vec3i(3, 4, 5), vi / 2);
+
+    // normalize
+    Vec3d n(3, 0, 4);
+    n.normalize();
+    EXPECT_NEAR(1.0, n.length(), 1e-12);
+
+    // normalized() — const, non-mutating counterpart; callable on a const vector
+    const Vec3d c(3, 0, 4);
+    const Vec3d u = c.normalized();
+    EXPECT_NEAR(1.0, u.length(), 1e-12);
+    EXPECT_NEAR(0.6, u[0], 1e-12);
+    EXPECT_NEAR(0.0, u[1], 1e-12);
+    EXPECT_NEAR(0.8, u[2], 1e-12);
+    EXPECT_EQ(Vec3d(3, 0, 4), c);// source unchanged
+}// Vec3Ops
+
+TEST_F(TestNanoVDB, Vec4Ops)
+{
+    using Vec4d = nanovdb::math::Vec4<double>;
+    using Vec4i = nanovdb::math::Vec4<int>;
+
+    Vec4d a(1, 2, 3, 4);
+    Vec4d b(4, 5, 6, 7);
+
+    EXPECT_EQ(Vec4d(5,7,9,11),  a + b);
+    EXPECT_EQ(Vec4d(3,3,3,3),   b - a);
+    EXPECT_EQ(Vec4d(4,10,18,28), a * b);
+    EXPECT_EQ(Vec4d(-1,-2,-3,-4), -a);
+    EXPECT_EQ(Vec4d(2,4,6,8),    a * 2.0);
+    EXPECT_EQ(Vec4d(0.5,1,1.5,2), a / 2.0);
+    EXPECT_EQ(Vec4d(2,4,6,8),    2.0 * a);
+
+    Vec4d acc = a; acc += b; EXPECT_EQ(Vec4d(5,7,9,11), acc);
+    acc = b; acc -= a;       EXPECT_EQ(Vec4d(3,3,3,3),  acc);
+    acc = a; acc *= 2.0;     EXPECT_EQ(Vec4d(2,4,6,8),  acc);
+    acc = Vec4d(8,4,2,1); acc /= 2.0; EXPECT_EQ(Vec4d(4,2,1,0.5), acc);
+
+    // ---- Vec4 API gaps that the refactor closed ----
+
+    // min / max scalar reductions (Vec4 did not have these before)
+    Vec4d p(3, 1, 4, 1);
+    EXPECT_EQ(1.0, p.min());
+    EXPECT_EQ(4.0, p.max());
+
+    // asPointer (was missing on Vec4)
+    const double* dp = a.asPointer();
+    EXPECT_EQ(1.0, dp[0]);
+    EXPECT_EQ(4.0, dp[3]);
+
+    // floor / ceil / round (was missing on Vec4) -> Vec4<int32_t>
+    Vec4d r(-1.4, 2.7, 3.0, 0.5);
+    EXPECT_EQ(nanovdb::math::Vec4<int32_t>(-2, 2, 3, 0), r.floor());
+    EXPECT_EQ(nanovdb::math::Vec4<int32_t>(-1, 3, 3, 1), r.ceil());
+    // floor(x + 0.5)
+    EXPECT_EQ(nanovdb::math::Vec4<int32_t>(-1, 3, 3, 1), r.round());
+
+    // integer-T per-element division
+    Vec4i vi(6, 8, 10, 12);
+    EXPECT_EQ(Vec4i(3, 4, 5, 6), vi / 2);
+
+    // normalize
+    Vec4d n(1, 0, 0, 0);
+    n.normalize();
+    EXPECT_NEAR(1.0, n.length(), 1e-12);
+
+    // normalized() — const, non-mutating counterpart; callable on a const vector
+    const Vec4d c(0, 3, 0, 4);
+    const Vec4d u = c.normalized();
+    EXPECT_NEAR(1.0, u.length(), 1e-12);
+    EXPECT_EQ(Vec4d(0, 3, 0, 4), c);// source unchanged
+}// Vec4Ops
+
+TEST_F(TestNanoVDB, Mat2)
+{
+    using Mat2d = nanovdb::math::Mat2<double>;
+
+    EXPECT_EQ(2, Mat2d::rows());
+    EXPECT_EQ(2, Mat2d::cols());
+    EXPECT_EQ(4, Mat2d::size());
+
+    Mat2d a(1, 2,
+            3, 4);
+    EXPECT_EQ(1.0, a[0][0]); EXPECT_EQ(2.0, a[0][1]);
+    EXPECT_EQ(3.0, a[1][0]); EXPECT_EQ(4.0, a[1][1]);
+
+    // negation, transpose, equality
+    Mat2d neg = -a;
+    EXPECT_EQ(-1.0, neg[0][0]);
+    EXPECT_EQ(-4.0, neg[1][1]);
+
+    Mat2d t = a.transpose();
+    EXPECT_EQ(1.0, t[0][0]); EXPECT_EQ(3.0, t[0][1]);
+    EXPECT_EQ(2.0, t[1][0]); EXPECT_EQ(4.0, t[1][1]);
+
+    EXPECT_TRUE (a == Mat2d(1, 2, 3, 4));
+    EXPECT_FALSE(a == Mat2d(1, 2, 3, 5));
+    EXPECT_TRUE (a != Mat2d(0, 0, 0, 0));
+
+    // arithmetic
+    Mat2d b(5, 6, 7, 8);
+    Mat2d sum = a + b;  EXPECT_EQ(Mat2d(6, 8, 10, 12), sum);
+    Mat2d dif = b - a;  EXPECT_EQ(Mat2d(4, 4, 4, 4),  dif);
+    Mat2d ac = a; ac += b; EXPECT_EQ(Mat2d(6, 8, 10, 12), ac);
+    ac = b; ac -= a;       EXPECT_EQ(Mat2d(4, 4, 4, 4),  ac);
+
+    // scalar
+    Mat2d twoA = a * 2.0;       EXPECT_EQ(Mat2d(2, 4, 6, 8),   twoA);
+    Mat2d twoA2 = 2.0 * a;      EXPECT_EQ(Mat2d(2, 4, 6, 8),   twoA2);
+    Mat2d halfA = a / 2.0;      EXPECT_EQ(Mat2d(0.5, 1, 1.5, 2), halfA);
+    Mat2d ac2 = a; ac2 *= 0.5;  EXPECT_EQ(Mat2d(0.5, 1, 1.5, 2), ac2);
+    Mat2d ac3 = a; ac3 /= 2.0;  EXPECT_EQ(Mat2d(0.5, 1, 1.5, 2), ac3);
+
+    // Mat2 * Mat2
+    // [1 2][5 6] = [1*5+2*7 1*6+2*8] = [19 22]
+    // [3 4][7 8]   [3*5+4*7 3*6+4*8]   [43 50]
+    Mat2d prod = a * b;
+    EXPECT_EQ(Mat2d(19, 22, 43, 50), prod);
+
+    // Mat2 * Vec2  (newly added member)
+    nanovdb::math::Vec2<double> v(1, 2);
+    nanovdb::math::Vec2<double> mv = a * v;
+    // [1 2][1] = [5]
+    // [3 4][2]   [11]
+    EXPECT_EQ(nanovdb::math::Vec2<double>(5, 11), mv);
+
+    // inverse: non-singular roundtrip + singular returns explicit zero
+    Mat2d inv = a.inverse();
+    // det(a) = 1*4 - 2*3 = -2; invDet = -0.5
+    // [a^-1] = [-2  1; 1.5 -0.5]
+    EXPECT_EQ(Mat2d(-2.0, 1.0, 1.5, -0.5), inv);
+
+    Mat2d singular(1, 1, 1, 1);
+    Mat2d zinv = singular.inverse();
+    EXPECT_EQ(Mat2d(0, 0, 0, 0), zinv);
+}// Mat2
+
+TEST_F(TestNanoVDB, Mat3)
+{
+    using Mat3d = nanovdb::math::Mat3<double>;
+    using Vec3d = nanovdb::math::Vec3<double>;
+
+    EXPECT_EQ(3, Mat3d::rows());
+    EXPECT_EQ(3, Mat3d::cols());
+    EXPECT_EQ(9, Mat3d::size());
+
+    // Mixed-literal construction now works (Source->T unification)
+    Mat3d m(1, 2.0, 3,
+            4.0, 5, 6.0,
+            7, 8.0, 9);
+    EXPECT_EQ(1.0, m[0][0]);
+    EXPECT_EQ(5.0, m[1][1]);
+    EXPECT_EQ(9.0, m[2][2]);
+
+    // transpose
+    Mat3d mt = m.transpose();
+    EXPECT_EQ(1.0, mt[0][0]); EXPECT_EQ(4.0, mt[0][1]); EXPECT_EQ(7.0, mt[0][2]);
+    EXPECT_EQ(2.0, mt[1][0]); EXPECT_EQ(5.0, mt[1][1]); EXPECT_EQ(8.0, mt[1][2]);
+
+    // ==, !=, +/-, scalar, +=, -=, *=, /=
+    EXPECT_TRUE (m == m);
+    EXPECT_FALSE(m != m);
+
+    Mat3d twoM = m * 2.0;
+    EXPECT_EQ(2.0,  twoM[0][0]);
+    EXPECT_EQ(18.0, twoM[2][2]);
+
+    Mat3d sum = m + m;
+    EXPECT_EQ(twoM, sum);
+
+    Mat3d dif = sum - m;
+    EXPECT_EQ(m, dif);
+
+    Mat3d acc = m; acc += m; EXPECT_EQ(twoM, acc);
+    acc = sum; acc -= m;     EXPECT_EQ(m, acc);
+    acc = m; acc *= 2.0;     EXPECT_EQ(twoM, acc);
+    acc = twoM; acc /= 2.0;  EXPECT_EQ(m, acc);
+
+    Mat3d neg = -m;
+    EXPECT_EQ(-1.0, neg[0][0]);
+    EXPECT_EQ(-9.0, neg[2][2]);
+
+    // scalar*Mat free function
+    EXPECT_EQ(twoM, 2.0 * m);
+
+    // Mat3 * Mat3
+    Mat3d id(1, 0, 0, 0, 1, 0, 0, 0, 1);
+    EXPECT_EQ(m, m * id);
+    Mat3d sq = m * m;
+    // Row 0, col 0: 1*1 + 2*4 + 3*7 = 30
+    EXPECT_EQ(30.0, sq[0][0]);
+
+    // Mat3 * Vec3
+    Vec3d v(1, 2, 3);
+    Vec3d r = m * v;
+    // Row 0: 1+4+9 = 14, Row 1: 4+10+18 = 32, Row 2: 7+16+27 = 50
+    EXPECT_EQ(Vec3d(14, 32, 50), r);
+}// Mat3
+
+TEST_F(TestNanoVDB, Mat4)
+{
+    using Mat4d = nanovdb::math::Mat4<double>;
+    using Vec4d = nanovdb::math::Vec4<double>;
+
+    EXPECT_EQ(4,  Mat4d::rows());
+    EXPECT_EQ(4,  Mat4d::cols());
+    EXPECT_EQ(16, Mat4d::size());
+
+    // Mixed-literal construction (Source->T unification)
+    Mat4d m( 1,  2.0,  3,  4.0,
+             5,  6.0,  7,  8.0,
+             9, 10.0, 11, 12.0,
+            13, 14.0, 15, 16.0);
+    EXPECT_EQ(1.0,  m[0][0]);
+    EXPECT_EQ(16.0, m[3][3]);
+
+    // transpose
+    Mat4d mt = m.transpose();
+    EXPECT_EQ(1.0,  mt[0][0]); EXPECT_EQ(5.0,  mt[0][1]);
+    EXPECT_EQ(4.0,  mt[3][0]); EXPECT_EQ(16.0, mt[3][3]);
+
+    // ==/!=, +/-, +=, -=, scalar, *=, /=, unary minus
+    EXPECT_TRUE(m == m);
+    EXPECT_TRUE(m != Mat4d(0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1));
+    Mat4d twoM = m * 2.0;
+    EXPECT_EQ(32.0, twoM[3][3]);
+    EXPECT_EQ(twoM, 2.0 * m);
+    Mat4d sum = m + m; EXPECT_EQ(twoM, sum);
+    Mat4d dif = sum - m; EXPECT_EQ(m, dif);
+    Mat4d acc = m; acc += m; EXPECT_EQ(twoM, acc);
+    acc = sum; acc -= m;     EXPECT_EQ(m, acc);
+    acc = m; acc *= 2.0;     EXPECT_EQ(twoM, acc);
+    acc = twoM; acc /= 2.0;  EXPECT_EQ(m, acc);
+
+    Mat4d neg = -m;
+    EXPECT_EQ(-1.0, neg[0][0]);
+
+    // Mat4 * Mat4 (newly added)
+    Mat4d id(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+    EXPECT_EQ(m, m * id);
+    Mat4d sq = m * m;
+    // Row 0, col 0: 1*1 + 2*5 + 3*9 + 4*13 = 1 + 10 + 27 + 52 = 90
+    EXPECT_EQ(90.0, sq[0][0]);
+
+    // Mat4 * Vec4 (now a member, replacing the old standalone)
+    Vec4d v(1, 2, 3, 4);
+    Vec4d r = m * v;
+    // Row 0: 1+4+9+16 = 30
+    // Row 1: 5+12+21+32 = 70
+    // Row 2: 9+20+33+48 = 110
+    // Row 3: 13+28+45+64 = 150
+    EXPECT_EQ(Vec4d(30, 70, 110, 150), r);
+}// Mat4
+
+TEST_F(TestNanoVDB, Mat2x3_Mat3x2)
+{
+    using Mat2x3d = nanovdb::math::Mat2x3<double>;
+    using Mat3x2d = nanovdb::math::Mat3x2<double>;
+    using Vec2d   = nanovdb::math::Vec2<double>;
+    using Vec3d   = nanovdb::math::Vec3<double>;
+
+    EXPECT_EQ(2, Mat2x3d::rows()); EXPECT_EQ(3, Mat2x3d::cols()); EXPECT_EQ(6, Mat2x3d::size());
+    EXPECT_EQ(3, Mat3x2d::rows()); EXPECT_EQ(2, Mat3x2d::cols()); EXPECT_EQ(6, Mat3x2d::size());
+
+    Mat2x3d a(1, 2, 3,
+              4, 5, 6);
+    Mat3x2d b(1, 2,
+              3, 4,
+              5, 6);
+
+    // transpose round-trip between the two shapes
+    Mat3x2d at = a.transpose();
+    EXPECT_EQ(1.0, at[0][0]); EXPECT_EQ(4.0, at[0][1]);
+    EXPECT_EQ(2.0, at[1][0]); EXPECT_EQ(5.0, at[1][1]);
+    EXPECT_EQ(3.0, at[2][0]); EXPECT_EQ(6.0, at[2][1]);
+    EXPECT_TRUE(a == at.transpose());
+
+    Mat2x3d bt = b.transpose();
+    EXPECT_EQ(1.0, bt[0][0]); EXPECT_EQ(3.0, bt[0][1]); EXPECT_EQ(5.0, bt[0][2]);
+    EXPECT_EQ(2.0, bt[1][0]); EXPECT_EQ(4.0, bt[1][1]); EXPECT_EQ(6.0, bt[1][2]);
+
+    // element-wise (only Mat2x3 had + and += previously; Mat3x2 now has them too)
+    Mat2x3d a2 = a + a; EXPECT_EQ(Mat2x3d(2,4,6,8,10,12), a2);
+    Mat2x3d ac = a; ac += a; EXPECT_EQ(a2, ac);
+    Mat2x3d ad = a; ad -= a; EXPECT_EQ(Mat2x3d(0,0,0,0,0,0), ad);
+
+    Mat3x2d b2 = b + b; EXPECT_EQ(Mat3x2d(2,4,6,8,10,12), b2);
+    Mat3x2d bc = b; bc += b; EXPECT_EQ(b2, bc);
+    Mat3x2d bd = b; bd -= b; EXPECT_EQ(Mat3x2d(0,0,0,0,0,0), bd);
+
+    // scalar
+    EXPECT_EQ(Mat2x3d(2,4,6,8,10,12), a * 2.0);
+    EXPECT_EQ(Mat2x3d(2,4,6,8,10,12), 2.0 * a);
+    EXPECT_EQ(a, (a * 2.0) / 2.0);
+
+    EXPECT_EQ(Mat3x2d(2,4,6,8,10,12), b * 2.0);
+    EXPECT_EQ(Mat3x2d(2,4,6,8,10,12), 2.0 * b);
+
+    // unary minus
+    EXPECT_EQ(Mat2x3d(-1,-2,-3,-4,-5,-6), -a);
+    EXPECT_EQ(Mat3x2d(-1,-2,-3,-4,-5,-6), -b);
+
+    // ==, !=
+    EXPECT_TRUE(a == Mat2x3d(1,2,3,4,5,6));
+    EXPECT_TRUE(a != Mat2x3d(1,2,3,4,5,7));
+
+    // Mat2x3 * Vec3 (newly added member) -> Vec2
+    Vec3d v3(1, 2, 3);
+    Vec2d r1 = a * v3;
+    // Row 0: 1+4+9 = 14, Row 1: 4+10+18 = 32
+    EXPECT_EQ(Vec2d(14, 32), r1);
+
+    // Mat3x2 * Vec2 (newly added member) -> Vec3
+    Vec2d v2(1, 2);
+    Vec3d r2 = b * v2;
+    // Row 0: 1+4 = 5, Row 1: 3+8 = 11, Row 2: 5+12 = 17
+    EXPECT_EQ(Vec3d(5, 11, 17), r2);
+}// Mat2x3_Mat3x2
+
+TEST_F(TestNanoVDB, MatMul)
+{
+    using namespace nanovdb::math;
+    using Mat2d   = Mat2<double>;
+    using Mat3d   = Mat3<double>;
+    using Mat4d   = Mat4<double>;
+    using Mat2x3d = Mat2x3<double>;
+    using Mat3x2d = Mat3x2<double>;
+
+    Mat2d   m22(1, 2, 3, 4);
+    Mat3d   m33(1, 2, 3, 4, 5, 6, 7, 8, 9);
+    Mat4d   m44(1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16);
+    Mat2x3d m23(1, 2, 3,
+                4, 5, 6);
+    Mat3x2d m32(1, 2,
+                3, 4,
+                5, 6);
+
+    // Square * Square (member form)
+    EXPECT_EQ(Mat2d(7, 10, 15, 22), m22 * m22);
+    // [1 2 3][1 2 3]   [30 36 42]
+    // [4 5 6][4 5 6] = [66 81 96]
+    // [7 8 9][7 8 9]   [102 126 150]
+    Mat3d m33sq = m33 * m33;
+    EXPECT_EQ(30.0,  m33sq[0][0]);
+    EXPECT_EQ(150.0, m33sq[2][2]);
+
+    Mat4d m44sq = m44 * m44;
+    EXPECT_EQ(90.0,  m44sq[0][0]);  // 1+10+27+52
+    EXPECT_EQ(600.0, m44sq[3][3]);  // 13*4 + 14*8 + 15*12 + 16*16
+
+    // Rectangular: Mat2x3 * Mat3x2 -> Mat2
+    // [1 2 3][1 2]   [22 28]
+    // [4 5 6][3 4] = [49 64]
+    //        [5 6]
+    EXPECT_EQ(Mat2d(22, 28, 49, 64), m23 * m32);
+
+    // Mat3x2 * Mat2x3 -> Mat3
+    // Each entry: lhs.row[i] dotted with rhs.col[j]
+    // Row 0, col 0: 1*1 + 2*4 = 9
+    Mat3d m32x23 = m32 * m23;
+    EXPECT_EQ(9.0,  m32x23[0][0]);
+    EXPECT_EQ(51.0, m32x23[2][2]);  // 5*3 + 6*6 = 51
+
+    // Mat2 * Mat2x3 -> Mat2x3 (identity-passes test)
+    Mat2d id2(1, 0, 0, 1);
+    EXPECT_EQ(m23, id2 * m23);
+
+    // Mat3x2 * Mat2 -> Mat3x2
+    EXPECT_EQ(m32, m32 * id2);
+
+    // Mat2x3 * Mat3 -> Mat2x3
+    Mat3d id3(1, 0, 0, 0, 1, 0, 0, 0, 1);
+    EXPECT_EQ(m23, m23 * id3);
+
+    // Mat3 * Mat3x2 -> Mat3x2  (the consistency-pass addition)
+    Mat3x2d r = m33 * m32;
+    // Row 0: [1*1+2*3+3*5 1*2+2*4+3*6] = [22 28]
+    EXPECT_EQ(22.0, r[0][0]); EXPECT_EQ(28.0, r[0][1]);
+    EXPECT_EQ(49.0, r[1][0]); EXPECT_EQ(64.0, r[1][1]);
+    EXPECT_EQ(76.0, r[2][0]); EXPECT_EQ(100.0, r[2][1]);
+
+    // identity-on-the-left passes through for the rectangular shapes too
+    EXPECT_EQ(m32, id3 * m32);
+
+    // Mat3 * Vec3 (member)
+    Vec3<double> v3(1, 2, 3);
+    EXPECT_EQ(Vec3<double>(14, 32, 50), m33 * v3);
+
+    // Mat4 * Vec4 (member after the consistency pass)
+    Vec4<double> v4(1, 2, 3, 4);
+    EXPECT_EQ(Vec4<double>(30, 70, 110, 150), m44 * v4);
+
+    // Mat2 * Vec2 (member, new)
+    EXPECT_EQ(Vec2<double>(5, 11), m22 * Vec2<double>(1, 2));
+
+    // Mat2x3 * Vec3 (member, new) -> Vec2
+    EXPECT_EQ(Vec2<double>(14, 32), m23 * v3);
+
+    // Mat3x2 * Vec2 (member, new) -> Vec3
+    EXPECT_EQ(Vec3<double>(5, 11, 17), m32 * Vec2<double>(1, 2));
+}// MatMul
+
+TEST_F(TestNanoVDB, MatVecIntrospection)
+{
+    using namespace nanovdb::math;
+
+    // MatBase / Mat* shape and type introspection (public after refactor)
+    static_assert(Mat2<float>::rows()   == 2,  "");
+    static_assert(Mat2<float>::cols()   == 2,  "");
+    static_assert(Mat2<float>::size()   == 4,  "");
+    static_assert(Mat3<float>::rows()   == 3,  "");
+    static_assert(Mat3<float>::cols()   == 3,  "");
+    static_assert(Mat3<float>::size()   == 9,  "");
+    static_assert(Mat4<float>::rows()   == 4,  "");
+    static_assert(Mat4<float>::cols()   == 4,  "");
+    static_assert(Mat4<float>::size()   == 16, "");
+    static_assert(Mat2x3<float>::rows() == 2,  "");
+    static_assert(Mat2x3<float>::cols() == 3,  "");
+    static_assert(Mat3x2<float>::rows() == 3,  "");
+    static_assert(Mat3x2<float>::cols() == 2,  "");
+
+    bool tm = nanovdb::util::is_same<float, Mat3<float>::ValueType>::value;
+    EXPECT_TRUE(tm);
+    tm = nanovdb::util::is_same<double, Mat4<double>::ValueType>::value;
+    EXPECT_TRUE(tm);
+
+    // VecBase / Vec* shape and type introspection
+    static_assert(Vec2<float>::SIZE == 2, "");
+    static_assert(Vec3<float>::SIZE == 3, "");
+    static_assert(Vec4<float>::SIZE == 4, "");
+    // openvdb::math::Tuple-compat lowercase alias
+    static_assert(Vec3<float>::size == 3, "");
+
+    bool tv = nanovdb::util::is_same<double, Vec3<double>::ValueType>::value;
+    EXPECT_TRUE(tv);
+    tv = nanovdb::util::is_same<float,  Vec4<float>::ValueType>::value;
+    EXPECT_TRUE(tv);
+
+    // data() on Mat lays out row-major
+    Mat3<double> m(1, 2, 3, 4, 5, 6, 7, 8, 9);
+    EXPECT_EQ(1.0, m.data()[0]);
+    EXPECT_EQ(5.0, m.data()[4]);
+    EXPECT_EQ(9.0, m.data()[8]);
+
+    // asPointer() on Vec lays out left-to-right
+    Vec4<double> v(10, 20, 30, 40);
+    EXPECT_EQ(10.0, v.asPointer()[0]);
+    EXPECT_EQ(40.0, v.asPointer()[3]);
+
+    // Named component accessors x()/y()/z()/w(). x() is available on every
+    // Vec*; y() requires N >= 2; z() requires N >= 3; w() requires N >= 4.
+    // Each is exercised here at compile time (constexpr) and at runtime
+    // (read + write through the non-const overload).
+    {
+        constexpr Vec2<int> v2(11, 22);
+        static_assert(v2.x() == 11, "");
+        static_assert(v2.y() == 22, "");
+    }
+    {
+        constexpr Vec3<int> v3(31, 32, 33);
+        static_assert(v3.x() == 31, "");
+        static_assert(v3.y() == 32, "");
+        static_assert(v3.z() == 33, "");
+    }
+    {
+        constexpr Vec4<int> v4(41, 42, 43, 44);
+        static_assert(v4.x() == 41, "");
+        static_assert(v4.y() == 42, "");
+        static_assert(v4.z() == 43, "");
+        static_assert(v4.w() == 44, "");
+    }
+    {
+        // Non-const overloads return mutable references.
+        Vec4<double> vw(0.0, 0.0, 0.0, 0.0);
+        vw.x() = 1.0; vw.y() = 2.0; vw.z() = 3.0; vw.w() = 4.0;
+        EXPECT_EQ(1.0, vw[0]);
+        EXPECT_EQ(2.0, vw[1]);
+        EXPECT_EQ(3.0, vw[2]);
+        EXPECT_EQ(4.0, vw[3]);
+    }
+    // The static_asserts in the bodies of y()/z()/w() guarantee that calling
+    // e.g. Vec2<T>::w() fails with a clear compile-time error
+    // ("VecBase::w() requires N >= 4"); we don't exercise the negative
+    // case here because there's no way to assert "must fail to compile"
+    // inside a gtest TU.
+}// MatVecIntrospection
+
 TEST_F(TestNanoVDB, Map)
 {
     EXPECT_EQ(264u, sizeof(nanovdb::Map));
@@ -1471,7 +2397,7 @@ TEST_F(TestNanoVDB, Ray)
     // test bbox clip
     const Vec3T dir(-1.0, 2.0, 3.0);
     const Vec3T eye(2.0, 1.0, 1.0);
-    RealT       t0 = 0.1, t1 = 12589.0;
+    RealT       t0 = 0.1f, t1 = 12589.0;
     RayT        ray(eye, dir, t0, t1);
 
     // intersects the two faces of the box perpendicular to the y-axis!
@@ -1531,15 +2457,15 @@ TEST_F(TestNanoVDB, HDDA)
         DDAT        dda2(ray2, 1 << 3);
         dda2.step();
 
-        const Vec3T dir3(1.0, -1e-9, -1e-9);
+        const Vec3T dir3(1.0f, -1e-9f, -1e-9f);
         const Vec3T eye3(2.0, 0.0, 0.0);
         const RayT  ray3(eye3, dir3);
         DDAT        dda3(ray3, 1 << 3);
         dda3.step();
 
-        const Vec3T dir4(1.0, -1e-9, -1e-9);
+        const Vec3T dir4(1.0f, -1e-9f, -1e-9f);
         const Vec3T eye4(2.0, 0.0, 0.0);
-        const RayT  ray4(eye3, dir4);
+        const RayT  ray4(eye4, dir4);
         DDAT        dda4(ray4, 1 << 3);
         dda4.step();
 
@@ -1555,7 +2481,7 @@ TEST_F(TestNanoVDB, HDDA)
         for (int s = -1; s <= 1; s += 2) {
             for (int a = 0; a < 3; ++a) {
                 const int   d[3] = {s * (a == 0), s * (a == 1), s * (a == 2)};
-                const Vec3T dir(d[0], d[1], d[2]);
+                const Vec3T dir(static_cast<RealT>(d[0]), static_cast<RealT>(d[1]), static_cast<RealT>(d[2]));
                 RayT        ray(eye, dir);
                 DDAT        dda(ray, 1 << 0);
                 for (int i = 1; i <= 10; ++i) {
@@ -1571,7 +2497,7 @@ TEST_F(TestNanoVDB, HDDA)
         for (int s = -1; s <= 1; s += 2) {
             for (int a = 0; a < 3; ++a) {
                 const int   d[3] = {s * (a == 0), s * (a == 1), s * (a == 2)};
-                const Vec3T dir(d[0], d[1], d[2]);
+                const Vec3T dir(static_cast<RealT>(d[0]), static_cast<RealT>(d[1]), static_cast<RealT>(d[2]));
                 RayT        ray(eye, dir);
                 DDAT        dda(ray, 1 << 3);
                 for (int i = 1; i <= 10; ++i) {
@@ -1587,7 +2513,7 @@ TEST_F(TestNanoVDB, HDDA)
         for (int s = -1; s <= 1; s += 2) {
             for (int a = 0; a < 3; ++a) {
                 const int   d[3] = {s * (a == 0), s * (a == 1), s * (a == 2)};
-                const Vec3T dir(2.0f * d[0], 2.0f * d[1], 2.0f * d[2]);
+                const Vec3T dir(2.0f * RealT(d[0]), 2.0f * RealT(d[1]), 2.0f * RealT(d[2]));
                 RayT        ray(eye, dir);
                 DDAT        dda(ray, 1 << 3);
                 double      next = 0;
@@ -1602,25 +2528,6 @@ TEST_F(TestNanoVDB, HDDA)
             }
         }
     }
-#if 0
-  if (!this->getEnvVar( "VDB_DATA_PATH" ).empty()) {// bug when ray-tracing dragon model
-    const Vec3T eye(1563.350342,-390.161621,697.749023);
-    const Vec3T dir(-0.963871,0.048393,-0.626651);
-    RayT ray( eye, dir );
-    auto srcGrid = this->getSrcGrid();
-    auto handle = nanovdb::openToNanoVDB( *srcGrid );
-    EXPECT_TRUE( handle );
-    auto *grid = handle.grid<float>();
-    EXPECT_TRUE( grid );
-    EXPECT_TRUE( grid->isLevelSet() );
-    //ray = ray.applyMapF( map );
-    auto acc = grid->getAccessor();
-    CoordT ijk;
-    float v0;
-    EXPECT_TRUE(nanovdb::math::ZeroCrossing( ray, acc, ijk, v0 ) );
-    std::cerr << "hit with v0 =" << v0 << " background = " << grid->tree().background() << std::endl;
-  }
-#endif
 } // HDDA
 
 TEST_F(TestNanoVDB, GetDimAndActive)
@@ -1779,7 +2686,7 @@ TEST_F(TestNanoVDB, Mask)
     EXPECT_FALSE(mask.isOn());
     EXPECT_TRUE(mask.isOn(256u));
     EXPECT_EQ(1u, mask.countOn());
-    for (int i=0u; i<512u; ++i) EXPECT_EQ(i<=256u ? 0u : 1u, mask.countOn(i));
+    for (uint32_t i=0u; i<512u; ++i) EXPECT_EQ(i<=256u ? 0u : 1u, mask.countOn(i));
 
     mask.setOn();
     EXPECT_EQ(512u, mask.countOn());
@@ -2449,7 +3356,7 @@ TEST_F(TestNanoVDB, Offsets)
         EXPECT_EQ(NANOVDB_OFFSETOF(nanovdb::TreeData, mVoxelCount), offset);
         offset += 8;
         //std::cerr << "TreeData padding at end = " << (nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset)-offset) << std::endl;
-        offset = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
         //std::cerr << "TreeData: Offset = " << offset << std::endl;
         EXPECT_EQ(offset, (int)sizeof(nanovdb::TreeData));
     }
@@ -2486,25 +3393,25 @@ TYPED_TEST(TestOffsets, NanoVDB)
         offset += 24;// 2 * 3 * 4 bytes = 24 bytes
         EXPECT_EQ(*p++, offset);// mTableSize
         offset += sizeof(uint32_t);
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);// mBackground
         offset += sizeof(ValueType);
         EXPECT_EQ(*p++, offset);// mMinimum
         offset += sizeof(ValueType);
         EXPECT_EQ(*p++, offset);// mMaximum
         offset += sizeof(ValueType);
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);// mAverage
         offset += sizeof(StatsT);
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);// mStdDevi
         offset += sizeof(StatsT);
         //std::cerr << "RootData<"<<nanovdb::toStr(nanovdb::toGridType<TypeParam>())
         //          <<"> is padding with " << (nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset)-offset)
         //          << " bytes" << std::endl;
         //std::cerr << "Is padded: " << (DataT::padding() ? "yes" : "no") << std::endl;
-        EXPECT_EQ(DataT::padding()>0,  offset != nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
-        offset = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset);
+        EXPECT_EQ(DataT::padding()>0,  offset != static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset)));
+        offset = static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
         EXPECT_EQ(offset, (int)sizeof(DataT));// size of RootData
     }
     {// check  memory layout of upper internal nodes
@@ -2537,29 +3444,29 @@ TYPED_TEST(TestOffsets, NanoVDB)
         offset += sizeof(ValueType);
         EXPECT_EQ(*p++, offset);
         offset += sizeof(ValueType);
-        if (offset!=nanovdb::math::AlignUp<ALIGNMENT>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);
         offset += sizeof(StatsT);
-        if (offset!=nanovdb::math::AlignUp<ALIGNMENT>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);
         offset += sizeof(StatsT);
-        if (offset!=nanovdb::math::AlignUp<32>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<32>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<32>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
         EXPECT_EQ(*p++, offset);
         if (sizeof(ValueType)!=nanovdb::math::AlignUp<8>(sizeof(ValueType))) is_padded=true;
         const size_t tile_size = nanovdb::math::AlignUp<8>(sizeof(ValueType));
         EXPECT_EQ(sizeof(typename DataT::Tile), tile_size);
         offset += (32*32*32)*tile_size;
-        if (offset!=nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset)) is_padded=true;
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset))) is_padded=true;
         //if (is_padded != (DataT::padding()>0)) {
         //    std::cerr << "Upper InternalData<" << nanovdb::toStr(nanovdb::toGridType<TypeParam>())
         //              << "> is padding: " << (DataT::padding() ? "yes" : "no") << std::endl;
         //    std::cerr << "is_padded: " << (is_padded>0 ? "yes" : "no") << std::endl;
         //}
         EXPECT_EQ(is_padded, bool(DataT::padding()));
-        offset = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
         EXPECT_EQ(sizeof(DataT), (size_t)offset);
     }
     {// check  memory of lower internal nodes
@@ -2592,29 +3499,29 @@ TYPED_TEST(TestOffsets, NanoVDB)
         offset += sizeof(ValueType);
         EXPECT_EQ(*p++, offset);
         offset += sizeof(ValueType);
-        if (offset!=nanovdb::math::AlignUp<ALIGNMENT>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);
         offset += sizeof(StatsT);
-        if (offset!=nanovdb::math::AlignUp<ALIGNMENT>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
         EXPECT_EQ(*p++, offset);
         offset += sizeof(StatsT);
-        if (offset!=nanovdb::math::AlignUp<32>(offset)) is_padded=true;
-        offset = nanovdb::math::AlignUp<32>(offset);
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<32>(offset))) is_padded=true;
+        offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
         EXPECT_EQ(*p++, offset);
         if (sizeof(ValueType)!=nanovdb::math::AlignUp<8>(sizeof(ValueType))) is_padded=true;
         const size_t tile_size = nanovdb::math::AlignUp<8>(sizeof(ValueType));
         EXPECT_EQ(sizeof(typename DataT::Tile), tile_size);
         offset += (16*16*16)*tile_size;
-        if (offset!=nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset)) is_padded=true;
+        if (offset!=static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset))) is_padded=true;
         //if (is_padded != (DataT::padding()>0)) {
         //    std::cerr << "Lower InternalData<" << nanovdb::toStr(nanovdb::toGridType<TypeParam>())
         //              << "> is padding: " << (DataT::padding() ? "yes" : "no") << std::endl;
         //    std::cerr << "is_padded: " << (is_padded>0 ? "yes" : "no") << std::endl;
         //}
         EXPECT_EQ(is_padded, bool(DataT::padding()));
-        offset = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
         EXPECT_EQ(sizeof(DataT), (size_t)offset);
     }
     {// check  memory of leaf nodes
@@ -2639,7 +3546,7 @@ TYPED_TEST(TestOffsets, NanoVDB)
         EXPECT_EQ(*p++, offset);
         offset += 64;// = 8*8*8/8
         checkLeaf<TypeParam>(offset);
-        offset = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset);
+        offset = static_cast<int>(nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(offset));
         EXPECT_EQ(sizeof(DataT), (size_t)offset);
 #if 0// disable with 0
         char str[30];
@@ -2682,13 +3589,13 @@ void checkLeaf(int &offset)
     offset += sizeof(ValueType);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mMaximum), offset);
     offset += sizeof(ValueType);
-    offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mAverage), offset);
     offset += sizeof(StatsT);
-    offset = nanovdb::math::AlignUp<ALIGNMENT>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<ALIGNMENT>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mStdDevi), offset);
     offset += sizeof(StatsT);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mValues), offset);
     offset += (8*8*8)*sizeof(ValueType);
 }
@@ -2747,7 +3654,7 @@ void checkLeaf<nanovdb::Fp4>(int &offset)
     offset += sizeof(uint16_t);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mDev), offset);
     offset += sizeof(uint16_t);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mCode), offset);
     offset += 256*sizeof(uint8_t);
 }
@@ -2768,7 +3675,7 @@ void checkLeaf<nanovdb::Fp8>(int &offset)
     offset += sizeof(uint16_t);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mDev), offset);
     offset += sizeof(uint16_t);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mCode), offset);
     offset += 512*sizeof(uint8_t);
 }
@@ -2789,7 +3696,7 @@ void checkLeaf<nanovdb::Fp16>(int &offset)
     offset += sizeof(uint16_t);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mDev), offset);
     offset += sizeof(uint16_t);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mCode), offset);
     offset += 512*sizeof(uint16_t);
 }
@@ -2810,7 +3717,7 @@ void checkLeaf<nanovdb::FpN>(int &offset)
     offset += sizeof(uint16_t);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mDev), offset);
     offset += sizeof(uint16_t);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
 }
 
 template<>
@@ -2821,7 +3728,7 @@ void checkLeaf<nanovdb::Point>(int &offset)
     offset += sizeof(uint64_t);
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mPointCount), offset);
     offset += sizeof(uint64_t);
-    offset = nanovdb::math::AlignUp<32>(offset);
+    offset = static_cast<int>(nanovdb::math::AlignUp<32>(offset));
     EXPECT_EQ(NANOVDB_OFFSETOF(DataT, mValues), offset);
     offset += (8*8*8)*sizeof(uint16_t);
 }
@@ -3440,6 +4347,25 @@ TEST_F(TestNanoVDB, GridBuilderValueMask)
     }
 } // GridBuilderValueMask
 
+TEST_F(TestNanoVDB, GridBuilderBool)
+{
+    using SrcGridT = nanovdb::tools::build::Grid<bool>;
+    const nanovdb::Coord a(1,2,3), b(1,2,4), c(1,2,5);// all in the same leaf node
+    SrcGridT grid(false);
+    grid.tree().setValue(a, false);// uncached path, i.e. LeafNode<bool>::setValue
+    auto srcAcc = grid.getAccessor();
+    srcAcc.setValue(b, true);// caches the leaf node
+    srcAcc.setValue(b, false);// cached path, i.e. LeafNode<bool>::setValueAndCache
+    srcAcc.setValue(c, true);
+    EXPECT_EQ(false, grid.tree().getValue(a));
+    EXPECT_EQ(false, srcAcc.getValue(b));
+    EXPECT_EQ(true,  srcAcc.getValue(c));
+    EXPECT_TRUE(srcAcc.isActive(a));
+    EXPECT_TRUE(srcAcc.isActive(b));
+    EXPECT_TRUE(srcAcc.isActive(c));
+    EXPECT_EQ(false, grid.tree().getValue(b));// uncached read of the value set via the cached path
+} // GridBuilderBool
+
 TEST_F(TestNanoVDB, GridBuilderBasic2)
 {
     { // 2 grid points
@@ -3799,7 +4725,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp4)
         auto *nodeMgr = mgrHandle.mgr<VoxelT>();
         EXPECT_TRUE(nanovdb::isAligned(nodeMgr));
         EXPECT_TRUE(nodeMgr->isLinear());
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -3822,7 +4748,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp4)
     {// Sphere
         const double voxelSize = 0.1, halfWidth = 3.0, radius = 10.0f;
         const nanovdb::Vec3d center(0), origin(0);
-        const float tolerance = 0.5f * voxelSize;
+        const float tolerance = float(0.5f * voxelSize);
 
         auto handle = nanovdb::tools::createLevelSetSphere<VoxelT>(radius, center,
                                                             voxelSize, halfWidth,
@@ -3934,7 +4860,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp8)
         auto *nodeMgr = mgrHandle.mgr<VoxelT>();
         EXPECT_TRUE(nanovdb::isAligned(nodeMgr));
         EXPECT_TRUE(nodeMgr->isLinear());
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -3957,7 +4883,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp8)
     {// Sphere
         const double voxelSize = 0.1, halfWidth = 3.0, radius = 10.0f;
         const nanovdb::Vec3d center(0), origin(0);
-        const float tolerance = 0.05f * voxelSize;
+        const float tolerance = float(0.05f * voxelSize);
 
         auto handle = nanovdb::tools::createLevelSetSphere<VoxelT>(radius, center,
                                                             voxelSize, halfWidth,
@@ -4054,7 +4980,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp16)
         auto *nodeMgr = mgrHandle.mgr<VoxelT>();
         EXPECT_TRUE(nanovdb::isAligned(nodeMgr));
         EXPECT_TRUE(nodeMgr->isLinear());
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -4077,7 +5003,7 @@ TEST_F(TestNanoVDB, GridBuilder_Fp16)
     {// Sphere
         const double voxelSize = 0.1, halfWidth = 3.0, radius = 10.0f;
         const nanovdb::Vec3d center(0), origin(0);
-        const float tolerance = 0.005f * voxelSize;
+        const float tolerance = float(0.005f * voxelSize);
 
         auto handle = nanovdb::tools::createLevelSetSphere<VoxelT>(radius, center,
                                                             voxelSize, halfWidth,
@@ -4104,6 +5030,154 @@ TEST_F(TestNanoVDB, GridBuilder_Fp16)
         nanovdb::util::forEach(nanoGrid->indexBBox(), kernel);
     }
 } // GridBuilder_Fp16
+
+static float HalfToFloat(nanovdb::Half v)
+{
+    return nanovdb::math::HalfToFloat(v.raw);
+}
+static nanovdb::Half FloatToHalf(float val)
+{
+    nanovdb::Half ret = {};
+    ret.raw = nanovdb::math::FloatToHalf(val);
+    return ret;
+}
+
+TEST_F(TestNanoVDB, GridBuilder_Half)
+{
+    using VoxelT = nanovdb::Half;
+    EXPECT_EQ(96u + 512u*2, sizeof(nanovdb::NanoLeaf<VoxelT>));
+    { // 3 grid point
+        using SrcGridT = nanovdb::tools::build::Grid<VoxelT>;
+        SrcGridT srcGrid(FloatToHalf(0.0f));
+        auto srcAcc = srcGrid.getAccessor();
+        srcAcc.setValue(nanovdb::Coord(  1,  2,  3), FloatToHalf(1.0f));
+        srcAcc.setValue(nanovdb::Coord(-10, 20,-50), FloatToHalf(2.0f));
+        srcAcc.setValue(nanovdb::Coord( 50,-12, 30), FloatToHalf(3.0f));
+        EXPECT_TRUE(srcAcc.isActive(nanovdb::Coord(1, 2, 3)));
+        EXPECT_TRUE(srcAcc.isValueOn(nanovdb::Coord(1, 2, 3)));
+        EXPECT_EQ(1.0f, HalfToFloat(srcAcc.getValue(nanovdb::Coord(  1,  2,  3))));
+        EXPECT_EQ(2.0f, HalfToFloat(srcAcc.getValue(nanovdb::Coord(-10, 20,-50))));
+        EXPECT_EQ(3.0f, HalfToFloat(srcAcc.getValue(nanovdb::Coord( 50,-12, 30))));
+
+        auto handle = nanovdb::tools::createNanoGrid<SrcGridT, VoxelT>(srcGrid, nanovdb::tools::StatsMode::All);
+        EXPECT_TRUE(handle);
+        auto* meta = handle.gridMetaData();
+        EXPECT_TRUE(meta);
+        EXPECT_FALSE(meta->isEmpty());
+        EXPECT_EQ(uint32_t(NANOVDB_MAJOR_VERSION_NUMBER), meta->version().getMajor());
+        EXPECT_EQ(uint32_t(NANOVDB_MINOR_VERSION_NUMBER), meta->version().getMinor());
+        EXPECT_EQ(uint32_t(NANOVDB_PATCH_VERSION_NUMBER), meta->version().getPatch());
+        EXPECT_EQ("", std::string(meta->shortGridName()));
+        EXPECT_EQ(nanovdb::toGridType<VoxelT>(), meta->gridType());
+        EXPECT_EQ(nanovdb::GridClass::Unknown, meta->gridClass());
+        auto* dstGrid = handle.grid<VoxelT>();
+        EXPECT_TRUE(dstGrid);
+        EXPECT_EQ("", std::string(dstGrid->gridName()));
+        EXPECT_EQ((const char*)handle.data(), (const char*)dstGrid);
+        EXPECT_EQ(1.0f, HalfToFloat(dstGrid->tree().root().minimum()));
+        EXPECT_EQ(3.0f, HalfToFloat(dstGrid->tree().root().maximum()));
+        EXPECT_EQ(2.0f, dstGrid->tree().root().average());
+        EXPECT_TRUE(dstGrid->isBreadthFirst());
+        using GridT = std::remove_pointer<decltype(dstGrid)>::type;
+        EXPECT_TRUE(dstGrid->isSequential<GridT::TreeType::Node2>());
+        EXPECT_TRUE(dstGrid->isSequential<GridT::TreeType::Node1>());
+        EXPECT_TRUE(dstGrid->isSequential<GridT::TreeType::Node0>());
+        EXPECT_TRUE(dstGrid->isSequential<2>());
+        EXPECT_TRUE(dstGrid->isSequential<1>());
+        EXPECT_TRUE(dstGrid->isSequential<0>());
+
+        EXPECT_EQ(nanovdb::Vec3d(1.0), dstGrid->voxelSize());
+        auto *leaf = dstGrid->tree().root().probeLeaf(nanovdb::Coord(1, 2, 3));
+        EXPECT_TRUE(leaf);
+        //std::cerr << leaf->origin() << ", " << leaf->data()->mBBoxMin << std::endl;
+        EXPECT_EQ(nanovdb::Coord(0,0,0), leaf->origin());
+        EXPECT_EQ(nanovdb::Coord(1,2,3), leaf->data()->mBBoxMin);
+        //const auto offset = nanovdb::NanoLeaf<nanovdb::Fp4>::CoordToOffset(nanovdb::Coord(1, 2, 3));
+        //std::cerr << "offset = " << offset << std::endl;
+        //std::cerr << "code = " <<  int(leaf->data()->mCode[offset>>1]) << std::endl;
+        //std::cerr << "code = " <<  int(leaf->data()->mCode[offset>>1] >> 4) << std::endl;
+
+        EXPECT_EQ(1.0f, HalfToFloat(dstGrid->tree().getValue(nanovdb::Coord(1, 2, 3))));
+        auto dstAcc = dstGrid->getAccessor();
+        EXPECT_TRUE(dstAcc.isActive(nanovdb::Coord(1, 2, 3)));
+        EXPECT_EQ(1.0f, HalfToFloat(dstAcc.getValue(nanovdb::Coord(  1,  2,  3))));
+        EXPECT_EQ(2.0f, HalfToFloat(dstAcc.getValue(nanovdb::Coord(-10, 20,-50))));
+        EXPECT_EQ(3.0f, HalfToFloat(dstAcc.getValue(nanovdb::Coord( 50,-12, 30))));
+        //std::cerr << dstGrid->indexBBox() << std::endl;
+        EXPECT_EQ(nanovdb::Coord(-10,-12,-50), dstGrid->indexBBox()[0]);
+        EXPECT_EQ(nanovdb::Coord( 50, 20, 30), dstGrid->indexBBox()[1]);
+
+        auto mgrHandle = nanovdb::createNodeManager(*dstGrid);
+        auto *nodeMgr = mgrHandle.mgr<VoxelT>();
+        EXPECT_TRUE(nanovdb::isAligned(nodeMgr));
+        EXPECT_TRUE(nodeMgr->isLinear());
+        uint32_t n[3]={0};
+        for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
+            auto *node2 = &nodeMgr->upper(n[0]++);
+            EXPECT_TRUE(nanovdb::isAligned(node2));
+            EXPECT_EQ(&*it2, node2);
+            for (auto it1 = it2->cbeginChild(); it1; ++it1) {
+                auto *node1 = &nodeMgr->lower(n[1]++);
+                EXPECT_TRUE(nanovdb::isAligned(node1));
+                EXPECT_EQ(&*it1, node1);
+                for (auto it0 = it1->cbeginChild(); it0; ++it0) {
+                    auto *node0 = &nodeMgr->leaf(n[2]++);
+                    EXPECT_TRUE(nanovdb::isAligned(node0));
+                    EXPECT_EQ(&*it0, node0);
+                }// loop over child nodes of the lower internal node
+            }// loop over child nodes of the upper internal node
+        }// loop over child nodes of the root node
+        EXPECT_EQ(dstGrid->tree().nodeCount(0), n[2]);
+        EXPECT_EQ(dstGrid->tree().nodeCount(1), n[1]);
+        EXPECT_EQ(dstGrid->tree().nodeCount(2), n[0]);
+    }
+    {// Sphere
+        const double voxelSize = 0.1, halfWidth = 3.0, radius = 10.0f;
+        const nanovdb::Vec3d center(0), origin(0);
+        const float tolerance = float(0.005f * voxelSize);
+
+        auto handleFloat = nanovdb::tools::createLevelSetSphere<float>(radius, center,
+                                                            voxelSize, halfWidth,
+                                                            origin, "sphere",
+                                                            nanovdb::tools::StatsMode::Default,
+                                                            nanovdb::CheckMode::Default);
+        auto* nanoGridFloat = handleFloat.grid<float>();
+        EXPECT_TRUE(nanoGridFloat);
+
+        auto handle = nanovdb::tools::createNanoGrid<nanovdb::FloatGrid, nanovdb::Half>(*nanoGridFloat);
+        auto *nanoGrid = handle.grid<nanovdb::Half>();
+
+        Sphere<float> sphere(center, radius, float(voxelSize), float(halfWidth));
+        auto kernel = [&](const nanovdb::CoordBBox& bbox) {
+            auto nanoAcc = nanoGrid->getAccessor();
+            for (auto it = bbox.begin(); it; ++it) {
+                const nanovdb::Coord p = *it;
+                EXPECT_NEAR(HalfToFloat(nanoAcc.getValue(p)), sphere(p), tolerance);
+            }
+        };
+        nanovdb::util::forEach(nanoGrid->indexBBox(), kernel);
+
+        nanovdb::io::writeGrid("data/sphere_half.nvdb", handle);
+        handle = nanovdb::io::readGrid("data/sphere_half.nvdb");
+        nanoGrid = handle.grid<nanovdb::Half>();
+        EXPECT_TRUE(nanoGrid);
+
+        nanovdb::util::forEach(nanoGrid->indexBBox(), kernel);
+
+        // verify conversion back to float from half works
+        auto handleFloat2 = nanovdb::tools::createNanoGrid<nanovdb::HalfGrid, float>(*nanoGrid);
+        auto *nanoGrid2 = handleFloat2.grid<float>();
+
+        auto kernel2 = [&](const nanovdb::CoordBBox& bbox) {
+            auto nanoAcc2 = nanoGrid2->getAccessor();
+            for (auto it = bbox.begin(); it; ++it) {
+                const nanovdb::Coord p = *it;
+                EXPECT_NEAR(nanoAcc2.getValue(p), sphere(p), tolerance);
+            }
+        };
+        nanovdb::util::forEach(nanoGrid2->indexBBox(), kernel2);
+    }
+} // GridBuilder_Half
 
 TEST_F(TestNanoVDB, GridBuilder_FpN_Basic1)
 {
@@ -4234,7 +5308,7 @@ TEST_F(TestNanoVDB, GridBuilder_FpN_Basic3)
         auto *nodeMgr = mgrHandle.mgr<VoxelT>();
         EXPECT_TRUE(nanovdb::isAligned(nodeMgr));
         EXPECT_FALSE(nodeMgr->isLinear());
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -4263,7 +5337,7 @@ TEST_F(TestNanoVDB, GridBuilder_FpN_Sphere)
     {// Sphere
         const double voxelSize = 0.1, halfWidth = 3.0, radius = 10.0f;
         const nanovdb::Vec3d center(0), origin(0);
-        const float tolerance = 0.5f * voxelSize;
+        const float tolerance = float(0.5f * voxelSize);
 
         auto handle = nanovdb::tools::createLevelSetSphere<VoxelT>(radius, center,
                                                             voxelSize, halfWidth,
@@ -4346,7 +5420,7 @@ TEST_F(TestNanoVDB, NodeManager)
         EXPECT_EQ(&nodeMgr->lower(0), dstGrid->tree().getFirstNode< 1 >());
         EXPECT_EQ(&nodeMgr->upper(0), dstGrid->tree().getFirstNode< 2 >());
 
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -4414,7 +5488,7 @@ TEST_F(TestNanoVDB, NodeManager)
         EXPECT_EQ(2.0f, nodeMgr->lower(1).getValue(x2));
         EXPECT_EQ(2.0f, nodeMgr->leaf(1).getValue(x2));
 
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -4473,7 +5547,7 @@ TEST_F(TestNanoVDB, NodeManager)
             EXPECT_EQ(float(i), dstAcc.getValue(voxels[i]));
         }
 
-        uint64_t n[3]={0};
+        uint32_t n[3]={0};
         for (auto it2 = dstGrid->tree().root().cbeginChild(); it2; ++it2) {
             auto *node2 = &nodeMgr->upper(n[0]++);
             EXPECT_TRUE(nanovdb::isAligned(node2));
@@ -5231,6 +6305,8 @@ TYPED_TEST(TestOffsets, PNanoVDB)
         grid_type = PNANOVDB_GRID_TYPE_UINT32;
     } else if (std::is_same<nanovdb::ValueMask, TypeParam>::value) {
         grid_type = PNANOVDB_GRID_TYPE_MASK;
+    } else if (std::is_same<nanovdb::Half, TypeParam>::value) {
+        grid_type = PNANOVDB_GRID_TYPE_HALF;
     } else if (std::is_same<nanovdb::ValueIndex, TypeParam>::value) {
         grid_type = PNANOVDB_GRID_TYPE_INDEX;
     } else if (std::is_same<nanovdb::ValueOnIndex, TypeParam>::value) {
@@ -5254,7 +6330,7 @@ TYPED_TEST(TestOffsets, PNanoVDB)
     } else if (std::is_same<uint8_t, TypeParam>::value) {
         grid_type = PNANOVDB_GRID_TYPE_UINT8;
     } else {
-        EXPECT_FALSE("your forgot to add a grid_type to TestOffsets::PNanoVDB!");
+        ADD_FAILURE() << "you forgot to add a grid_type to TestOffsets::PNanoVDB!";
     }
     using nodeLeaf_t = typename nanovdb::LeafData<ValueType, nanovdb::Coord, nanovdb::Mask, 3>;
     using leaf_t = typename nanovdb::LeafNode<ValueType>;
@@ -5561,10 +6637,10 @@ TEST_F(TestNanoVDB, ScalarSampleFromVoxels)
     // create a grid so sample from
     const float dx = 0.5f; // voxel size
     auto        trilinearWorld = [&](const nanovdb::Vec3d& xyz) -> float {
-        return 0.34f + 1.6f * xyz[0] + 6.7f * xyz[1] - 3.5f * xyz[2]; // index coordinates
+        return float(0.34f + 1.6f * xyz[0] + 6.7f * xyz[1] - 3.5f * xyz[2]); // index coordinates
     };
     auto trilinearIndex = [&](const nanovdb::Coord& ijk) -> float {
-        return 0.34f + 1.6f * dx * ijk[0] + 6.7f * dx * ijk[1] - 3.5f * dx * ijk[2]; // index coordinates
+        return 0.34f + 1.6f * dx * float(ijk[0]) + 6.7f * dx * float(ijk[1]) - 3.5f * dx * float(ijk[2]); // index coordinates
     };
     using SrcGridT = nanovdb::tools::build::Grid<float>;
     SrcGridT srcGrid(1.0f);
@@ -5619,10 +6695,10 @@ TEST_F(TestNanoVDB, VectorSampleFromVoxels)
     // create a grid so sample from
     const float dx = 0.5f; // voxel size
     auto        trilinearWorld = [&](const nanovdb::Vec3d& xyz) -> nanovdb::Vec3f {
-        return nanovdb::Vec3f(0.34f, 1.6f * xyz[0] + 6.7f * xyz[1], -3.5f * xyz[2]); // index coordinates
+        return nanovdb::Vec3f(0.34f, float(1.6f * xyz[0] + 6.7f * xyz[1]), float(-3.5f * xyz[2])); // index coordinates
     };
     auto trilinearIndex = [&](const nanovdb::Coord& ijk) -> nanovdb::Vec3f {
-        return nanovdb::Vec3f(0.34f, 1.6f * dx * ijk[0] + 6.7f * dx * ijk[1], -3.5f * dx * ijk[2]); // index coordinates
+        return nanovdb::Vec3f(0.34f, 1.6f * dx * float(ijk[0]) + 6.7f * dx * float(ijk[1]), -3.5f * dx * float(ijk[2])); // index coordinates
     };
     using SrcGridT = nanovdb::tools::build::Grid<nanovdb::Vec3f>;
     SrcGridT srcGrid(nanovdb::Vec3f(1.0f));
@@ -5823,7 +6899,7 @@ TEST_F(TestNanoVDB, RandomReadAccessorGet)
             ijk[0] = op();
             ijk[1] = op();
             ijk[2] = op();
-            acc.setValue(ijk, 1.0f*j);
+            acc.setValue(ijk, float(j));
         }
         auto gridHdl = nanovdb::tools::createNanoGrid(srcGrid);
         EXPECT_TRUE(gridHdl);
@@ -5855,7 +6931,7 @@ TEST_F(TestNanoVDB, RandomReadAccessorGet)
         auto acc3b = nanovdb::DefaultReadAccessor<float>(root);// same as the one above where all levels are cached
 #endif
         for (int j=0; j<voxelCount; ++j) {
-            const float v = 1.0f * j;
+            const float v = float(j);
             const auto &ijk = voxels[j];
             //if (j<5) std::cerr << ijk << std::endl;
             EXPECT_EQ( v, acc0a.getValue(ijk) );
@@ -5894,7 +6970,7 @@ TEST_F(TestNanoVDB, RandomReadAccessorSet)
             ijk[0] = op();
             ijk[1] = op();
             ijk[2] = op();
-            bacc.setValue(ijk, 1.0f*j);// establish topology + initial values
+            bacc.setValue(ijk, float(j));// establish topology + initial values
         }
         auto gridHdl = nanovdb::tools::createNanoGrid(srcGrid);
         EXPECT_TRUE(gridHdl);
@@ -5909,12 +6985,12 @@ TEST_F(TestNanoVDB, RandomReadAccessorSet)
         // a stale/failed write is detected (initial values are 1.0f*j << base).
         auto writeReadCheck = [&](auto acc, float base) {
             for (int j=0; j<voxelCount; ++j)
-                acc.template set<nanovdb::SetVoxel<float>>(voxels[j], base + 1.0f*j);
+                acc.template set<nanovdb::SetVoxel<float>>(voxels[j], base + float(j));
             for (int j=0; j<voxelCount; ++j)
-                EXPECT_EQ(base + 1.0f*j, acc.getValue(voxels[j]));
+                EXPECT_EQ(base + float(j), acc.getValue(voxels[j]));
             auto raw = nanovdb::createAccessor<>(root);// no caching -> reads memory directly
             for (int j=0; j<voxelCount; ++j)
-                EXPECT_EQ(base + 1.0f*j, raw.getValue(voxels[j]));
+                EXPECT_EQ(base + float(j), raw.getValue(voxels[j]));
         };
 
         writeReadCheck(nanovdb::createAccessor<>(root),      1.0e5f);// no node caching
@@ -5983,11 +7059,11 @@ TEST_F(TestNanoVDB, StandardDeviation)
             auto nodeInfo = acc.get<OpT>(nanovdb::Coord(1));
             EXPECT_EQ(nodeInfo.average, (2.0f + 3.0f) / 3.0f);
             auto getStdDev = [&](int n, float a, float b, float c) {
-                float m = (a + b + c) / n;
+                float m = (a + b + c) / float(n);
                 float sd = sqrtf(((a - m) * (a - m) +
                                   (b - m) * (b - m) +
                                   (c - m) * (c - m)) /
-                                 n);
+                                 float(n));
                 return sd;
             };
             EXPECT_NEAR(nodeInfo.stdDevi, getStdDev(3.0f, 2.0f, 3.0f, 0), 1e-5);
@@ -6007,7 +7083,7 @@ TEST_F(TestNanoVDB, BoxStencil)
     using SrcGridT = nanovdb::tools::build::Grid<float>;
     SrcGridT srcGrid(0.0f);
     auto func = [&](const nanovdb::Coord &ijk) {
-        return a + b[0]*ijk[0] + b[1]*ijk[1] + b[2]*ijk[2];
+        return a + b[0]*float(ijk[0]) + b[1]*float(ijk[1]) + b[2]*float(ijk[2]);
     };
     srcGrid(func, bbox);
     auto handle = nanovdb::tools::createNanoGrid(srcGrid);
@@ -6026,7 +7102,7 @@ TEST_F(TestNanoVDB, BoxStencil)
     for (auto it = bbox2.begin(); it; ++it) {
         const nanovdb::Coord p = *it;
         s.moveTo(p);
-        const nanovdb::Vec3f xyz(p[0] + 0.12f, p[1] + 0.34f, p[2] + 0.07f);
+        const nanovdb::Vec3f xyz(float(p[0]) + 0.12f, float(p[1]) + 0.34f, float(p[2]) + 0.07f);
         EXPECT_NEAR(func2(xyz), s.interpolation(xyz), 5e-6f);
         const auto grad = s.gradient(xyz);
         EXPECT_NEAR( b[0], grad[0], 3e-6f);
@@ -6361,7 +7437,7 @@ TEST_F(TestNanoVDB, MultiFile)
     for (int i = 0; i < 10; ++i) {
         const float          radius = 100.0f;
         const float          voxelSize = 1.0f, width = 3.0f;
-        const nanovdb::Vec3d center(i * 10.0f, 0.0f, 0.0f);
+        const nanovdb::Vec3d center(float(i) * 10.0f, 0.0f, 0.0f);
         handles.push_back(nanovdb::tools::createLevelSetSphere(radius, center, voxelSize, width,
                           nanovdb::Vec3d(0), "Level set sphere at (" + std::to_string(i * 10) + ",0,0)"));
     }
@@ -6831,6 +7907,17 @@ TEST_F(TestNanoVDB, HostBuffer)
         ASSERT_THROW(nanovdb::HostBuffer::createPool(0, nanovdb::alignPtr(data)), std::runtime_error);
         std::free(data);
     }
+    try {// reading one grid into a HostBuffer pool larger than the grid
+        auto pool = nanovdb::HostBuffer::createPool(1 << 27);
+        auto handle = nanovdb::io::readGrid("data/multi1.nvdb", 0, 0, pool);
+        ASSERT_TRUE(handle);
+        EXPECT_LT(handle.bufferSize(), pool.poolSize());
+        ASSERT_TRUE(handle.grid<int>());
+        EXPECT_EQ(std::string("Int32 grid"), handle.grid<int>()->gridName());
+        EXPECT_TRUE(nanovdb::tools::validateChecksum(handle.grid<int>()));
+    } catch(const std::exception& e) {
+        std::cout << "Unable to read \"data/multi1.nvdb\" for unit-test\n" << e.what() << std::endl;
+    }
     try {// reading multiple grids into a HostBuffer with external memory
         const size_t poolSize = 1 << 27;// 128 MB
         std::unique_ptr<uint8_t[]> array(new uint8_t[poolSize + NANOVDB_DATA_ALIGNMENT]);// scoped buffer
@@ -6858,6 +7945,29 @@ TEST_F(TestNanoVDB, HostBuffer)
         EXPECT_EQ(std::string("Double grid"), handles[15].grid<double>()->gridName());
     } catch(const std::exception& e) {
         std::cout << "Unable to read \"data/multi1.nvdb\" for unit-test\n" << e.what() << std::endl;
+    }
+    {// moving a zero-size buffer moves its registration in the pool, so pool.reset() releases the destination
+        auto pool = nanovdb::HostBuffer::createPool(1024);
+        auto src1 = nanovdb::HostBuffer::create(0, &pool);
+        auto src2 = nanovdb::HostBuffer::create(0, &pool);
+        nanovdb::HostBuffer constructed(std::move(src1));
+        nanovdb::HostBuffer assigned;
+        assigned = std::move(src2);
+        EXPECT_EQ(pool.poolSize(), constructed.poolSize());
+        EXPECT_EQ(pool.poolSize(), assigned.poolSize());
+        pool.reset();
+        EXPECT_EQ(0u, constructed.poolSize());
+        EXPECT_EQ(0u, assigned.poolSize());
+    }// the pool is destroyed here with an empty register
+    {// moving a buffer from createPool leaves it unregistered, so pool.reset() keeps it a pool
+        auto tmp = nanovdb::HostBuffer::createPool(1024);
+        nanovdb::HostBuffer pool(std::move(tmp));
+        auto buffer = nanovdb::HostBuffer::create(256, &pool);
+        pool.reset();
+        EXPECT_EQ(0u, buffer.size());
+        EXPECT_TRUE(pool.isPool());
+        auto reused = nanovdb::HostBuffer::create(256, &pool);
+        EXPECT_EQ(pool.poolSize(), reused.poolSize());
     }
 }// HostBuffer
 
@@ -8184,7 +9294,7 @@ TEST_F(TestNanoVDB, LongGridName)
         SrcGridT srcGrid(0.0f);
         const int limit = nanovdb::GridData::MaxNameSize - 1, length = limit + n;
         char buffer[limit + 10 + 1] = {'\0'};
-        srand (time(NULL));
+        srand (static_cast<unsigned int>(time(NULL)));
         for (int i = 0; i < length; ++i) buffer[i] = 'a' + (rand() % 26);// a-z
         buffer[length] = '\0';
         const std::string gridName(buffer);
@@ -8330,6 +9440,25 @@ TEST_F(TestNanoVDB, mergeSplitGrids)
     //timer.stop();
 }//  mergeSplitGrids
 
+TEST_F(TestNanoVDB, mergeSplitRejectMismatchedMetaData)
+{
+    // adopt reads no header, so metadata can claim a smaller grid than its header does.
+    // Merge and split must throw on that mismatch instead of walking past their buffers.
+    auto sphere = nanovdb::tools::createLevelSetSphere<float>(20.0);
+    const uint64_t bytes = sphere.bufferSize();
+    const uint64_t half = nanovdb::math::AlignUp<NANOVDB_DATA_ALIGNMENT>(bytes / 2u);
+    auto buffer = nanovdb::HostBuffer::create(bytes);
+    std::memcpy(buffer.data(), sphere.data(), bytes);
+    auto adopted = nanovdb::GridHandle<>::adopt(std::move(buffer), {nanovdb::GridHandleMetaData{0u, half, nanovdb::GridType::Float}});
+    ASSERT_EQ(half, adopted.gridSize());
+
+    EXPECT_THROW(nanovdb::splitGrids(adopted), std::runtime_error);
+    std::vector<nanovdb::GridHandle<>> handles;
+    handles.push_back(std::move(adopted));
+    handles.push_back(nanovdb::tools::createLevelSetSphere<float>(10.0));
+    EXPECT_THROW((nanovdb::mergeGrids<nanovdb::HostBuffer, std::vector>(handles)), std::runtime_error);
+}//  mergeSplitRejectMismatchedMetaData
+
 TEST_F(TestNanoVDB, writeReadGridBuffer)
 {
     const nanovdb::Coord ijk(101,0,0);
@@ -8381,7 +9510,7 @@ TEST_F(TestNanoVDB, GridHandleIO)
     ASSERT_THROW(handle.read("data/dummy_raw.nvdb"), std::exception);
     handle.read("data/sphere_raw.nvdb");
     auto *grid = handle.grid<float>();
-    EXPECT_TRUE(handle.grid<float>());
+    EXPECT_TRUE(grid);
     handle.read("data/raw_grid.nvdb");
     EXPECT_FALSE(handle.grid<float>());
     EXPECT_TRUE(handle.grid<nanovdb::ValueIndex>());
@@ -8544,6 +9673,32 @@ TEST_F(TestNanoVDB, CustomStreamGridHandleIO)
     }
 }// CustomStreamGridHandleIO
 
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadGridSizeOverflow"
+TEST_F(TestNanoVDB, ReadGridSizeOverflow)
+{
+    // one segment of four grids whose sizes sum to 2^64 + 512, followed by filler bytes
+    std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+    nanovdb::io::Segment seg;
+    seg.header.gridCount = 4;
+    os.write(reinterpret_cast<const char*>(&seg.header), sizeof(nanovdb::io::FileHeader));
+    for (int i = 0; i < 4; ++i) {
+        nanovdb::io::FileMetaData meta;
+        std::memset(&meta, 0, sizeof(meta));
+        meta.gridSize = 0x4000000000000080ull;
+        meta.fileSize = 128;
+        meta.nameSize = 1;
+        os.write(reinterpret_cast<const char*>(&meta), sizeof(meta));
+        os.put('\0');
+    }
+    os << std::string(8192, 'A');
+    const std::string bytes = os.str();
+
+    std::istringstream is0(bytes, std::ios_base::in | std::ios_base::binary);
+    EXPECT_THROW(nanovdb::io::readGrids<nanovdb::HostBuffer>(is0), std::runtime_error);
+    std::istringstream is1(bytes, std::ios_base::in | std::ios_base::binary);
+    EXPECT_THROW(nanovdb::io::readGrid<nanovdb::HostBuffer>(is1, -1, nanovdb::HostBuffer()), std::runtime_error);
+}// ReadGridSizeOverflow
+
 // make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*GridHandleReadMultiGridRawBuffer"
 TEST_F(TestNanoVDB, GridHandleReadMultiGridRawBuffer)
 {
@@ -8575,6 +9730,510 @@ TEST_F(TestNanoVDB, GridHandleReadMultiGridRawBuffer)
         EXPECT_TRUE(nanovdb::tools::validateChecksum(grid, nanovdb::CheckMode::Full));
     }
 }// GridHandleReadMultiGridRawBuffer
+
+namespace {
+
+// Writes one file segment whose grids all carry the given metadata, followed by filler bytes
+std::string makeSegment(uint16_t gridCount, uint64_t gridSize, uint64_t fileSize,
+                        const std::string& name, uint32_t nameSize, size_t fillerBytes)
+{
+    std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+    nanovdb::io::Segment seg;
+    seg.header.gridCount = gridCount;
+    os.write(reinterpret_cast<const char*>(&seg.header), sizeof(nanovdb::io::FileHeader));
+    for (uint16_t i = 0; i < gridCount; ++i) {
+        nanovdb::io::FileMetaData meta;
+        std::memset(&meta, 0, sizeof(meta));
+        meta.gridSize = gridSize;
+        meta.fileSize = fileSize;
+        meta.nameSize = nameSize;
+        os.write(reinterpret_cast<const char*>(&meta), sizeof(meta));
+        os.write(name.data(), name.size());
+    }
+    os << std::string(fillerBytes, 'A');
+    return os.str();
+}
+
+// Returns true if read() throws a std::runtime_error whose message contains what
+template<typename ReadT>
+bool throwsWith(ReadT&& read, const std::string& what)
+{
+    try { read(); } catch (const std::runtime_error& e) { return std::string(e.what()).find(what) != std::string::npos; }
+    return false;
+}
+
+// Buffer whose data() returns a typed pointer rather than void*
+struct TypedByteBuffer
+{
+    uint8_t* mAlloc = nullptr;// mData is the aligned start of this allocation
+    uint8_t* mData = nullptr;
+    uint64_t mSize = 0;
+    TypedByteBuffer() = default;
+    explicit TypedByteBuffer(uint64_t size)
+        : mAlloc(static_cast<uint8_t*>(std::malloc(size + NANOVDB_DATA_ALIGNMENT)))
+        , mData(nanovdb::alignPtr(mAlloc))
+        , mSize(size) {}
+    TypedByteBuffer(TypedByteBuffer&& other) { this->swap(other); }
+    TypedByteBuffer& operator=(TypedByteBuffer&& other) { this->swap(other); return *this; }
+    ~TypedByteBuffer() { std::free(mAlloc); }
+    void swap(TypedByteBuffer& other) { std::swap(mAlloc, other.mAlloc); std::swap(mData, other.mData); std::swap(mSize, other.mSize); }
+    static TypedByteBuffer create(uint64_t size, const TypedByteBuffer* = nullptr) { return TypedByteBuffer(size); }
+    uint8_t* data() { return mData; }
+    const uint8_t* data() const { return mData; }
+    uint64_t size() const { return mSize; }
+    bool isEmpty() const { return mSize == 0; }
+    void clear() { TypedByteBuffer().swap(*this); }
+};
+
+// Returns a handle with one empty float grid named name
+nanovdb::GridHandle<> makeTinyGrid(const std::string& name)
+{
+    nanovdb::tools::build::Grid<float> src(0.0f, name);
+    return nanovdb::tools::createNanoGrid(src);
+}
+
+} // anonymous namespace
+
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadMalformedFile"
+TEST_F(TestNanoVDB, ReadMalformedFile)
+{
+    using namespace nanovdb;
+    auto readAll = [](const std::string& bytes) {
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        return io::readGrids<HostBuffer>(is);
+    };
+    auto readOne = [](const std::string& bytes, int n) {
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        return io::readGrid<HostBuffer>(is, n, HostBuffer());
+    };
+    auto readNamed = [](const std::string& bytes, const std::string& name) {
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        return io::readGrid<HostBuffer>(is, name, HostBuffer());
+    };
+    auto readMeta = [](const std::string& bytes) {
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        return io::readGridMetaData(is);
+    };
+    const std::string noName(1, '\0');
+
+    {// grid size smaller than a grid header
+        const std::string bytes = makeSegment(1, 16, 16, "a", 2, 8192);
+        EXPECT_THROW(readAll(bytes), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, -1), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, 0), std::runtime_error);
+        EXPECT_THROW(readNamed(bytes, "a"), std::runtime_error);
+        EXPECT_THROW(readMeta(bytes), std::runtime_error);
+    }
+    {// grid name without NULL termination
+        const std::string bytes = makeSegment(1, sizeof(GridData), sizeof(GridData), "abcd", 4, 8192);
+        EXPECT_THROW(readMeta(bytes), std::runtime_error);
+        EXPECT_THROW(readNamed(bytes, "abcd"), std::runtime_error);
+    }
+    {// empty grid name
+        const std::string bytes = makeSegment(1, sizeof(GridData), sizeof(GridData), "", 0, 8192);
+        EXPECT_THROW(readMeta(bytes), std::runtime_error);
+    }
+    {// grid too small for the head span that updateGridCount checksums
+        const std::string bytes = makeSegment(1, sizeof(GridData), sizeof(GridData), noName, 1, 8192);
+        EXPECT_THROW(readAll(bytes), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, -1), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, 0), std::runtime_error);
+    }
+    {// pre-v32.6.0 grid whose checksummed head ends at an upper-node offset past the grid
+        std::string bytes = makeSegment(1, 8192, 8192, noName, 1, 8192);
+        GridData grid;
+        std::memset(&grid, 0, sizeof(grid));// zero is a non-empty checksum
+        grid.mVersion = Version(32, 6, 0);
+        TreeData tree;
+        std::memset(&tree, 0, sizeof(tree));
+        tree.mNodeOffset[2] = int64_t(1) << 40;
+        const size_t offset = sizeof(io::FileHeader) + sizeof(io::FileMetaData) + noName.size();
+        std::memcpy(&bytes[offset], &grid, sizeof(grid));
+        std::memcpy(&bytes[offset + sizeof(grid)], &tree, sizeof(tree));
+        EXPECT_TRUE(throwsWith([&]{ readOne(bytes, 0); }, "Grid head checksum extends past the grid"));
+        EXPECT_TRUE(throwsWith([&]{ readAll(bytes); }, "Grid head checksum extends past the grid"));
+    }
+    {// a file size that hides a segment from readers that seek, but not from readers that read through
+        const std::string fake = makeSegment(1, 8192, 8192, noName, 1, 8192);
+        std::string grid(1024, '\0');
+        std::memset(&grid[8], 0xFF, 8);// empty checksum, so updateGridCount reads no further
+        const std::string bytes = makeSegment(1, grid.size(), grid.size() + fake.size(), noName, 1, 0) + grid + fake;
+        const std::string error = "uncompressed grid size does not match its file size";
+        EXPECT_TRUE(throwsWith([&]{ readOne(bytes, -1); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readAll(bytes); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readMeta(bytes); }, error));
+    }
+    {// a read error at a segment boundary is reported, not taken for the end of the stream
+        struct FailingBuf : std::stringbuf
+        {
+            using std::stringbuf::stringbuf;
+            int_type underflow() override
+            {
+                const int_type c = std::stringbuf::underflow();
+                if (traits_type::eq_int_type(c, traits_type::eof())) throw std::runtime_error("device error");
+                return c;
+            }
+        };
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, makeTinyGrid("a"), io::Codec::NONE);
+        FailingBuf buf(os.str(), std::ios_base::in | std::ios_base::binary);
+        std::istream is(&buf);
+        EXPECT_TRUE(throwsWith([&]{ io::readGrids<HostBuffer>(is); }, "failed to read a file header"));
+    }
+    {// a stream already at its end, with eofbit set, reads as zero grids
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, makeTinyGrid("a"), io::Codec::NONE);
+        std::istringstream is(os.str(), std::ios_base::in | std::ios_base::binary);
+        EXPECT_EQ(1u, io::readGrids<HostBuffer>(is).size());
+        is.peek();// sets eofbit
+        EXPECT_TRUE(io::readGrids<HostBuffer>(is).empty());
+        is.peek();
+        EXPECT_TRUE(io::readGridMetaData(is).empty());
+    }
+    {// a stream that cannot seek still answers hasGrid for a name it lacks
+        struct NoSeekBuf : std::stringbuf
+        {
+            using std::stringbuf::stringbuf;
+            pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override { return pos_type(off_type(-1)); }
+            pos_type seekpos(pos_type, std::ios_base::openmode) override { return pos_type(off_type(-1)); }
+        };
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, makeTinyGrid("a"), io::Codec::NONE);
+        NoSeekBuf buf(os.str(), std::ios_base::in | std::ios_base::binary);
+        std::istream is(&buf);
+        EXPECT_FALSE(io::hasGrid(is, "absent"));
+
+        // readers that first probe for a raw buffer cannot rewind such a stream, and say so
+        NoSeekBuf probed(os.str(), std::ios_base::in | std::ios_base::binary);
+        std::istream ps(&probed);
+        EXPECT_TRUE(throwsWith([&]{ io::readGrids<HostBuffer>(ps); }, "cannot rewind a stream"));
+    }
+    {// file size large enough to wrap a stream offset
+        const std::string bytes = makeSegment(2, sizeof(GridData), uint64_t(1) << 63, noName, 1, 8192);
+        EXPECT_THROW(readMeta(bytes), std::runtime_error);
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(io::hasGrid(is, "missing"), std::runtime_error);
+    }
+    {// empty stream
+        EXPECT_TRUE(readMeta("").empty());
+        EXPECT_TRUE(readAll("").empty());
+        EXPECT_FALSE(readOne("", -1));
+        EXPECT_THROW(readOne("", 0), std::runtime_error);
+        EXPECT_THROW(readNamed("", "a"), std::runtime_error);
+    }
+    for (const std::string& bytes : {std::string(4, '\0'), std::string("not a nanovdb file")}) {// shorter than a file header, or not NanoVDB
+        EXPECT_THROW(readMeta(bytes), std::runtime_error);
+        EXPECT_THROW(readAll(bytes), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, -1), std::runtime_error);
+        EXPECT_THROW(readOne(bytes, 0), std::runtime_error);
+        EXPECT_THROW(readNamed(bytes, "a"), std::runtime_error);
+    }
+    {// file truncated inside a later grid, so a lookup that misses must report the damage
+        auto write = [](const std::string& name) {
+            std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+            io::writeGrid(os, makeTinyGrid(name), io::Codec::NONE);
+            return os.str();
+        };
+        const std::string cut = write("b");
+        const std::string bytes = write("a") + cut.substr(0, cut.size() - 1);
+        const std::string error = "stream ends inside the grids of a segment";
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, "nosuch"); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, "b"); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readOne(bytes, 5); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readOne(bytes, -1); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readMeta(bytes); }, error));
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ io::hasGrid(is, "nosuch"); }, error));
+        EXPECT_EQ(1u, readNamed(bytes, "a").gridCount());// the grid before the damage still reads
+        EXPECT_EQ(1u, readOne(bytes, 0).gridCount());
+    }
+    {// sizes that would size a huge allocation before the bytes they describe are read
+        const std::string name = makeSegment(1, sizeof(GridData), sizeof(GridData), noName, 0xFFFFFFF0u, 8192);
+        EXPECT_THROW(readMeta(name), std::runtime_error);
+        const std::string grid = makeSegment(1, uint64_t(1) << 60, 8192, noName, 1, 8192);
+        EXPECT_THROW(readAll(grid), std::runtime_error);
+        EXPECT_THROW(readOne(grid, -1), std::runtime_error);
+        EXPECT_THROW(readOne(grid, 0), std::runtime_error);
+    }
+#if defined(NANOVDB_USE_ZIP) || defined(NANOVDB_USE_BLOSC)
+    {// valid compressed file shorter than GridData, so the raw-buffer probe reads past its end
+#if defined(NANOVDB_USE_ZIP)
+        const io::Codec codec = io::Codec::ZIP;
+#else
+        const io::Codec codec = io::Codec::BLOSC;
+#endif
+        tools::build::Grid<float> src(0.0f, "tiny");
+        auto handle = tools::createNanoGrid(src);
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, handle, codec);
+        const std::string bytes = os.str();
+        ASSERT_LT(bytes.size(), sizeof(GridData));
+        EXPECT_EQ(1u, readMeta(bytes).size());
+        EXPECT_EQ(1u, readAll(bytes).size());
+        EXPECT_EQ(1u, readOne(bytes, -1).gridCount());
+        EXPECT_EQ(1u, readOne(bytes, 0).gridCount());
+        EXPECT_EQ(1u, readNamed(bytes, "tiny").gridCount());
+    }
+#endif
+}// ReadMalformedFile
+
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadMalformedRawBuffer"
+TEST_F(TestNanoVDB, ReadMalformedRawBuffer)
+{
+    using namespace nanovdb;
+    std::string raw;
+    {
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        tools::createLevelSetSphere<float>(20.0).write(os);
+        raw = os.str();
+    }
+    ASSERT_GT(raw.size(), sizeof(GridData));
+    auto header = [&](std::string& bytes) { return reinterpret_cast<GridData*>(&bytes[0]); };
+    const std::string name = header(raw)->mGridName;
+    auto toBytes = [](const GridHandle<>& handle) {
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        handle.write(os);
+        return os.str();
+    };
+    auto readNamed = [](const std::string& bytes, const std::string& gridName) {
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        GridHandle<> handle;
+        handle.read(is, gridName);
+        return handle;
+    };
+
+    {// grid size smaller than a grid header
+        std::string bytes = raw;
+        header(bytes)->mGridSize = 16;
+        std::istringstream is0(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(GridHandle<>().read(is0), std::runtime_error);
+        std::istringstream is1(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(GridHandle<>().read(is1, 0u), std::runtime_error);
+        std::istringstream is2(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(GridHandle<>().read(is2, std::string(header(bytes)->mGridName)), std::runtime_error);
+    }
+    {// grid count claims more grids than the stream holds
+        std::string bytes = raw;
+        header(bytes)->mGridCount = 3;
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(GridHandle<>().read(is), std::runtime_error);
+    }
+    {// stream truncated inside the grid
+        const std::string bytes = raw.substr(0, raw.size() / 2);
+        const std::string error = "stream is shorter than its raw grid size";
+        std::istringstream is0(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ GridHandle<>().read(is0); }, error));
+        std::istringstream is1(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ GridHandle<>().read(is1, 0u); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, name); }, error));
+    }
+    {// grid size far larger than the stream
+        std::string bytes = raw;
+        header(bytes)->mGridSize = uint64_t(1) << 60;
+        const std::string error = "stream is shorter than its raw grid size";
+        std::istringstream is0(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ GridHandle<>().read(is0); }, error));
+        std::istringstream is1(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ GridHandle<>().read(is1, 0u); }, error));
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, name); }, error));
+    }
+    {// lookup by name in a two-grid buffer, whole and truncated
+        std::vector<GridHandle<>> handles;
+        handles.push_back(makeTinyGrid("a"));
+        handles.push_back(makeTinyGrid("b"));
+        const auto merged = mergeGrids<HostBuffer, std::vector>(handles);
+        const std::string bytes = toBytes(merged);
+        EXPECT_EQ(std::string("b"), readNamed(bytes, "b").gridData()->mGridName);
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, "nosuch"); }, "No raw grid named"));
+        const std::string error = "stream is shorter than its raw grid size";
+        const size_t first = merged.gridSize(0);
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes.substr(0, first + 100), "nosuch"); }, error));// inside the second header
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes.substr(0, bytes.size() - 1), "nosuch"); }, error));// inside the last grid
+    }
+    {// lookup by name never matches a grid after the end of the chain
+        const std::string bytes = toBytes(makeTinyGrid("a")) + toBytes(makeTinyGrid("b"));
+        EXPECT_EQ(std::string("a"), readNamed(bytes, "a").gridData()->mGridName);
+        EXPECT_TRUE(throwsWith([&]{ readNamed(bytes, "b"); }, "No raw grid named"));
+    }
+    {// lookup by index never reads a grid after the end of the chain, even when an index is malformed
+        auto pair = [](const std::string& name0, const std::string& name1) {
+            std::vector<GridHandle<>> handles;
+            handles.push_back(makeTinyGrid(name0));
+            handles.push_back(makeTinyGrid(name1));
+            return mergeGrids<HostBuffer, std::vector>(handles);
+        };
+        const auto chain = pair("a", "b");
+        std::string bytes = toBytes(chain) + toBytes(pair("c", "d"));
+        const uint32_t forged = 7;// grid "b" no longer claims index 1, so the walk reaches "d"
+        std::memcpy(&bytes[chain.gridSize(0) + offsetof(GridData, mGridIndex)], &forged, sizeof(forged));
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ GridHandle<>().read(is, 1u); }, "no raw grid in the chain has index 1"));
+    }
+    {// grid name without NULL termination
+        std::string bytes = raw;
+        std::memset(header(bytes)->mGridName, 'A', GridData::MaxNameSize);
+        std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(GridHandle<>().read(is, std::string(GridData::MaxNameSize, 'A')), std::runtime_error);
+    }
+    {// readGridMetaData on a raw buffer only reads the tree header, root bounding box and name inside the grid
+        auto readMeta = [](const std::string& bytes) {
+            std::istringstream is(bytes, std::ios_base::in | std::ios_base::binary);
+            return io::readGridMetaData(is);
+        };
+        const auto valid = readMeta(raw);
+        ASSERT_EQ(1u, valid.size());
+        EXPECT_EQ(name, valid[0].gridName);
+
+        const std::string error = "Raw grid metadata extends past the grid";
+        std::string unterminated = raw;
+        std::memset(header(unterminated)->mGridName, 'A', GridData::MaxNameSize);
+        EXPECT_TRUE(throwsWith([&]{ readMeta(unterminated); }, error));
+
+        std::string headerOnly = raw.substr(0, sizeof(GridData));
+        header(headerOnly)->mGridSize = sizeof(GridData);
+        EXPECT_TRUE(throwsWith([&]{ readMeta(headerOnly); }, error));
+
+        std::string rootOutside = raw;
+        reinterpret_cast<TreeData*>(&rootOutside[sizeof(GridData)])->mNodeOffset[3] = int64_t(1) << 40;
+        EXPECT_TRUE(throwsWith([&]{ readMeta(rootOutside); }, error));
+
+        std::string longNameMissing = raw;
+        header(longNameMissing)->mFlags.setMaskOn(GridFlags::HasLongGridName);
+        EXPECT_TRUE(throwsWith([&]{ readMeta(longNameMissing); }, error));
+
+        const std::string longName(GridData::MaxNameSize + 44, 'L');
+        const auto longHandle = makeTinyGrid(longName);
+        ASSERT_TRUE(longHandle.gridData()->mFlags.isMaskOn(GridFlags::HasLongGridName));
+        const auto longValid = readMeta(toBytes(longHandle));
+        ASSERT_EQ(1u, longValid.size());
+        EXPECT_EQ(longName, longValid[0].gridName);
+    }
+}// ReadMalformedRawBuffer
+
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadPre327EmptyGrid"
+TEST_F(TestNanoVDB, ReadPre327EmptyGrid)
+{
+    using namespace nanovdb;
+
+    // an empty grid as NanoVDB 32.3 through 32.6 wrote it, with no upper nodes and a partial checksum
+    auto makeOld = [](const std::string& name) {
+        auto handle = makeTinyGrid(name);
+        auto* data = const_cast<GridData*>(handle.gridData());
+        data->mVersion = Version(32, 6, 0);
+        static_cast<TreeData*>(data->treePtr())->mNodeOffset[2] = 0;
+        data->mChecksum = Checksum(tools::crc32Head(data), Checksum::EMPTY32);
+        return handle;
+    };
+    auto toFile = [](const GridHandle<>& handle, io::Codec codec) {
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, handle, codec);
+        std::string bytes = os.str();
+        const Version version(32, 6, 0);
+        std::memcpy(&bytes[offsetof(io::FileHeader, version)], &version, sizeof(version));
+        return bytes;
+    };
+    auto stream = [](const std::string& bytes) { return std::istringstream(bytes, std::ios_base::in | std::ios_base::binary); };
+
+    const auto old = makeOld("empty");
+    std::vector<io::Codec> codecs{io::Codec::NONE};
+#if defined(NANOVDB_USE_ZIP)
+    codecs.push_back(io::Codec::ZIP);
+#endif
+#if defined(NANOVDB_USE_BLOSC)
+    codecs.push_back(io::Codec::BLOSC);
+#endif
+    for (const io::Codec codec : codecs) {
+        const std::string bytes = toFile(old, codec);
+        auto is0 = stream(bytes);
+        EXPECT_TRUE(io::readGrid<HostBuffer>(is0, 0, HostBuffer()));
+        auto is1 = stream(bytes);
+        EXPECT_TRUE(io::readGrid<HostBuffer>(is1, std::string("empty"), HostBuffer()));
+        auto is2 = stream(bytes);
+        EXPECT_TRUE(io::readGrid<HostBuffer>(is2, -1, HostBuffer()));
+        auto is3 = stream(bytes);
+        EXPECT_EQ(1u, io::readGrids<HostBuffer>(is3).size());
+    }
+    {// raw readers
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        old.write(os);
+        const std::string bytes = os.str();
+        auto is0 = stream(bytes), is1 = stream(bytes);
+        GridHandle<> byIndex, byName;
+        byIndex.read(is0, 0u);
+        byName.read(is1, std::string("empty"));
+        EXPECT_TRUE(byIndex);
+        EXPECT_TRUE(byName);
+    }
+    {// two empty grids in one buffer, so changing their index or count re-hashes each head
+        std::vector<GridHandle<>> handles;
+        handles.push_back(makeOld("a"));
+        handles.push_back(makeOld("b"));
+        const auto merged = mergeGrids<HostBuffer, std::vector>(handles);
+        EXPECT_TRUE(tools::validateChecksum(merged.gridData(0)));
+        EXPECT_TRUE(tools::validateChecksum(merged.gridData(1)));
+        auto is = stream(toFile(merged, io::Codec::NONE));
+        const auto second = io::readGrid<HostBuffer>(is, 1, HostBuffer());
+        ASSERT_TRUE(second);
+        EXPECT_TRUE(tools::validateChecksum(second.gridData()));
+    }
+}// ReadPre327EmptyGrid
+
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadIntoTypedBuffer"
+TEST_F(TestNanoVDB, ReadIntoTypedBuffer)
+{
+    using namespace nanovdb;
+    std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+    io::writeGrid(os, makeTinyGrid("a"), io::Codec::NONE);
+    const std::string bytes = os.str();
+    auto stream = [&] { return std::istringstream(bytes, std::ios_base::in | std::ios_base::binary); };
+    auto is0 = stream(), is1 = stream(), is2 = stream(), is3 = stream();
+    EXPECT_TRUE(io::readGrid<TypedByteBuffer>(is0, -1, TypedByteBuffer()));
+    EXPECT_TRUE(io::readGrid<TypedByteBuffer>(is1, 0, TypedByteBuffer()));
+    EXPECT_TRUE(io::readGrid<TypedByteBuffer>(is2, std::string("a"), TypedByteBuffer()));
+    EXPECT_EQ(1u, io::readGrids<TypedByteBuffer>(is3).size());
+}// ReadIntoTypedBuffer
+
+#if defined(NANOVDB_USE_BLOSC)
+// make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*ReadMalformedBloscChunk"
+TEST_F(TestNanoVDB, ReadMalformedBloscChunk)
+{
+    using namespace nanovdb;
+    std::string bytes;
+    {
+        std::ostringstream os(std::ios_base::out | std::ios_base::binary);
+        io::writeGrid(os, tools::createLevelSetSphere<float>(20.0), io::Codec::BLOSC);
+        bytes = os.str();
+    }
+    std::istringstream metaStream(bytes, std::ios_base::in | std::ios_base::binary);
+    const auto meta = io::readGridMetaData(metaStream);
+    ASSERT_EQ(1u, meta.size());
+
+    // the first chunk's size prefix follows the file header, grid metadata and name
+    const size_t chunk = sizeof(io::FileHeader) + sizeof(io::FileMetaData) + meta[0].nameSize;
+    ASSERT_GT(bytes.size(), chunk + sizeof(uint64_t) + 16);
+    {// compressed byte count in the blosc header larger than the chunk
+        std::string bad = bytes;
+        uint32_t cbytes = 0xFFFFFFFFu;// compressed byte count sits at offset 12 of the blosc header
+        std::memcpy(&bad[chunk + sizeof(uint64_t) + 12], &cbytes, sizeof(cbytes));
+        std::istringstream is(bad, std::ios_base::in | std::ios_base::binary);
+        EXPECT_THROW(io::readGrids<HostBuffer>(is), std::runtime_error);
+    }
+    {// chunk size prefix far larger than the grid's stored bytes
+        std::string bad = bytes;
+        const uint64_t size = uint64_t(1) << 60;
+        std::memcpy(&bad[chunk], &size, sizeof(size));
+        std::istringstream is(bad, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ io::readGrids<HostBuffer>(is); }, "Compressed chunk is larger than its grid's file size"));
+    }
+    {// file size larger than the chunks, so readers that seek and readers that read through disagree
+        std::string bad = bytes + std::string(16, '\0');
+        const uint64_t fileSize = meta[0].fileSize + 16;
+        std::memcpy(&bad[sizeof(io::FileHeader) + offsetof(io::FileMetaData, fileSize)], &fileSize, sizeof(fileSize));
+        std::istringstream is(bad, std::ios_base::in | std::ios_base::binary);
+        EXPECT_TRUE(throwsWith([&]{ io::readGrids<HostBuffer>(is); }, "Compressed chunks do not fill their grid's file size"));
+    }
+}// ReadMalformedBloscChunk
+#endif
 
 // make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*strcpy"
 TEST_F(TestNanoVDB, strcpy)
@@ -8617,6 +10276,16 @@ TEST_F(TestNanoVDB, strcpy)
     //std::cerr << "mStr = \"" << mStr << "\"" << std::endl;
     EXPECT_TRUE(nanovdb::util::streq(mStr, "100101101011010000111"));
     EXPECT_EQ(nanovdb::util::strlen(mStr), std::strlen("100101101011010000111"));
+
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, std::numeric_limits<int>::max()), "2147483647"));
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, std::numeric_limits<int>::min()), "-2147483648"));
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, 255, 16), "ff"));
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, 35, 36), "z"));
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, 0, 2), "0"));
+
+    // Negative numbers outside base 10 print as unsigned two's complement, like itoa
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, -1, 16), "ffffffff"));
+    EXPECT_TRUE(nanovdb::util::streq(nanovdb::util::strcpy(mStr, -1, 2), "11111111111111111111111111111111"));
 }// strcpy
 
 // make -j testNanoVDB && ./unittest/testNanoVDB --gtest_filter="*strcat"
@@ -8789,6 +10458,105 @@ TEST_F(TestNanoVDB, VoxelBlockManager)
         }
     }
 }// VoxelBlockManager
+
+TEST_F(TestNanoVDB, VoxelBlockManagerCompatible)
+{
+    using SrcGridT = nanovdb::tools::build::Grid<float>;
+    SrcGridT srcGrid(0.0f);
+    auto srcAcc = srcGrid.getAccessor();
+    const nanovdb::CoordBBox bbox = nanovdb::CoordBBox::createCube(125, 145);
+    for (auto it = bbox.begin(); it; it++)
+        srcAcc.setValue(*it, 1.0f);
+
+    // Leaves only, numbered from 1 without gaps: compatible.
+    auto handle = nanovdb::tools::createNanoGrid<SrcGridT, nanovdb::ValueOnIndex>(srcGrid, 0u, false, false);
+    auto *grid = handle.grid<nanovdb::ValueOnIndex>();
+    ASSERT_TRUE(grid);
+    EXPECT_TRUE(nanovdb::tools::isVoxelBlockManagerCompatible(grid));
+
+    // The defaults index the internal nodes' stats ahead of the leaves.
+    auto defaultHandle = nanovdb::tools::createNanoGrid<SrcGridT, nanovdb::ValueOnIndex>(srcGrid);
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(defaultHandle.grid<nanovdb::ValueOnIndex>()));
+
+    // Per-leaf stats leave a gap after each leaf.
+    auto statsHandle = nanovdb::tools::createNanoGrid<SrcGridT, nanovdb::ValueOnIndex>(srcGrid, 0u, true, false);
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(statsHandle.grid<nanovdb::ValueOnIndex>()));
+
+    // Hand-made violations of a compatible grid.
+    auto *leaves = grid->tree().getFirstNode<0>();
+    const uint32_t leafCount = grid->tree().nodeCount(0);
+    ASSERT_GT(leafCount, 2u);
+
+    leaves[1].data()->mOffset += 1; // gap after leaf 0
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(grid));
+    leaves[1].data()->mOffset -= 1;
+    EXPECT_TRUE(nanovdb::tools::isVoxelBlockManagerCompatible(grid));
+
+    auto *last = leaves[leafCount - 1].data(); // empty leaf
+    last->mValueMask.setOff();
+    last->mPrefixSum = 0u;
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(grid));
+
+    // Active tiles have no leaf, so a VBM over the whole grid is out, but one that ends
+    // within the leaves is fine.
+    auto fog = nanovdb::tools::createFogVolumeSphere<float>(60.0, nanovdb::Vec3d(0), 1.0, 3.0);
+    auto fogHandle = nanovdb::tools::createNanoGrid<nanovdb::NanoGrid<float>, nanovdb::ValueOnIndex>(
+        *fog.grid<float>(), 0u, false, false);
+    auto *fogGrid = fogHandle.grid<nanovdb::ValueOnIndex>();
+    ASSERT_TRUE(fogGrid);
+    const auto *fogLast = fogGrid->tree().getFirstNode<0>() + (fogGrid->tree().nodeCount(0) - 1);
+    const uint64_t leafVoxels = fogLast->data()->firstOffset() + fogLast->data()->valueCount() - 1;
+    ASSERT_LT(leafVoxels, fogGrid->activeVoxelCount());
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(fogGrid));
+    EXPECT_TRUE(nanovdb::tools::isVoxelBlockManagerCompatible(fogGrid, leafVoxels));
+    EXPECT_FALSE(nanovdb::tools::isVoxelBlockManagerCompatible(fogGrid, leafVoxels + 1));
+    auto fogVbm = nanovdb::tools::buildVoxelBlockManager<7>(fogGrid, 1, leafVoxels);
+    EXPECT_EQ((leafVoxels + 127) / 128, fogVbm.blockCount());
+}// VoxelBlockManagerCompatible
+
+TEST_F(TestNanoVDB, VoxelBlockManagerTail)
+{
+    // A handle with more blocks than the voxels need: the extra blocks get the sentinel
+    // firstLeafID and a zero jumpMap, and decode to sentinels.
+    using SrcGridT = nanovdb::tools::build::Grid<float>;
+    SrcGridT srcGrid(0.0f);
+    auto srcAcc = srcGrid.getAccessor();
+    const nanovdb::CoordBBox bbox = nanovdb::CoordBBox::createCube(125, 145);
+    for (auto it = bbox.begin(); it; it++)
+        srcAcc.setValue(*it, 1.0f);
+    auto handle = nanovdb::tools::createNanoGrid<SrcGridT, nanovdb::ValueOnIndex>(srcGrid, 0u, false, false);
+    auto *grid = handle.grid<nanovdb::ValueOnIndex>();
+    ASSERT_TRUE(grid);
+
+    constexpr int Log2BlockWidth = 7;
+    using VBM = nanovdb::tools::VoxelBlockManager<Log2BlockWidth>;
+    const uint64_t used = (grid->activeVoxelCount() + VBM::BlockWidth - 1) / VBM::BlockWidth;
+    const uint64_t nBlocks = used + 3;
+    auto vbm = nanovdb::tools::buildVoxelBlockManager<Log2BlockWidth>(grid, 0, 0, nBlocks);
+    ASSERT_EQ(nBlocks, vbm.blockCount());
+
+    // Garbage-fill the whole arrays, then rebuild in place.
+    std::memset(vbm.hostFirstLeafID(), 0xab, nBlocks * sizeof(uint32_t));
+    std::memset(vbm.hostJumpMap(), 0xab, nBlocks * VBM::JumpMapLength * sizeof(uint64_t));
+    nanovdb::tools::buildVoxelBlockManager<Log2BlockWidth>(grid, vbm);
+
+    const uint32_t *firstLeafID = vbm.hostFirstLeafID();
+    const uint64_t *jumpMap = vbm.hostJumpMap();
+    for (uint64_t b = 0; b < used; ++b) EXPECT_NE(VBM::UnusedLeafIndex, firstLeafID[b]) << "block " << b;
+    for (uint64_t b = used; b < nBlocks; ++b) {
+        EXPECT_EQ(VBM::UnusedLeafIndex, firstLeafID[b]) << "tail block " << b;
+        for (int w = 0; w < VBM::JumpMapLength; ++w) EXPECT_EQ(0u, jumpMap[b * VBM::JumpMapLength + w]);
+    }
+
+    std::vector<uint32_t> leafIndex(VBM::BlockWidth);
+    std::vector<uint16_t> voxelOffset(VBM::BlockWidth);
+    VBM::decodeInverseMaps(grid, firstLeafID[used], jumpMap + used * VBM::JumpMapLength,
+                           1 + used * VBM::BlockWidth, leafIndex.data(), voxelOffset.data());
+    for (int p = 0; p < VBM::BlockWidth; ++p) {
+        EXPECT_EQ(VBM::UnusedLeafIndex, leafIndex[p]);
+        EXPECT_EQ(VBM::UnusedVoxelOffset, voxelOffset[p]);
+    }
+}// VoxelBlockManagerTail
 
 TEST_F(TestNanoVDB, GridHandleRejectsMalformedHostChain)
 {

@@ -202,6 +202,8 @@ usage [[noreturn]] (int exitStatus = EXIT_FAILURE)
 "    -v                verbose (print timing and diagnostics)\n" <<
 "    -version          print version information and exit\n" <<
 "    -h, -help         print this usage message and exit\n" <<
+"    -debug|-info|-warn|-error|-fatal\n" <<
+"                      set the diagnostic message threshold (default: warn)\n" <<
 "\n" <<
 "Level set options:\n" <<
 "    -color S          name of a vec3s volume to be used to set material colors\n" <<
@@ -768,7 +770,7 @@ main(int argc, char *argv[])
                 }
             } else {
                 // If no grid was specified by name, retrieve the first float grid from the file.
-                file.open(/*delayLoad=*/false);
+                file.open();
                 openvdb::io::File::NameIterator it = file.beginName();
                 openvdb::GridPtrVecPtr grids = file.readAllGridMetadata();
                 for (size_t i = 0; i < grids->size(); ++i, ++it) {

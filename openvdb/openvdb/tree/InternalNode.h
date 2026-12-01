@@ -82,6 +82,10 @@ public:
     /// @param active    State assigned to all the tiles
     InternalNode(const Coord& origin, const ValueType& fillValue, bool active = false);
 
+    /// @brief Construct a node without allocating child memory. Children are
+    /// left unallocated and must be populated single-threaded, or with external
+    /// synchronization. The valid advanced pattern is: create all nodes
+    /// single-threaded, then allocate leaf buffers in parallel across distinct leaves.
     InternalNode(PartialCreate, const Coord&, const ValueType& fillValue, bool active = false);
 
     /// @brief Deep copy constructor
@@ -277,8 +281,6 @@ public:
     Index64 leafCount() const;
     Index64 nonLeafCount() const;
     void nodeCount(std::vector<Index64> &vec) const;
-    OPENVDB_DEPRECATED_MESSAGE("Use input type std::vector<Index64> for nodeCount.")
-    void nodeCount(std::vector<Index32> &vec) const;
     Index32 childCount() const;
     Index64 onVoxelCount() const;
     Index64 offVoxelCount() const;
@@ -454,6 +456,7 @@ public:
     /// Mark all values (both tiles and voxels) as active.
     void setValuesOn();
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
     //
     // I/O
     //
@@ -462,7 +465,7 @@ public:
     void writeBuffers(std::ostream&, bool toHalf = false) const;
     void readBuffers(std::istream&, bool fromHalf = false);
     void readBuffers(std::istream&, const CoordBBox&, bool fromHalf = false);
-
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     //
     // Unsafe methods
@@ -984,7 +987,9 @@ struct InternalNode<ChildT, Log2Dim>::DeepCopy
     void operator()(const tbb::blocked_range<Index> &r) const {
         for (Index i = r.begin(), end=r.end(); i!=end; ++i) {
             if (s->mChildMask.isOff(i)) {
+                OPENVDB_NO_TYPE_CONVERSION_WARNING_BEGIN
                 t->mNodes[i].setValue(ValueType(s->mNodes[i].getValue()));
+                OPENVDB_NO_TYPE_CONVERSION_WARNING_END
             } else {
                 t->mNodes[i].setChild(new ChildNodeType(*(s->mNodes[i].getChild())));
             }
@@ -1128,22 +1133,6 @@ InternalNode<ChildT, Log2Dim>::nodeCount(std::vector<Index64> &vec) const
     const auto count = mChildMask.countOn();
     if (ChildNodeType::LEVEL > 0 && count > 0) {
         for (auto iter = this->cbeginChildOn(); iter; ++iter) iter->nodeCount(vec);
-    }
-    vec[ChildNodeType::LEVEL] += count;
-}
-
-template<typename ChildT, Index Log2Dim>
-inline void
-InternalNode<ChildT, Log2Dim>::nodeCount(std::vector<Index32> &vec) const
-{
-    OPENVDB_ASSERT(vec.size() > ChildNodeType::LEVEL);
-    const auto count = mChildMask.countOn();
-    if (ChildNodeType::LEVEL > 0 && count > 0) {
-        for (auto iter = this->cbeginChildOn(); iter; ++iter) {
-            OPENVDB_NO_DEPRECATION_WARNING_BEGIN
-            iter->nodeCount(vec);
-            OPENVDB_NO_DEPRECATION_WARNING_END
-        }
     }
     vec[ChildNodeType::LEVEL] += count;
 }
@@ -2388,6 +2377,8 @@ InternalNode<ChildT, Log2Dim>::copyToDense(const CoordBBox& bbox, DenseT& dense)
 ////////////////////////////////////////
 
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+
 template<typename ChildT, Index Log2Dim>
 inline void
 InternalNode<ChildT, Log2Dim>::writeTopology(std::ostream& os, bool toHalf) const
@@ -2456,6 +2447,8 @@ InternalNode<ChildT, Log2Dim>::readTopology(std::istream& is, bool fromHalf)
         child->readTopology(is, fromHalf);
     }
 }
+
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
 
 ////////////////////////////////////////
@@ -3212,6 +3205,8 @@ InternalNode<ChildT, Log2Dim>::combine2(const InternalNode& other, const OtherVa
 ////////////////////////////////////////
 
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+
 template<typename ChildT, Index Log2Dim>
 inline void
 InternalNode<ChildT, Log2Dim>::writeBuffers(std::ostream& os, bool toHalf) const
@@ -3252,6 +3247,8 @@ InternalNode<ChildT, Log2Dim>::readBuffers(std::istream& is,
     }
     this->clip(clipBBox, background);
 }
+
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
 
 ////////////////////////////////////////

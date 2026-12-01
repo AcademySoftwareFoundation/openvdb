@@ -202,6 +202,23 @@ namespace tools {// ============================================================
 //    checksum[2] before v32.6.0: <------------- [0] ------------><-------------- [1] --------------->
 //    checksum[]2 after  v32.6.0: <---[0]---><----------------------------------------[1]---------------------------------------->
 
+// ----------------------------> crc32HeadSize <--------------------------------------
+
+/// @brief Return the byte size, from the start of the grid, of the head that crc32Head checksums.
+///        Up to v32.6.0 the head runs to the first upper node. A grid without upper nodes has
+///        nothing between its root and its blind metadata, so its head runs to the blind
+///        metadata, or to the end of the grid when it has none.
+/// @param gridData Base pointer to the grid.
+/// @return Byte size of the grid's head.
+inline __hostdev__ uint64_t crc32HeadSize(const GridData *gridData)
+{
+    NANOVDB_ASSERT(gridData);
+    if (gridData->mVersion > Version(32,6,0)) return sizeof(GridData) + sizeof(TreeData);
+    const uint64_t nodeOffset = static_cast<const TreeData*>(gridData->treePtr())->mNodeOffset[2];// relative to the tree
+    if (nodeOffset != 0) return sizeof(GridData) + nodeOffset;
+    return gridData->mBlindMetadataCount ? uint64_t(gridData->mBlindMetadataOffset) : gridData->mGridSize;
+}// uint64_t crc32HeadSize(const GridData *gridData)
+
 // ----------------------------> crc32Head <--------------------------------------
 
 /// @brief Compute the crc32 checksum of a grid's head, i.e. its GridData and
@@ -213,8 +230,7 @@ namespace tools {// ============================================================
 inline __hostdev__ uint32_t crc32Head(const GridData *gridData, const uint32_t *lut)
 {
     NANOVDB_ASSERT(gridData);
-    const uint8_t *begin = (const uint8_t*)(gridData), *mid = begin + sizeof(GridData) + sizeof(TreeData);
-    if (gridData->mVersion <= Version(32,6,0)) mid = (const uint8_t*)(gridData->template nodePtr<2>());
+    const uint8_t *begin = (const uint8_t*)(gridData), *mid = begin + crc32HeadSize(gridData);
     return util::crc32(begin + 16u, mid, lut);// exclude GridData::mMagic and GridData::mChecksum
 }// uint32_t crc32Head(const GridData *gridData, const uint32_t *lut)
 
@@ -224,8 +240,7 @@ inline __hostdev__ uint32_t crc32Head(const GridData *gridData, const uint32_t *
 inline __hostdev__ uint32_t crc32Head(const GridData *gridData)
 {
     NANOVDB_ASSERT(gridData);
-    const uint8_t *begin = (const uint8_t*)(gridData), *mid = begin + sizeof(GridData) + sizeof(TreeData);
-    if (gridData->mVersion <= Version(32,6,0)) mid = (const uint8_t*)(gridData->template nodePtr<2>());
+    const uint8_t *begin = (const uint8_t*)(gridData), *mid = begin + crc32HeadSize(gridData);
     return util::crc32(begin + 16, mid);// exclude GridData::mMagic and GridData::mChecksum
 }// uint32_t crc32Head(const GridData *gridData)
 
@@ -320,11 +335,7 @@ Checksum evalChecksum(const NanoGrid<ValueT> *grid, CheckMode mode)
         if (mode == CheckMode::Full) cs.tail() = crc32Tail(grid, lut.get());
     }
     return cs;
-}// checksum(const NanoGrid*, CheckMode)
-
-template <typename ValueT>
-[[deprecated("Use evalChecksum(const NanoGrid<ValueT> *grid, CheckMode mode) instead")]]
-Checksum checksum(const NanoGrid<ValueT> *grid, CheckMode mode){return evalChecksum(grid, mode);}
+}// evalChecksum(const NanoGrid*, CheckMode)
 
 inline Checksum evalChecksum(const GridData *gridData, CheckMode mode)
 {
@@ -337,13 +348,6 @@ inline Checksum evalChecksum(const GridData *gridData, CheckMode mode)
     }
     return cs;
 }// evalChecksum(GridData *data, CheckMode mode)
-
-[[deprecated("Use evalChecksum(const NanoGrid*, CheckMode) instead")]]
-inline Checksum checksum(const GridData *gridData, CheckMode mode){return evalChecksum(gridData, mode);}
-
-template <typename ValueT>
-[[deprecated("Use checksum(const NanoGrid*, CheckMode) instead")]]
-Checksum checksum(const NanoGrid<ValueT> &grid, CheckMode mode){return checksum(&grid, mode);}
 
 // ----------------------------> validateChecksum <--------------------------------------
 
@@ -377,10 +381,6 @@ inline bool validateChecksum(const GridData *gridData, CheckMode mode)
     }
 }//  bool validateChecksum(const GridData *gridData, CheckMode mode)
 
-template <typename ValueT>
-[[deprecated("Use validateChecksum(const NanoGrid*, CheckMode) instead")]]
-bool validateChecksum(const NanoGrid<ValueT> &grid, CheckMode mode){return validateChecksum(&grid, mode);}
-
 // ----------------------------> updateChecksum <--------------------------------------
 
 /// @brief
@@ -393,18 +393,13 @@ void updateChecksum(NanoGrid<ValueT> *grid, CheckMode mode){grid->mChecksum = ev
 template <typename ValueT>
 void updateChecksum(NanoGrid<ValueT> *grid){grid->mChecksum = evalChecksum(grid, grid->mChecksum.mode());}
 
-// deprecated method that takes a reference vs a pointer
-template <typename ValueT>
-[[deprecated("Use updateChecksum(const NanoGrid*, CheckMode) instead")]]
-void updateChecksum(NanoGrid<ValueT> &grid, CheckMode mode){updateChecksum(&grid, mode);}
-
 // ----------------------------> updateGridCount <--------------------------------------
 
 /// @brief Updates the ground index and count, as well as the head checksum if needed
 /// @param data Pointer to grid data
 /// @param gridIndex New value of the index
 /// @param gridCount New value of the grid count
-inline void updateGridCount(GridData *data, uint32_t gridIndex, uint32_t gridCount)
+inline __hostdev__ void updateGridCount(GridData *data, uint32_t gridIndex, uint32_t gridCount)
 {
     NANOVDB_ASSERT(data && gridIndex < gridCount);
     if (data->mGridIndex != gridIndex || data->mGridCount != gridCount) {

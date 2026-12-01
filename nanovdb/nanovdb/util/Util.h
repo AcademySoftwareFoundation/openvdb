@@ -131,8 +131,39 @@ typedef unsigned long long uint64_t;
     __pragma(message(__FILE__ "(" NANOVDB_STRINGIZE(__LINE__) ") : Warning: " MSG))
 #endif
 
-// A portable implementation of offsetof - unfortunately it doesn't work with static_assert
-#define NANOVDB_OFFSETOF(CLASS, MEMBER) ((int)(size_t)((char*)&((CLASS*)0)->MEMBER - (char*)0))
+//==============================================
+/// @brief Brackets code that calls deprecated NanoVDB API on purpose, e.g. a
+///        deprecated member that forwards to another deprecated member, so that
+///        the warning is reported only at the user's call.
+#if defined(__NVCC__) && defined(_MSC_VER)// with an MSVC host, nvcc mismatches nv_diagnostic push/pop, so restore the defaults as CCCL does
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN __pragma("nv_diag_suppress 1444") __pragma("nv_diag_suppress 20199")
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_END __pragma("nv_diag_default 1444") __pragma("nv_diag_default 20199")
+#elif defined(__NVCC__)
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN _Pragma("nv_diagnostic push") _Pragma("nv_diag_suppress 1444") _Pragma("nv_diag_suppress 20199")
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_END _Pragma("nv_diagnostic pop")
+#else
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN
+#define NANOVDB_SUPPRESS_DEPRECATION_NVCC_END
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define NANOVDB_SUPPRESS_DEPRECATION_BEGIN \
+    _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"") NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN
+#define NANOVDB_SUPPRESS_DEPRECATION_END NANOVDB_SUPPRESS_DEPRECATION_NVCC_END _Pragma("GCC diagnostic pop")
+#elif defined(_MSC_VER)
+#define NANOVDB_SUPPRESS_DEPRECATION_BEGIN __pragma(warning(push)) __pragma(warning(disable : 4996)) NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN
+#define NANOVDB_SUPPRESS_DEPRECATION_END NANOVDB_SUPPRESS_DEPRECATION_NVCC_END __pragma(warning(pop))
+#else
+#define NANOVDB_SUPPRESS_DEPRECATION_BEGIN NANOVDB_SUPPRESS_DEPRECATION_NVCC_BEGIN
+#define NANOVDB_SUPPRESS_DEPRECATION_END NANOVDB_SUPPRESS_DEPRECATION_NVCC_END
+#endif
+
+// Byte offset of MEMBER in CLASS, cast to int. Uses the standard offsetof (or its compiler builtin
+// under NVRTC, which lacks <stddef.h>) since subtracting null pointers is undefined behavior
+#ifdef __CUDACC_RTC__
+#define NANOVDB_OFFSETOF(CLASS, MEMBER) ((int)__builtin_offsetof(CLASS, MEMBER))
+#else
+#define NANOVDB_OFFSETOF(CLASS, MEMBER) ((int)offsetof(CLASS, MEMBER))
+#endif
 
 namespace nanovdb {// =================================================================
 
@@ -206,25 +237,35 @@ __hostdev__ inline char* strncpy(char *dst, const char *src, size_t max)
 /// @brief converts a number to a string using a specific base
 /// @param dst destination string
 /// @param num signed number to be concatenated after @c dst
-/// @param bas base used when converting @c num to a string
+/// @param bas base used when converting @c num to a string, in the range [2, 36]
 /// @return destination string @c dst
 /// @note Emulates the behaviour of itoa, except this verion also works on the GPU.
+///       Negative numbers get a leading '-' in base 10 and are printed as
+///       unsigned two's complement in every other base.
 __hostdev__ inline char* strcpy(char* dst, int num, int bas = 10)
 {
-    NANOVDB_ASSERT(dst != nullptr && bas > 0);
-    int len = 0;// length of number once converted to a string
-    if (num == 0) dst[len++] = '0';
-    for (int abs = num < 0 && bas == 10 ? -num : num; abs; abs /= bas) {
-        const int rem = abs % bas;
-        dst[len++] = rem > 9 ? rem - 10 + 'a' : rem + '0';
+    NANOVDB_ASSERT(dst != nullptr && bas >= 2 && bas <= 36);
+    const bool neg = num < 0 && bas == 10;
+    unsigned int abs = neg ? 0u - static_cast<unsigned int>(num) : static_cast<unsigned int>(num);
+
+    const unsigned int base = static_cast<unsigned int>(bas);
+
+    // Count the digits first, then write them from the last one back, so no reversal is needed.
+    // An in-place reversal of dst crashes cicc in nvcc 13.4 for sm_100 and sm_120, and copying
+    // from a local digit buffer lets GCC 14 vectorize the copy and report -Wstringop-overflow.
+    int len = neg ? 1 : 0;
+    for (unsigned int t = abs; ; t /= base) {
+        ++len;
+        if (t < base) break;
     }
-    if (num < 0) dst[len++] = '-';// append '-' if negative
-    for (char *a = dst, *b = a + len - 1; a < b; ++a, --b) {// reverse dst
-        dst[len] = *a;// use end of string as temp
-        *a = *b;
-        *b = dst[len];
-    }
-    dst[len] = '\0';// explicitly terminate end of string
+    dst[len] = '\0';
+    char *p = dst + len;
+    do {
+        const unsigned int rem = abs % base;
+        *--p = static_cast<char>(rem > 9 ? rem - 10 + 'a' : rem + '0');
+        abs /= base;
+    } while (abs);
+    if (neg) *--p = '-';
     return dst;
 }// util::strcpy(char*, int, int)
 
@@ -734,17 +775,6 @@ __hostdev__ inline uint64_t atomicAnd(uint64_t* target, uint64_t mask)
 }// util::atomicAnd(uint64_t*, uint64_t)
 
 }// namespace util ==================================================================
-
-[[deprecated("Use nanovdb::util::findLowestOn instead")]]
-__hostdev__ inline uint32_t FindLowestOn(uint32_t v){return util::findLowestOn(v);}
-[[deprecated("Use nanovdb::util::findLowestOn instead")]]
-__hostdev__ inline uint32_t FindLowestOn(uint64_t v){return util::findLowestOn(v);}
-[[deprecated("Use nanovdb::util::findHighestOn instead")]]
-__hostdev__ inline uint32_t FindHighestOn(uint32_t v){return util::findHighestOn(v);}
-[[deprecated("Use nanovdb::util::findHighestOn instead")]]
-__hostdev__ inline uint32_t FindHighestOn(uint64_t v){return util::findHighestOn(v);}
-[[deprecated("Use nanovdb::util::countOn instead")]]
-__hostdev__ inline uint32_t CountOn(uint64_t v){return util::countOn(v);}
 
 } // namespace nanovdb ===================================================================
 

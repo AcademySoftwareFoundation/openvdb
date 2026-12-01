@@ -60,26 +60,26 @@ public:
 
     TreeBasePtr copy() const override { return TreeBasePtr(new ProxyTree(*this)); }
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
     void readTopology(std::istream& is, bool = false) override { is.seekg(0, std::ios::beg); }
     void writeTopology(std::ostream& os, bool = false) const override { os.seekp(0); }
 
     void readBuffers(std::istream& is,
         const openvdb::CoordBBox&, bool /*saveFloatAsHalf*/=false) override { is.seekg(0); }
+
     void readNonresidentBuffers() const override {}
+
     void readBuffers(std::istream& is, bool /*saveFloatAsHalf*/=false) override { is.seekg(0); }
     void writeBuffers(std::ostream& os, bool /*saveFloatAsHalf*/=false) const override
         { os.seekp(0, std::ios::beg); }
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     bool empty() const { return true; }
     void clear() {}
     void prune(const ValueType& = 0) {}
     void clip(const openvdb::CoordBBox&) {}
     void clipUnallocatedNodes() override {}
-#if OPENVDB_ABI_VERSION_NUMBER >= 12
     openvdb::Index64 unallocatedLeafCount() const override { return 0; }
-#else
-    openvdb::Index32 unallocatedLeafCount() const override { return 0; }
-#endif
 
     void getIndexRange(openvdb::CoordBBox&) const override {}
     bool evalLeafBoundingBox(openvdb::CoordBBox& bbox) const override
@@ -92,17 +92,10 @@ public:
         { dim = openvdb::Coord(0, 0, 0); return false; }
 
     openvdb::Index treeDepth() const override { return 0; }
-#if OPENVDB_ABI_VERSION_NUMBER >= 12
     openvdb::Index64 leafCount() const override { return 0; }
     std::vector<openvdb::Index64> nodeCount() const override
         { return std::vector<openvdb::Index64>(DEPTH, 0); }
     openvdb::Index64 nonLeafCount() const override { return 0; }
-#else
-    openvdb::Index32 leafCount() const override { return 0; }
-    std::vector<openvdb::Index32> nodeCount() const override
-        { return std::vector<openvdb::Index32>(DEPTH, 0); }
-    openvdb::Index32 nonLeafCount() const override { return 0; }
-#endif
     openvdb::Index64 activeVoxelCount() const override { return 0UL; }
     openvdb::Index64 inactiveVoxelCount() const override { return 0UL; }
     openvdb::Index64 activeLeafVoxelCount() const override { return 0UL; }

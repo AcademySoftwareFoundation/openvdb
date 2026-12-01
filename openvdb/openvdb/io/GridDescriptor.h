@@ -61,9 +61,13 @@ public:
     /// written out separately.
     void writeStreamPos(std::ostream&) const;
 
-    /// @brief Read a grid descriptor from the given stream.
-    /// @return an empty grid of the type specified by the grid descriptor.
-    GridBase::Ptr read(std::istream&);
+    /// @brief Read this descriptor's header information (all data except for
+    /// stream offsets) from the given stream.
+    void readHeader(std::istream&);
+
+    /// @brief Read stream positions (grid, block, and end offsets) from the
+    /// given stream.
+    void readStreamPos(std::istream&);
 
     /// @brief Append the number @a n to the given name (separated by an ASCII
     /// "record separator" character) and return the resulting name.

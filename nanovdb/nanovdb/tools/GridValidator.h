@@ -21,6 +21,7 @@
 #define NANOVDB_TOOLS_GRID_VALIDATOR_H_HAS_BEEN_INCLUDED
 
 #include <iostream> // for std::cerr
+#include <memory> // for std::unique_ptr
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/tools/GridChecksum.h>
@@ -37,19 +38,6 @@ namespace tools {
 /// @return Return true if the specified grid passes several validation tests.
 template <typename ValueT>
 bool isValid(const NanoGrid<ValueT> *grid, CheckMode mode, bool verbose = false);
-
-/// @brief Return true if the specified grid passes several validation tests.
-/// @tparam ValueT Build type of the input grid
-/// @param grid Grid to validate
-/// @param detailed If true the validation test is detailed and relatively slow.
-/// @param verbose If true information about the first failed test is printed to std::cerr
-/// @note This method has been deprecated by the one defined above
-template <typename ValueT>
-[[deprecated("Use isValue(const NanoGrid<ValueT>*, CheckMode, bool) instead.")]]
-bool isValid(const NanoGrid<ValueT> &grid, bool detailed = true, bool verbose = false)
-{
-    return isValid(&grid, detailed ? CheckMode::Full : CheckMode::Half, verbose);
-}
 
 //================================================================================================
 
@@ -120,7 +108,7 @@ __hostdev__ char* checkGrid(const NanoGrid<ValueT> *grid, char *error, CheckMode
     auto *n0 = tree.template getFirstNode<0>();
     auto *n1 = tree.template getFirstNode<1>();
     auto *n2 = tree.template getFirstNode<2>();
-    const void *bounds[3][2] = {{n0, util::PtrAdd(n0, grid->gridSize())}, {n1, n0}, {n2, n1}};
+    const void *bounds[3][2] = {{n0, util::PtrAdd(grid, grid->gridSize())}, {n1, n0}, {n2, n1}};
 
     auto check = [&](const void *ptr, int level) -> bool {
         if (ptr==nullptr) {
@@ -224,20 +212,6 @@ bool validateGrids(const GridHandleT &handle, CheckMode mode, bool verbose)
 }// validateGrids
 
 }// namespace tools
-
-template<typename ValueT>
-[[deprecated("Use nanovdb:tools::checkGrid instead.")]]
-__hostdev__ char* checkGrid(const NanoGrid<ValueT> *grid, char *error, CheckMode mode = CheckMode::Full)
-{
-    return tools::checkGrid<ValueT>(grid, error, mode);
-}
-
-template <typename ValueT>
-[[deprecated("Use nanovdb:tools::isValid instead.")]]
-bool isValid(const NanoGrid<ValueT> *grid, CheckMode mode, bool verbose = false)
-{
-    return tools::isValid<ValueT>(grid, mode, verbose);
-}
 
 }// namespace nanovdb
 

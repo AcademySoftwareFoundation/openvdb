@@ -35,26 +35,25 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
-#ifdef OPENVDB_USE_BLOSC
-#include <blosc.h>
+#include <openvdb_blosc.h>
 #include <cstring> // for memset()
-#endif
 
 
 class TestFile: public ::testing::Test
 {
 public:
-    void SetUp() override {}
+    void SetUp() override { openvdb::initialize(); }
     void TearDown() override { openvdb::uninitialize(); }
 
     void testHeader();
+    void testHeaderVersionLimit();
     void testWriteGrid();
     void testWriteMultipleGrids();
     void testReadGridDescriptors();
     void testEmptyGridIO();
     void testOpen();
-    void testDelayedLoadMetadata();
     void testNonVdbOpen();
+    void testStreamMetadataAfterRead();
 };
 
 
@@ -102,6 +101,39 @@ TestFile::testHeader()
 TEST_F(TestFile, testHeader) { testHeader(); }
 
 
+// Versions up to the current one are read. Newer ones are read with a warning until
+// OPENVDB_UNSUPPORTED_FILE_VERSION. That version and later ones are refused.
+void
+TestFile::testHeaderVersionLimit()
+{
+    using namespace openvdb;
+
+    // Rewrite the version field of a real header, which follows the 8 byte magic number.
+    std::ostringstream ostr(std::ios_base::binary);
+    io::Stream(ostr).write(GridPtrVec());
+    const std::string bytes = ostr.str();
+
+    auto readHeaderWithVersion = [&](uint32_t version) {
+        std::string changed = bytes;
+        std::memcpy(&changed[sizeof(int64_t)], &version, sizeof(uint32_t));
+        std::istringstream istr(changed, std::ios_base::binary);
+        io::Archive archive;
+        archive.readHeader(istr);
+        return archive.fileVersion();
+    };
+
+    EXPECT_EQ(uint32_t(OPENVDB_FILE_VERSION_FLOAT_FRUSTUM_BBOX),
+        readHeaderWithVersion(OPENVDB_FILE_VERSION_FLOAT_FRUSTUM_BBOX));
+    EXPECT_EQ(uint32_t(OPENVDB_FILE_VERSION), readHeaderWithVersion(OPENVDB_FILE_VERSION));
+    EXPECT_EQ(uint32_t(OPENVDB_FILE_VERSION + 1), readHeaderWithVersion(OPENVDB_FILE_VERSION + 1));
+    EXPECT_EQ(OPENVDB_UNSUPPORTED_FILE_VERSION - 1,
+        readHeaderWithVersion(OPENVDB_UNSUPPORTED_FILE_VERSION - 1));
+    EXPECT_THROW(readHeaderWithVersion(OPENVDB_UNSUPPORTED_FILE_VERSION), IoError);
+    EXPECT_THROW(readHeaderWithVersion(OPENVDB_FILE_VERSION_FLOAT_FRUSTUM_BBOX - 1), IoError);
+}
+TEST_F(TestFile, testHeaderVersionLimit) { testHeaderVersionLimit(); }
+
+
 void
 TestFile::testWriteGrid()
 {
@@ -127,8 +159,6 @@ TestFile::testWriteGrid()
     tree.setValue(Coord(0, 0, 0), 5);
 
     // Add some metadata.
-    Metadata::clearRegistry();
-    StringMetadata::registerType();
     const std::string meta0Val, meta1Val("Hello, world.");
     Metadata::Ptr stringMetadata = Metadata::createMetadata(typeNameAsString<std::string>());
     EXPECT_TRUE(stringMetadata);
@@ -157,43 +187,14 @@ TestFile::testWriteGrid()
     // it doesn't have a header), set the file format version number explicitly.
     io::setCurrentVersion(istr);
 
-    GridBase::Ptr gd2_grid;
-    EXPECT_THROW(gd2.read(istr), openvdb::LookupError);
-
-    // Register the grid and the transform and the blocks.
-    GridBase::clearRegistry();
-    GridType::registerGrid();
-
-    // Register transform maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     istr.seekg(0, std::ios_base::beg);
-    EXPECT_NO_THROW(gd2_grid = gd2.read(istr));
+    gd2.readHeader(istr);
+    gd2.readStreamPos(istr);
 
-    EXPECT_EQ(gd.gridName(), gd2.gridName());
-    EXPECT_EQ(GridType::gridType(), gd2_grid->type());
-    EXPECT_EQ(gd.getGridPos(), gd2.getGridPos());
-    EXPECT_EQ(gd.getBlockPos(), gd2.getBlockPos());
-    EXPECT_EQ(gd.getEndPos(), gd2.getEndPos());
+    GridBase::Ptr gd2_grid = Archive::readGrid(gd2, istr);
 
-    // Position the stream to beginning of the grid storage and read the grid.
-    gd2.seekToGrid(istr);
-    Archive::readGridCompression(istr);
-    gd2_grid->readMeta(istr);
-    gd2_grid->readTransform(istr);
-    gd2_grid->readTopology(istr);
-
-    // Remove delay load metadata if it exists.
-    if ((*gd2_grid)["file_delayed_load"]) {
-        gd2_grid->removeMeta("file_delayed_load");
-    }
+    // Delay load metadata should not exist.
+    ASSERT_FALSE(bool((*gd2_grid)["file_delayed_load"]));
 
     // Ensure that we have the same metadata.
     EXPECT_EQ(grid->metaCount(), gd2_grid->metaCount());
@@ -210,27 +211,182 @@ TestFile::testWriteGrid()
     EXPECT_EQ(
         grid->baseTree().treeDepth(), gd2_grid->baseTree().treeDepth());
 
-    //EXPECT_EQ(0.1, gd2_grid->getTransform()->getVoxelSizeX());
-    //EXPECT_EQ(0.1, gd2_grid->getTransform()->getVoxelSizeY());
-    //EXPECT_EQ(0.1, gd2_grid->getTransform()->getVoxelSizeZ());
-
-    // Read in the data blocks.
-    gd2.seekToBlocks(istr);
-    gd2_grid->readBuffers(istr);
     TreeType::Ptr tree2 = DynamicPtrCast<TreeType>(gd2_grid->baseTreePtr());
     EXPECT_TRUE(tree2.get() != nullptr);
     EXPECT_EQ(10, tree2->getValue(Coord(10, 1, 2)));
     EXPECT_EQ(5, tree2->getValue(Coord(0, 0, 0)));
 
     EXPECT_EQ(1, tree2->getValue(Coord(1000, 1000, 16000)));
-    // Clear registries.
-    GridBase::clearRegistry();
-    Metadata::clearRegistry();
-    math::MapRegistry::clear();
 
     remove("something.vdb2");
 }
 TEST_F(TestFile, testWriteGrid) { testWriteGrid(); }
+
+
+void
+TestFile::testStreamMetadataAfterRead()
+{
+    using namespace openvdb;
+
+    const char* filename = "something.vdb2";
+    SharedPtr<const char> scopedFile(filename, ::remove);
+
+    GridPtrVec grids;
+    for (const char* name : {"a", "b", "c"}) {
+        FloatGrid::Ptr grid = FloatGrid::create(0.0f);
+        grid->setName(name);
+        grid->tree().setValue(Coord(1, 2, 3), 1.0f);
+        grids.push_back(grid);
+    }
+    {
+        io::File file(filename);
+        file.write(grids);
+    }
+
+    io::File file(filename);
+    file.open();
+    const io::StreamMetadata::Ptr fileMetadata = io::getStreamMetadataPtr(file.inputStream());
+    ASSERT_TRUE(bool(fileMetadata));
+
+    // Each read must leave the stream pointing at the file-level metadata.
+    file.readGrid("a");
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.readGrid("b");
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.readGrids("c");
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.readGridMetadata("a");
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.readAllGridMetadata();
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.getGrids();
+    EXPECT_EQ(fileMetadata.get(), io::getStreamMetadataPtr(file.inputStream()).get());
+    file.close();
+}
+
+TEST_F(TestFile, testStreamMetadataAfterRead) { testStreamMetadataAfterRead(); }
+
+
+TEST_F(TestFile, testMixedGridClassesAndHalfFloat)
+{
+    using namespace openvdb;
+
+    const char* filename = "something.vdb2";
+    SharedPtr<const char> scopedFile(filename, ::remove);
+
+    FloatGrid::Ptr levelSet = createLevelSet<FloatGrid>();
+    unittest_util::makeSphere(/*dim=*/Coord(100), /*ctr=*/Vec3f(50, 50, 50), /*r=*/20.0,
+        *levelSet, unittest_util::SPHERE_SPARSE_NARROW_BAND);
+    levelSet->setName("levelSet");
+
+    FloatGrid::Ptr fog = levelSet->deepCopy();
+    tools::sdfToFogVolume(*fog);
+    fog->setName("fog");
+
+    // Unknown class, with inactive voxels that hold non-zero values.
+    FloatGrid::Ptr unknown = FloatGrid::create(0.0f);
+    unknown->setName("unknown");
+    unknown->tree().setValueOff(Coord(1, 2, 3), 7.0f);
+    unknown->tree().setValue(Coord(4, 5, 6), 9.0f);
+
+    // Half float next to full float. The values are exact in 16 bit floats.
+    FloatGrid::Ptr half = FloatGrid::create(0.0f);
+    half->setName("half");
+    half->setSaveFloatAsHalf(true);
+    half->tree().setValueOff(Coord(1, 2, 3), 3.0f);
+    half->tree().setValue(Coord(4, 5, 6), 5.0f);
+
+    FloatGrid::Ptr full = FloatGrid::create(0.0f);
+    full->setName("full");
+    full->tree().setValueOff(Coord(1, 2, 3), 3.0f);
+    full->tree().setValue(Coord(4, 5, 6), 5.0f);
+
+    GridPtrVec grids{levelSet, fog, unknown, half, full};
+    {
+        io::File file(filename);
+        file.write(grids);
+    }
+
+    auto check = [&](const GridPtrVec& read) {
+        ASSERT_EQ(grids.size(), read.size());
+        // File::getGrids() does not return grids in the order they were written,
+        // so match them up by name.
+        for (const GridBase::Ptr& expectedBase : grids) {
+            GridBase::Ptr actualBase;
+            for (const GridBase::Ptr& candidate : read) {
+                if (candidate->getName() == expectedBase->getName()) actualBase = candidate;
+            }
+            ASSERT_TRUE(actualBase) << expectedBase->getName();
+            ASSERT_TRUE(actualBase->isType<FloatGrid>());
+            const FloatGrid& expected = static_cast<const FloatGrid&>(*expectedBase);
+            const FloatGrid& actual = static_cast<const FloatGrid&>(*actualBase);
+            EXPECT_EQ(int(expected.getGridClass()), int(actual.getGridClass()));
+            EXPECT_EQ(expected.saveFloatAsHalf(), actual.saveFloatAsHalf());
+            EXPECT_EQ(expected.activeVoxelCount(), actual.activeVoxelCount());
+            EXPECT_EQ(expected.background(), actual.background());
+            // Compare every voxel, including inactive ones.
+            for (auto iter = expected.tree().cbeginLeaf(); iter; ++iter) {
+                for (auto voxel = iter->cbeginValueAll(); voxel; ++voxel) {
+                    EXPECT_EQ(*voxel, actual.tree().getValue(voxel.getCoord()));
+                }
+            }
+        }
+    };
+
+    // File::getGrids()
+    {
+        io::File file(filename);
+        file.open();
+        check(*file.getGrids());
+        file.close();
+    }
+    // File::readGrid() by name
+    {
+        io::File file(filename);
+        file.open();
+        GridPtrVec read;
+        for (const GridBase::Ptr& grid : grids) read.push_back(file.readGrid(grid->getName()));
+        check(read);
+        file.close();
+    }
+    // Stream
+    {
+        std::ostringstream ostr(std::ios_base::binary);
+        io::Stream(ostr).write(grids);
+        std::istringstream istr(ostr.str(), std::ios_base::binary);
+        io::Stream stream(istr);
+        check(*stream.getGrids());
+    }
+}
+
+
+TEST_F(TestFile, testStreamMetadataScope)
+{
+    using namespace openvdb;
+
+    std::ostringstream stream;
+    EXPECT_TRUE(!io::getStreamMetadataPtr(stream));
+
+    io::StreamMetadata::Ptr outer(new io::StreamMetadata);
+    io::setStreamMetadataPtr(stream, outer, /*transfer=*/false);
+
+    {
+        io::StreamMetadata::Ptr inner(new io::StreamMetadata);
+        io::StreamMetadataScope scope(stream, inner);
+        EXPECT_EQ(inner.get(), io::getStreamMetadataPtr(stream).get());
+    }
+
+    // The previous metadata is back once the scope has ended.
+    EXPECT_EQ(outer.get(), io::getStreamMetadataPtr(stream).get());
+
+    // A scope on a stream with no metadata clears it again on exit.
+    io::clearStreamMetadataPtr(stream);
+    {
+        io::StreamMetadataScope scope(stream, io::StreamMetadata::Ptr(new io::StreamMetadata));
+        EXPECT_TRUE(bool(io::getStreamMetadataPtr(stream)));
+    }
+    EXPECT_TRUE(!io::getStreamMetadataPtr(stream));
+}
 
 
 void
@@ -279,27 +435,15 @@ TestFile::testWriteMultipleGrids()
     EXPECT_TRUE(gd2.getBlockPos() != 0);
     EXPECT_TRUE(gd2.getEndPos() != 0);
 
-    // register the grid
-    GridBase::clearRegistry();
-    GridType::registerGrid();
-
-    // register maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     // Read in the first grid descriptor.
     GridDescriptor gd_in;
     std::istringstream istr(ostr.str(), std::ios_base::binary);
     io::setCurrentVersion(istr);
 
-    GridBase::Ptr gd_in_grid;
-    EXPECT_NO_THROW(gd_in_grid = gd_in.read(istr));
+    gd_in.readHeader(istr);
+    gd_in.readStreamPos(istr);
+
+    GridBase::Ptr gd_in_grid = Archive::readGrid(gd_in, istr);
 
     // Ensure read in the right values.
     EXPECT_EQ(gd.gridName(), gd_in.gridName());
@@ -307,13 +451,6 @@ TestFile::testWriteMultipleGrids()
     EXPECT_EQ(gd.getGridPos(), gd_in.getGridPos());
     EXPECT_EQ(gd.getBlockPos(), gd_in.getBlockPos());
     EXPECT_EQ(gd.getEndPos(), gd_in.getEndPos());
-
-    // Position the stream to beginning of the grid storage and read the grid.
-    gd_in.seekToGrid(istr);
-    Archive::readGridCompression(istr);
-    gd_in_grid->readMeta(istr);
-    gd_in_grid->readTransform(istr);
-    gd_in_grid->readTopology(istr);
 
     // Ensure that we have the same topology and transform.
     EXPECT_EQ(
@@ -328,8 +465,6 @@ TestFile::testWriteMultipleGrids()
     // EXPECT_EQ(0.1, gd_in_grid->getTransform()->getVoxelSizeZ());
 
     // Read in the data blocks.
-    gd_in.seekToBlocks(istr);
-    gd_in_grid->readBuffers(istr);
     TreeType::Ptr grid_in = DynamicPtrCast<TreeType>(gd_in_grid->baseTreePtr());
     EXPECT_TRUE(grid_in.get() != nullptr);
     EXPECT_EQ(10, grid_in->getValue(Coord(10, 1, 2)));
@@ -343,8 +478,9 @@ TestFile::testWriteMultipleGrids()
     gd_in.seekToEnd(istr);
 
     GridDescriptor gd2_in;
-    GridBase::Ptr gd2_in_grid;
-    EXPECT_NO_THROW(gd2_in_grid = gd2_in.read(istr));
+    gd2_in.readHeader(istr);
+    gd2_in.readStreamPos(istr);
+    GridBase::Ptr gd2_in_grid = Archive::readGrid(gd2_in, istr);
 
     // Ensure that we read in the right values.
     EXPECT_EQ(gd2.gridName(), gd2_in.gridName());
@@ -352,13 +488,6 @@ TestFile::testWriteMultipleGrids()
     EXPECT_EQ(gd2.getGridPos(), gd2_in.getGridPos());
     EXPECT_EQ(gd2.getBlockPos(), gd2_in.getBlockPos());
     EXPECT_EQ(gd2.getEndPos(), gd2_in.getEndPos());
-
-    // Position the stream to beginning of the grid storage and read the grid.
-    gd2_in.seekToGrid(istr);
-    Archive::readGridCompression(istr);
-    gd2_in_grid->readMeta(istr);
-    gd2_in_grid->readTransform(istr);
-    gd2_in_grid->readTopology(istr);
 
     // Ensure that we have the same topology and transform.
     EXPECT_EQ(
@@ -371,19 +500,12 @@ TestFile::testWriteMultipleGrids()
     // EXPECT_EQ(0.2, gd2_in_grid->getTransform()->getVoxelSizeY());
     // EXPECT_EQ(0.2, gd2_in_grid->getTransform()->getVoxelSizeZ());
 
-    // Read in the data blocks.
-    gd2_in.seekToBlocks(istr);
-    gd2_in_grid->readBuffers(istr);
     TreeType::Ptr grid2_in = DynamicPtrCast<TreeType>(gd2_in_grid->baseTreePtr());
     EXPECT_TRUE(grid2_in.get() != nullptr);
     EXPECT_EQ(50, grid2_in->getValue(Coord(1000, 1000, 1000)));
     EXPECT_EQ(10, grid2_in->getValue(Coord(0, 0, 0)));
     EXPECT_EQ(2, grid2_in->getValue(Coord(100000, 100000, 16000)));
 
-    // Clear registries.
-    GridBase::clearRegistry();
-
-    math::MapRegistry::clear();
     remove("something.vdb2");
 }
 TEST_F(TestFile, testWriteMultipleGrids) { testWriteMultipleGrids(); }
@@ -396,12 +518,6 @@ TEST_F(TestFile, testWriteFloatAsHalf)
 
     using TreeType = Vec3STree;
     using GridType = Grid<TreeType>;
-
-    // Register all grid types.
-    initialize();
-    // Ensure that the registry is cleared on exit.
-    struct Local { static void uninitialize(char*) { openvdb::uninitialize(); } };
-    SharedPtr<char> onExit(nullptr, Local::uninitialize);
 
     // Create two test grids.
     GridType::Ptr grid1 = createGrid<GridType>(/*bg=*/Vec3s(1, 1, 1));
@@ -462,9 +578,6 @@ TEST_F(TestFile, testWriteFloatAsHalf)
 TEST_F(TestFile, testWriteInstancedGrids)
 {
     using namespace openvdb;
-
-    // Register data types.
-    openvdb::initialize();
 
     // Remove something.vdb2 when done. We must declare this here before the
     // other grid smart_ptr's because we re-use them in the test several times.
@@ -622,10 +735,6 @@ TEST_F(TestFile, testWriteInstancedGrids)
     EXPECT_TRUE(grid.get() != nullptr);
     density = gridPtrCast<Int32Grid>(grid)->treePtr();
     EXPECT_TRUE(density.get() != nullptr);
-#ifdef OPENVDB_USE_DELAYED_LOADING
-    EXPECT_TRUE(density->unallocatedLeafCount() > 0);
-    EXPECT_EQ(density->leafCount(), density->unallocatedLeafCount());
-#endif // OPENVDB_USE_DELAYED_LOADING
     grid = findGridByName(*grids, "density_copy");
     EXPECT_TRUE(grid.get() != nullptr);
     EXPECT_TRUE(gridPtrCast<Int32Grid>(grid)->treePtr().get() != nullptr);
@@ -644,6 +753,89 @@ TEST_F(TestFile, testWriteInstancedGrids)
     EXPECT_TRUE(grid.get() != nullptr);
     EXPECT_TRUE(gridPtrCast<FloatGrid>(grid)->treePtr().get() != nullptr);
     EXPECT_TRUE(gridPtrCast<FloatGrid>(grid)->treePtr() != temperature);
+}
+
+
+// Verify that clipping an instanced grid uses the instance's own transform,
+// not the parent's.  The bug was that Archive::readGrid() converted the
+// world-space bbox to index space with the parent's transform before the
+// instance's transform was applied, so the clipped region was wrong when the
+// two transforms differed.
+TEST_F(TestFile, testReadClippedInstancedGrid)
+{
+    using namespace openvdb;
+
+    const char* filename = "testReadClippedInstancedGrid.vdb";
+    SharedPtr<const char> scopedFile(filename, ::remove);
+
+    // Parent grid: voxel size 1.0.  Fill index [-5, 5] with value 1.
+    FloatTree::Ptr tree(new FloatTree(0.0f));
+    tree->fill(CoordBBox(Coord(-5), Coord(5)), 1.0f, /*active=*/true);
+
+    GridBase::Ptr parent = FloatGrid::create(tree);
+    parent->setName("parent");
+    parent->setTransform(math::Transform::createLinearTransform(1.0));
+
+    // Instance grid: same tree, but voxel size 2.0.
+    // Index coord n  →  world coord 2n  (double the parent's world-space extent).
+    GridBase::Ptr instance = FloatGrid::create(tree);
+    instance->setName("instance");
+    instance->setTransform(math::Transform::createLinearTransform(2.0));
+
+    GridPtrVec grids;
+    grids.push_back(parent);
+    grids.push_back(instance);
+
+    {
+        io::File vdbfile(filename);
+        vdbfile.write(grids);
+    }
+
+    // World-space clip: [0, 6].
+    // Via parent transform (voxel 1.0): index [0, 6]  → voxels 0..5 survive.
+    // Via instance transform (voxel 2.0): index [0, 3] → voxels 0..3 survive.
+    // The correct answer uses the instance's transform.
+    const BBoxd clipBox(Vec3d(0.0), Vec3d(6.0));
+
+    io::File vdbfile(filename);
+    vdbfile.open();
+
+    GridBase::Ptr readGrid = vdbfile.readGrid("instance", clipBox);
+    EXPECT_TRUE(readGrid.get() != nullptr);
+    FloatGrid::Ptr clipped = gridPtrCast<FloatGrid>(readGrid);
+    EXPECT_TRUE(clipped.get() != nullptr);
+
+    const CoordBBox bbox = clipped->evalActiveVoxelBoundingBox();
+    // The instance's transform maps world [0,6] to index [0,3].
+    EXPECT_EQ(Coord(0, 0, 0), bbox.min());
+    EXPECT_EQ(Coord(3, 3, 3), bbox.max());
+
+    // No active voxels should survive outside [0,3] in any axis.
+    FloatGrid::ConstAccessor acc = clipped->getConstAccessor();
+    for (int i = -5; i <= 5; ++i) {
+        for (int j = -5; j <= 5; ++j) {
+            for (int k = -5; k <= 5; ++k) {
+                const Coord xyz(i, j, k);
+                if (i >= 0 && j >= 0 && k >= 0 && i <= 3 && j <= 3 && k <= 3) {
+                    EXPECT_EQ(1.0f, acc.getValue(xyz));
+                } else {
+                    EXPECT_EQ(0.0f, acc.getValue(xyz));
+                }
+            }
+        }
+    }
+
+    // getGrids() must clip the instance with its own transform too.
+    io::ReadOptions clipOptions;
+    clipOptions.clipBBox = clipBox;
+    GridPtrVecPtr allGrids = vdbfile.getGrids(clipOptions);
+    ASSERT_EQ(2, int(allGrids->size()));
+    for (const GridBase::Ptr& grid : *allGrids) {
+        const CoordBBox gridBBox = grid->evalActiveVoxelBoundingBox();
+        EXPECT_EQ(Coord(0, 0, 0), gridBBox.min()) << grid->getName();
+        const int expectedMax = (grid->getName() == "instance") ? 3 : 5;
+        EXPECT_EQ(Coord(expectedMax), gridBBox.max()) << grid->getName();
+    }
 }
 
 
@@ -687,28 +879,31 @@ TestFile::testReadGridDescriptors()
     file.writeGrid(gd, grid, ostr, /*seekable=*/true);
     file.writeGrid(gd2, grid2, ostr, /*seekable=*/true);
 
-    // Register the grid and the transform and the blocks.
-    GridBase::clearRegistry();
-    GridType::registerGrid();
-    // register maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     // Read in the grid descriptors.
     File file2("something.vdb2");
     std::istringstream istr(ostr.str(), std::ios_base::binary);
     io::setCurrentVersion(istr);
-    file2.readGridDescriptors(istr);
+    // file2.readGridDescriptors(istr);
+    ////////////////////////////
+    file2.mGridDescriptors.clear();
+
+    for (int32_t i = 0, N = file2.readGridCount(istr); i < N; ++i) {
+        // Read the grid descriptor.
+        GridDescriptor gd;
+        gd.readHeader(istr);
+        gd.readStreamPos(istr);
+
+        // Add the descriptor to the dictionary.
+        file2.mGridDescriptors.insert(std::make_pair(gd.gridName(), gd));
+
+        // Skip forward to the next descriptor.
+        gd.seekToEnd(istr);
+    }
+    ////////////////////////////
 
     // Compare with the initial grid descriptors.
     File::NameMapCIter it = file2.findDescriptor("temperature");
-    EXPECT_TRUE(it != file2.gridDescriptors().end());
+    EXPECT_TRUE(it != file2.mGridDescriptors.end());
     GridDescriptor file2gd = it->second;
     EXPECT_EQ(gd.gridName(), file2gd.gridName());
     EXPECT_EQ(gd.getGridPos(), file2gd.getGridPos());
@@ -716,16 +911,12 @@ TestFile::testReadGridDescriptors()
     EXPECT_EQ(gd.getEndPos(), file2gd.getEndPos());
 
     it = file2.findDescriptor("density");
-    EXPECT_TRUE(it != file2.gridDescriptors().end());
+    EXPECT_TRUE(it != file2.mGridDescriptors.end());
     file2gd = it->second;
     EXPECT_EQ(gd2.gridName(), file2gd.gridName());
     EXPECT_EQ(gd2.getGridPos(), file2gd.getGridPos());
     EXPECT_EQ(gd2.getBlockPos(), file2gd.getBlockPos());
     EXPECT_EQ(gd2.getEndPos(), file2gd.getEndPos());
-
-    // Clear registries.
-    GridBase::clearRegistry();
-    math::MapRegistry::clear();
 
     remove("something.vdb2");
 }
@@ -738,9 +929,6 @@ TEST_F(TestFile, testGridNaming)
     using namespace openvdb::io;
 
     using TreeType = Int32Tree;
-
-    // Register data types.
-    openvdb::initialize();
 
     logging::LevelScope suppressLogging{logging::Level::Fatal};
 
@@ -884,6 +1072,158 @@ TEST_F(TestFile, testGridNaming)
 }
 
 
+TEST_F(TestFile, testReadGrids)
+{
+    using namespace openvdb;
+    using namespace openvdb::io;
+
+    logging::LevelScope suppressLogging{logging::Level::Fatal};
+
+    auto makeTree = [](int base) {
+        Int32Tree::Ptr tree(new Int32Tree(0));
+        tree->setValue(Coord(0, 0, 0), base);
+        tree->setValue(Coord(100, 0, 0), base + 1000);
+        return tree;
+    };
+
+    const Int32Tree::Ptr
+        tree0 = makeTree(100),
+        tree1 = makeTree(101),
+        tree2 = makeTree(102),
+        tree4 = makeTree(104),
+        pairTree = makeTree(105);
+
+    // Grid 3 is an instance of grid 1, and grids 5 and 6 share a tree.
+    const char* names[] = { "density", "density", "density[1]", "other", "", "pair", "pair" };
+    const Int32Tree::Ptr trees[] = { tree0, tree1, tree2, tree1, tree4, pairTree, pairTree };
+    const int expectedValues[] = { 100, 101, 102, 101, 104, 105, 105 };
+
+    GridPtrVec srcGrids;
+    for (int index = 0; index < 7; ++index) {
+        GridBase::Ptr grid = createGrid(trees[index]);
+        grid->setName(names[index]);
+        grid->insertMeta("index", Int32Metadata(index));
+        srcGrids.push_back(grid);
+    }
+
+    auto indexOf = [](const GridBase::ConstPtr& grid) {
+        return grid->metaValue<Int32>("index");
+    };
+    auto valueOf = [](const GridBase::Ptr& grid) {
+        return gridPtrCast<Int32Grid>(grid)->tree().getValue(Coord(0, 0, 0));
+    };
+    auto indicesOf = [&](const GridPtrVecPtr& grids) {
+        std::vector<int> indices;
+        for (const auto& grid : *grids) indices.push_back(indexOf(grid));
+        return indices;
+    };
+
+    const char* filename = "testReadGrids.vdb2";
+    SharedPtr<const char> scopedFile(filename, ::remove);
+
+    enum { OUTPUT_TO_FILE = 0, OUTPUT_TO_STREAM = 1 };
+    for (int outputMethod = OUTPUT_TO_FILE; outputMethod <= OUTPUT_TO_STREAM; ++outputMethod) {
+        for (int instancing = 0; instancing <= 1; ++instancing) {
+            if (outputMethod == OUTPUT_TO_FILE) {
+                File file(filename);
+                file.setInstancingEnabled(instancing);
+                file.write(srcGrids);
+            } else {
+                // Stream the grids to a file (i.e., without file offsets).
+                std::ofstream ostream(filename, std::ios_base::binary);
+                Stream stream(ostream);
+                stream.setInstancingEnabled(instancing);
+                stream.write(srcGrids);
+            }
+
+            File file(filename);
+            file.setInstancingEnabled(instancing);
+
+            // Reading from an unopened file generates an exception.
+            EXPECT_THROW(file.readGrids("density"), IoError);
+
+            file.open();
+
+            // Grids with the same stored name are returned in file order, and
+            // a name with a suffix matches only a grid literally named that.
+            EXPECT_EQ((std::vector<int>{0, 1}), indicesOf(file.readGrids("density")));
+            EXPECT_EQ((std::vector<int>{2}), indicesOf(file.readGrids("density[1]")));
+            EXPECT_EQ((std::vector<int>{4}), indicesOf(file.readGrids("")));
+            EXPECT_EQ((std::vector<int>{5, 6}), indicesOf(file.readGrids("pair")));
+            EXPECT_TRUE(file.readGrids("missing")->empty());
+            EXPECT_TRUE(file.readGrids("density[2]")->empty());
+
+            // An instance gets the tree of its parent grid.
+            GridPtrVecPtr other = file.readGrids("other");
+            ASSERT_EQ(1, int(other->size()));
+            EXPECT_EQ(3, indexOf((*other)[0]));
+            EXPECT_EQ(101, valueOf((*other)[0]));
+            EXPECT_EQ(101, valueOf(file.readGrid("other")));
+
+            GridPtrVecPtr density = file.readGrids("density");
+            EXPECT_EQ(100, valueOf((*density)[0]));
+            EXPECT_EQ(101, valueOf((*density)[1]));
+
+            // Grids sharing a tree share it on read only if instancing is enabled.
+            GridPtrVecPtr pair = file.readGrids("pair");
+            ASSERT_EQ(2, int(pair->size()));
+            if (instancing) {
+                EXPECT_EQ((*pair)[0]->baseTreePtr(), (*pair)[1]->baseTreePtr());
+            } else {
+                EXPECT_NE((*pair)[0]->baseTreePtr(), (*pair)[1]->baseTreePtr());
+            }
+            EXPECT_EQ(105, valueOf((*pair)[0]));
+            EXPECT_EQ(105, valueOf((*pair)[1]));
+
+            // Metadata only.
+            io::ReadOptions metadataOptions;
+            metadataOptions.readMode = io::ReadMode::MetadataOnly;
+            GridPtrVecPtr metadata = file.readGrids("density", metadataOptions);
+            ASSERT_EQ(2, int(metadata->size()));
+            EXPECT_EQ(0, indexOf((*metadata)[0]));
+            EXPECT_EQ(1, indexOf((*metadata)[1]));
+            EXPECT_EQ(Index64(0), (*metadata)[0]->activeVoxelCount());
+            EXPECT_EQ(Index64(0), (*metadata)[1]->activeVoxelCount());
+
+            // Clipping gives the same result as readGrid() for the grids it can reach.
+            const BBoxd clipBox(Vec3d(-1.0), Vec3d(10.0));
+            io::ReadOptions clipOptions;
+            clipOptions.clipBBox = clipBox;
+            // Duplicate names need an explicit index for readGrid(), which
+            // cannot resolve a bare duplicate name in a file without grid offsets.
+            std::vector<std::pair<Name, Name>> clipNames{
+                {"density", "density[0]"}, {"other", "other"},
+                {"pair", "pair[0]"}, {"", "[0]"}};
+            // Without grid offsets, readGrid() resolves "density[1]" to the second "density".
+            if (outputMethod == OUTPUT_TO_FILE) clipNames.emplace_back("density[1]", "density[1]");
+            for (const auto& [name, readGridName] : clipNames) {
+                GridBase::Ptr expected = file.readGrid(readGridName, clipBox);
+                GridPtrVecPtr clipped = file.readGrids(name, clipOptions);
+                ASSERT_FALSE(clipped->empty()) << name;
+                GridBase::Ptr actual = (*clipped)[0];
+                EXPECT_EQ(indexOf(expected), indexOf(actual)) << name;
+                EXPECT_EQ(Index64(1), actual->activeVoxelCount()) << name;
+                EXPECT_EQ(expected->activeVoxelCount(), actual->activeVoxelCount()) << name;
+                EXPECT_EQ(valueOf(expected), valueOf(actual)) << name;
+                EXPECT_EQ(expectedValues[indexOf(actual)], valueOf(actual)) << name;
+            }
+
+            // Without grid offsets, grids that shared a tree and have equal transforms
+            // share the clipped tree. With offsets, each grid is clipped on its own.
+            GridPtrVecPtr clippedPair = file.readGrids("pair", clipOptions);
+            ASSERT_EQ(2, int(clippedPair->size()));
+            if (outputMethod == OUTPUT_TO_STREAM) {
+                if (instancing) {
+                    EXPECT_EQ((*clippedPair)[0]->baseTreePtr(), (*clippedPair)[1]->baseTreePtr());
+                } else {
+                    EXPECT_NE((*clippedPair)[0]->baseTreePtr(), (*clippedPair)[1]->baseTreePtr());
+                }
+            }
+        }
+    }
+}
+
+
 TEST_F(TestFile, testEmptyFile)
 {
     using namespace openvdb;
@@ -954,35 +1294,34 @@ TestFile::testEmptyGridIO()
     EXPECT_EQ(gd.getEndPos(), gd.getBlockPos());
     EXPECT_EQ(gd2.getEndPos(), gd2.getBlockPos());
 
-    // Register the grid and the transform and the blocks.
-    GridBase::clearRegistry();
-    GridType::registerGrid();
-    // register maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     // Read in the grid descriptors.
     File file2(filename);
     std::istringstream istr(ostr.str(), std::ios_base::binary);
     io::setCurrentVersion(istr);
-    file2.readGridDescriptors(istr);
+    // file2.readGridDescriptors(istr);
+    ////////////////////////////
+    file2.mGridDescriptors.clear();
+
+    for (int32_t i = 0, N = file2.readGridCount(istr); i < N; ++i) {
+        // Read the grid descriptor.
+        GridDescriptor gd;
+        gd.readHeader(istr);
+        gd.readStreamPos(istr);
+
+        // Add the descriptor to the dictionary.
+        file2.mGridDescriptors.insert(std::make_pair(gd.gridName(), gd));
+
+        // Skip forward to the next descriptor.
+        gd.seekToEnd(istr);
+    }
+    ////////////////////////////
 
     // Compare with the initial grid descriptors.
     File::NameMapCIter it = file2.findDescriptor("temperature");
-    EXPECT_TRUE(it != file2.gridDescriptors().end());
+    EXPECT_TRUE(it != file2.mGridDescriptors.end());
     GridDescriptor file2gd = it->second;
     file2gd.seekToGrid(istr);
-    GridBase::Ptr gd_grid = GridBase::createGrid(file2gd.gridType());
-    Archive::readGridCompression(istr);
-    gd_grid->readMeta(istr);
-    gd_grid->readTransform(istr);
-    gd_grid->readTopology(istr);
+    GridBase::Ptr gd_grid = Archive::readGrid(file2gd, istr);
     EXPECT_EQ(gd.gridName(), file2gd.gridName());
     EXPECT_TRUE(gd_grid.get() != nullptr);
     EXPECT_EQ(0, int(gd_grid->baseTree().leafCount()));
@@ -993,14 +1332,10 @@ TestFile::testEmptyGridIO()
     EXPECT_EQ(gd.getEndPos(), file2gd.getEndPos());
 
     it = file2.findDescriptor("density");
-    EXPECT_TRUE(it != file2.gridDescriptors().end());
+    EXPECT_TRUE(it != file2.mGridDescriptors.end());
     file2gd = it->second;
     file2gd.seekToGrid(istr);
-    gd_grid = GridBase::createGrid(file2gd.gridType());
-    Archive::readGridCompression(istr);
-    gd_grid->readMeta(istr);
-    gd_grid->readTransform(istr);
-    gd_grid->readTopology(istr);
+    gd_grid = Archive::readGrid(file2gd, istr);
     EXPECT_EQ(gd2.gridName(), file2gd.gridName());
     EXPECT_TRUE(gd_grid.get() != nullptr);
     EXPECT_EQ(0, int(gd_grid->baseTree().leafCount()));
@@ -1009,10 +1344,6 @@ TestFile::testEmptyGridIO()
     EXPECT_EQ(gd2.getGridPos(), file2gd.getGridPos());
     EXPECT_EQ(gd2.getBlockPos(), file2gd.getBlockPos());
     EXPECT_EQ(gd2.getEndPos(), file2gd.getEndPos());
-
-    // Clear registries.
-    GridBase::clearRegistry();
-    math::MapRegistry::clear();
 }
 TEST_F(TestFile, testEmptyGridIO) { testEmptyGridIO(); }
 
@@ -1062,23 +1393,6 @@ void TestFile::testOpen()
     EXPECT_TRUE(meta.metaValue<std::string>("author") == "Einstein");
     EXPECT_EQ(2009, meta.metaValue<int32_t>("year"));
 
-    // Register grid and transform.
-    GridBase::clearRegistry();
-    IntGrid::registerGrid();
-    FloatGrid::registerGrid();
-    Metadata::clearRegistry();
-    StringMetadata::registerType();
-    Int32Metadata::registerType();
-    // register maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     // Write the vdb out to a file.
     io::File vdbfile("something.vdb2");
     vdbfile.write(grids, meta);
@@ -1109,16 +1423,16 @@ void TestFile::testOpen()
     EXPECT_EQ(2009, vdbfile.getMetadata()->metaValue<int32_t>("year"));
 
     // Ensure we got the grid descriptors.
-    EXPECT_EQ(1, int(vdbfile.gridDescriptors().count("density")));
-    EXPECT_EQ(1, int(vdbfile.gridDescriptors().count("temperature")));
+    EXPECT_EQ(1, int(vdbfile.mGridDescriptors.count("density")));
+    EXPECT_EQ(1, int(vdbfile.mGridDescriptors.count("temperature")));
 
     io::File::NameMapCIter it = vdbfile.findDescriptor("density");
-    EXPECT_TRUE(it != vdbfile.gridDescriptors().end());
+    EXPECT_TRUE(it != vdbfile.mGridDescriptors.end());
     io::GridDescriptor gd = it->second;
     EXPECT_EQ(IntTree::treeType(), gd.gridType());
 
     it = vdbfile.findDescriptor("temperature");
-    EXPECT_TRUE(it != vdbfile.gridDescriptors().end());
+    EXPECT_TRUE(it != vdbfile.mGridDescriptors.end());
     gd = it->second;
     EXPECT_EQ(FloatTree::treeType(), gd.gridType());
 
@@ -1127,16 +1441,11 @@ void TestFile::testOpen()
     EXPECT_THROW(vdbfile2.open(), openvdb::IoError);
     EXPECT_THROW(vdbfile2.inputStream(), openvdb::IoError);
 
-    // Clear registries.
-    GridBase::clearRegistry();
-    Metadata::clearRegistry();
-    math::MapRegistry::clear();
-
     // Test closing the file.
     vdbfile.close();
     EXPECT_TRUE(vdbfile.isOpen() == false);
-    EXPECT_TRUE(vdbfile.fileMetadata().get() == nullptr);
-    EXPECT_EQ(0, int(vdbfile.gridDescriptors().size()));
+    EXPECT_TRUE(vdbfile.mMeta.get() == nullptr);
+    EXPECT_EQ(0, int(vdbfile.mGridDescriptors.size()));
     EXPECT_THROW(vdbfile.inputStream(), openvdb::IoError);
 
     remove("something.vdb2");
@@ -1173,11 +1482,6 @@ TEST_F(TestFile, testGetMetadata)
     meta.insertMeta("author", StringMetadata("Einstein"));
     meta.insertMeta("year", Int32Metadata(2009));
 
-    // Adjust registry before writing.
-    Metadata::clearRegistry();
-    StringMetadata::registerType();
-    Int32Metadata::registerType();
-
     // Write the vdb out to a file.
     io::File vdbfile("something.vdb2");
     vdbfile.write(grids, meta);
@@ -1193,9 +1497,6 @@ TEST_F(TestFile, testGetMetadata)
 
     EXPECT_TRUE(meta2->metaValue<std::string>("author") == "Einstein");
     EXPECT_EQ(2009, meta2->metaValue<int32_t>("year"));
-
-    // Clear registry.
-    Metadata::clearRegistry();
 
     remove("something.vdb2");
 }
@@ -1241,9 +1542,6 @@ TEST_F(TestFile, testReadAll)
     grids.push_back(grid1);
     grids.push_back(grid2);
 
-    // Register grid and transform.
-    openvdb::initialize();
-
     // Write the vdb out to a file.
     io::File vdbfile("something.vdb2");
     vdbfile.write(grids, meta);
@@ -1283,11 +1581,6 @@ TEST_F(TestFile, testReadAll)
     EXPECT_NEAR(10, temperature->getValue(Coord(0, 0, 0)), /*tolerance=*/0);
     EXPECT_NEAR(11, temperature->getValue(Coord(0, 100, 0)), /*tolerance=*/0);
 
-    // Clear registries.
-    GridBase::clearRegistry();
-    Metadata::clearRegistry();
-    math::MapRegistry::clear();
-
     vdbfile2.close();
 
     remove("something.vdb2");
@@ -1301,11 +1594,6 @@ TEST_F(TestFile, testWriteOpenFile)
     MetaMap::Ptr meta(new MetaMap);
     meta->insertMeta("author", StringMetadata("Einstein"));
     meta->insertMeta("year", Int32Metadata(2009));
-
-    // Register metadata
-    Metadata::clearRegistry();
-    StringMetadata::registerType();
-    Int32Metadata::registerType();
 
     // Write the metadata out to a file.
     io::File vdbfile("something.vdb2");
@@ -1337,9 +1625,6 @@ TEST_F(TestFile, testWriteOpenFile)
 
     EXPECT_NO_THROW(vdbfile2.write(*grids));
 
-    // Clear registries.
-    Metadata::clearRegistry();
-
     remove("something.vdb2");
 }
 
@@ -1347,8 +1632,6 @@ TEST_F(TestFile, testWriteOpenFile)
 TEST_F(TestFile, testReadGridMetadata)
 {
     using namespace openvdb;
-
-    openvdb::initialize();
 
     const char* filename = "testReadGridMetadata.vdb2";
     SharedPtr<const char> scopedFile(filename, ::remove);
@@ -1462,10 +1745,8 @@ TEST_F(TestFile, testReadGridMetadata)
                 if ((*statsMetadata)[it->first]) {
                     otherMetadata->removeMeta(it->first);
                 }
-                // Remove delay load metadata if it exists.
-                if ((*otherMetadata)["file_delayed_load"]) {
-                    otherMetadata->removeMeta("file_delayed_load");
-                }
+                // Delay load metadata should not exist.
+                ASSERT_FALSE(bool((*otherMetadata)["file_delayed_load"]));
             }
             EXPECT_EQ(srcGrid->str(), otherMetadata->str());
 
@@ -1521,9 +1802,6 @@ TEST_F(TestFile, testReadGrid)
     grids.push_back(grid);
     grids.push_back(grid2);
 
-    // Register grid and transform.
-    openvdb::initialize();
-
     // Write the vdb out to a file.
     io::File vdbfile("something.vdb2");
     vdbfile.write(grids, meta);
@@ -1557,11 +1835,6 @@ TEST_F(TestFile, testReadGrid)
 
     EXPECT_NEAR(5,typedDensity->getValue(Coord(0, 0, 0)), /*tolerance=*/0);
     EXPECT_NEAR(6,typedDensity->getValue(Coord(100, 0, 0)), /*tolerance=*/0);
-
-    // Clear registries.
-    GridBase::clearRegistry();
-    Metadata::clearRegistry();
-    math::MapRegistry::clear();
 
     vdbfile2.close();
 
@@ -1612,9 +1885,6 @@ validateClippedGrid(const GridT& clipped, const typename GridT::ValueType& fg)
 TEST_F(TestFile, testReadClippedGrid)
 {
     using namespace openvdb;
-
-    // Register types.
-    openvdb::initialize();
 
     // World-space clipping region
     const BBoxd clipBox(Vec3d(4.0, 4.0, -6.0), Vec3d(4.9, 4.9, 6.0));
@@ -1686,246 +1956,6 @@ TEST_F(TestFile, testReadClippedGrid)
 ////////////////////////////////////////
 
 
-namespace {
-
-template<typename T, openvdb::Index Log2Dim> struct MultiPassLeafNode; // forward declaration
-
-// Dummy value type
-using MultiPassValue = openvdb::PointIndex<openvdb::Index32, 1000>;
-
-// Tree configured to match the default OpenVDB configuration
-using MultiPassTree = openvdb::tree::Tree<
-    openvdb::tree::RootNode<
-    openvdb::tree::InternalNode<
-    openvdb::tree::InternalNode<
-    MultiPassLeafNode<MultiPassValue, 3>, 4>, 5>>>;
-
-using MultiPassGrid = openvdb::Grid<MultiPassTree>;
-
-
-template<typename T, openvdb::Index Log2Dim>
-struct MultiPassLeafNode: public openvdb::tree::LeafNode<T, Log2Dim>, openvdb::io::MultiPass
-{
-    // The following had to be copied from the LeafNode class
-    // to make the derived class compatible with the tree structure.
-
-    using LeafNodeType  = MultiPassLeafNode;
-    using Ptr           = openvdb::SharedPtr<MultiPassLeafNode>;
-    using BaseLeaf      = openvdb::tree::LeafNode<T, Log2Dim>;
-    using NodeMaskType  = openvdb::util::NodeMask<Log2Dim>;
-    using ValueType     = T;
-    using ValueOnCIter  = typename BaseLeaf::template ValueIter<typename NodeMaskType::OnIterator,
-        const MultiPassLeafNode, const ValueType, typename BaseLeaf::ValueOn>;
-    using ChildOnIter = typename BaseLeaf::template ChildIter<typename NodeMaskType::OnIterator,
-        MultiPassLeafNode, typename BaseLeaf::ChildOn>;
-    using ChildOnCIter = typename BaseLeaf::template ChildIter<
-        typename NodeMaskType::OnIterator, const MultiPassLeafNode, typename BaseLeaf::ChildOn>;
-
-    MultiPassLeafNode(const openvdb::Coord& coords, const T& value, bool active = false)
-        : BaseLeaf(coords, value, active) {}
-    MultiPassLeafNode(openvdb::PartialCreate, const openvdb::Coord& coords, const T& value,
-        bool active = false): BaseLeaf(openvdb::PartialCreate(), coords, value, active) {}
-    MultiPassLeafNode(const MultiPassLeafNode& rhs): BaseLeaf(rhs) {}
-
-    ValueOnCIter cbeginValueOn() const { return ValueOnCIter(this->getValueMask().beginOn(),this); }
-    ChildOnCIter cbeginChildOn() const { return ChildOnCIter(this->getValueMask().endOn(), this); }
-    ChildOnIter   beginChildOn()       { return ChildOnIter(this->getValueMask().endOn(), this); }
-
-    // Methods in use for reading and writing multiple buffers
-
-    void readBuffers(std::istream& is, const openvdb::CoordBBox&, bool fromHalf = false)
-    {
-        this->readBuffers(is, fromHalf);
-    }
-
-    void readBuffers(std::istream& is, bool /*fromHalf*/ = false)
-    {
-        const openvdb::io::StreamMetadata::Ptr meta = openvdb::io::getStreamMetadataPtr(is);
-        if (!meta) {
-            OPENVDB_THROW(openvdb::IoError,
-                "Cannot write out a MultiBufferLeaf without StreamMetadata.");
-        }
-
-        // clamp pass to 16-bit integer
-        const uint32_t pass(static_cast<uint16_t>(meta->pass()));
-
-        // Read in the stored pass number.
-        uint32_t readPass;
-        is.read(reinterpret_cast<char*>(&readPass), sizeof(uint32_t));
-        EXPECT_EQ(pass, readPass);
-        // Record the pass number.
-        mReadPasses.push_back(readPass);
-
-        if (pass == 0) {
-            // Read in the node's origin.
-            openvdb::Coord origin;
-            is.read(reinterpret_cast<char*>(&origin), sizeof(openvdb::Coord));
-            EXPECT_EQ(origin, this->origin());
-        }
-    }
-
-    void writeBuffers(std::ostream& os, bool /*toHalf*/ = false) const
-    {
-        const openvdb::io::StreamMetadata::Ptr meta = openvdb::io::getStreamMetadataPtr(os);
-        if (!meta) {
-            OPENVDB_THROW(openvdb::IoError,
-                "Cannot read in a MultiBufferLeaf without StreamMetadata.");
-        }
-
-        // clamp pass to 16-bit integer
-        const uint32_t pass(static_cast<uint16_t>(meta->pass()));
-
-        // Leaf traversal analysis deduces the number of passes to perform for this leaf
-        // then updates the leaf traversal value to ensure all passes will be written.
-        if (meta->countingPasses()) {
-            if (mNumPasses > pass) meta->setPass(mNumPasses);
-            return;
-        }
-
-        // Record the pass number.
-        EXPECT_TRUE(mWritePassesPtr);
-        const_cast<std::vector<int>&>(*mWritePassesPtr).push_back(pass);
-
-        // Write out the pass number.
-        os.write(reinterpret_cast<const char*>(&pass), sizeof(uint32_t));
-        if (pass == 0) {
-            // Write out the node's origin and the pass number.
-            const auto origin = this->origin();
-            os.write(reinterpret_cast<const char*>(&origin), sizeof(openvdb::Coord));
-        }
-    }
-
-
-    uint32_t mNumPasses = 0;
-    // Pointer to external vector in which to record passes as they are written
-    std::vector<int>* mWritePassesPtr = nullptr;
-    // Vector in which to record passes as they are read
-    // (this needs to be internal, because leaf nodes are constructed as a grid is read)
-    std::vector<int> mReadPasses;
-}; // struct MultiPassLeafNode
-
-} // anonymous namespace
-
-
-TEST_F(TestFile, testMultiPassIO)
-{
-    using namespace openvdb;
-
-    openvdb::initialize();
-    MultiPassGrid::registerGrid();
-
-    // Create a multi-buffer grid.
-    const MultiPassGrid::Ptr grid = openvdb::createGrid<MultiPassGrid>();
-    grid->setName("test");
-    grid->setTransform(math::Transform::createLinearTransform(1.0));
-    MultiPassGrid::TreeType& tree = grid->tree();
-    tree.setValue(Coord(0, 0, 0), 5);
-    tree.setValue(Coord(0, 10, 0), 5);
-    EXPECT_EQ(2, int(tree.leafCount()));
-
-    const GridPtrVec grids{grid};
-
-    // Vector in which to record pass numbers (to ensure blocked ordering)
-    std::vector<int> writePasses;
-    {
-        // Specify the required number of I/O passes for each leaf node.
-        MultiPassGrid::TreeType::LeafIter leafIter = tree.beginLeaf();
-        leafIter->mNumPasses = 3;
-        leafIter->mWritePassesPtr = &writePasses;
-        ++leafIter;
-        leafIter->mNumPasses = 2;
-        leafIter->mWritePassesPtr = &writePasses;
-    }
-
-    const char* filename = "testMultiPassIO.vdb";
-    SharedPtr<const char> scopedFile(filename, ::remove);
-    {
-        // Verify that passes are written to a file in the correct order.
-        io::File(filename).write(grids);
-        EXPECT_EQ(6, int(writePasses.size()));
-        EXPECT_EQ(0, writePasses[0]); // leaf 0
-        EXPECT_EQ(0, writePasses[1]); // leaf 1
-        EXPECT_EQ(1, writePasses[2]); // leaf 0
-        EXPECT_EQ(1, writePasses[3]); // leaf 1
-        EXPECT_EQ(2, writePasses[4]); // leaf 0
-        EXPECT_EQ(2, writePasses[5]); // leaf 1
-    }
-    {
-        // Verify that passes are read in the correct order.
-        io::File file(filename);
-        file.open();
-        const auto newGrid = GridBase::grid<MultiPassGrid>(file.readGrid("test"));
-
-        auto leafIter = newGrid->tree().beginLeaf();
-        EXPECT_EQ(3, int(leafIter->mReadPasses.size()));
-        EXPECT_EQ(0, leafIter->mReadPasses[0]);
-        EXPECT_EQ(1, leafIter->mReadPasses[1]);
-        EXPECT_EQ(2, leafIter->mReadPasses[2]);
-        ++leafIter;
-        EXPECT_EQ(3, int(leafIter->mReadPasses.size()));
-        EXPECT_EQ(0, leafIter->mReadPasses[0]);
-        EXPECT_EQ(1, leafIter->mReadPasses[1]);
-        EXPECT_EQ(2, leafIter->mReadPasses[2]);
-    }
-    {
-        // Verify that when using multi-pass and bbox clipping that each leaf node
-        // is still being read before being clipped
-        io::File file(filename);
-        file.open();
-        const auto newGrid = GridBase::grid<MultiPassGrid>(
-            file.readGrid("test", BBoxd(Vec3d(0), Vec3d(1))));
-        EXPECT_EQ(Index64(1), newGrid->tree().leafCount());
-
-        auto leafIter = newGrid->tree().beginLeaf();
-        EXPECT_EQ(3, int(leafIter->mReadPasses.size()));
-        EXPECT_EQ(0, leafIter->mReadPasses[0]);
-        EXPECT_EQ(1, leafIter->mReadPasses[1]);
-        EXPECT_EQ(2, leafIter->mReadPasses[2]);
-        ++leafIter;
-        EXPECT_TRUE(!leafIter); // second leaf node has now been clipped
-    }
-
-    // Clear the pass data.
-    writePasses.clear();
-
-    {
-        // Verify that passes are written to and read from a non-seekable stream
-        // in the correct order.
-        std::ostringstream ostr(std::ios_base::binary);
-        io::Stream(ostr).write(grids);
-
-        EXPECT_EQ(6, int(writePasses.size()));
-        EXPECT_EQ(0, writePasses[0]); // leaf 0
-        EXPECT_EQ(0, writePasses[1]); // leaf 1
-        EXPECT_EQ(1, writePasses[2]); // leaf 0
-        EXPECT_EQ(1, writePasses[3]); // leaf 1
-        EXPECT_EQ(2, writePasses[4]); // leaf 0
-        EXPECT_EQ(2, writePasses[5]); // leaf 1
-
-        std::istringstream is(ostr.str(), std::ios_base::binary);
-        io::Stream strm(is);
-        const auto streamedGrids = strm.getGrids();
-        EXPECT_EQ(1, int(streamedGrids->size()));
-
-        const auto newGrid = gridPtrCast<MultiPassGrid>(*streamedGrids->begin());
-        EXPECT_TRUE(bool(newGrid));
-        auto leafIter = newGrid->tree().beginLeaf();
-        EXPECT_EQ(3, int(leafIter->mReadPasses.size()));
-        EXPECT_EQ(0, leafIter->mReadPasses[0]);
-        EXPECT_EQ(1, leafIter->mReadPasses[1]);
-        EXPECT_EQ(2, leafIter->mReadPasses[2]);
-        ++leafIter;
-        EXPECT_EQ(3, int(leafIter->mReadPasses.size()));
-        EXPECT_EQ(0, leafIter->mReadPasses[0]);
-        EXPECT_EQ(1, leafIter->mReadPasses[1]);
-        EXPECT_EQ(2, leafIter->mReadPasses[2]);
-    }
-}
-
-
-////////////////////////////////////////
-
-
 TEST_F(TestFile, testHasGrid)
 {
     using namespace openvdb;
@@ -1967,23 +1997,6 @@ TEST_F(TestFile, testHasGrid)
     grids.push_back(grid);
     grids.push_back(grid2);
 
-    // Register grid and transform.
-    GridBase::clearRegistry();
-    IntGrid::registerGrid();
-    FloatGrid::registerGrid();
-    Metadata::clearRegistry();
-    StringMetadata::registerType();
-    Int32Metadata::registerType();
-    // register maps
-    math::MapRegistry::clear();
-    math::AffineMap::registerMap();
-    math::ScaleMap::registerMap();
-    math::UniformScaleMap::registerMap();
-    math::TranslationMap::registerMap();
-    math::ScaleTranslateMap::registerMap();
-    math::UniformScaleTranslateMap::registerMap();
-    math::NonlinearFrustumMap::registerMap();
-
     // Write the vdb out to a file.
     io::File vdbfile("something.vdb2");
     vdbfile.write(grids, meta);
@@ -1998,11 +2011,6 @@ TEST_F(TestFile, testHasGrid)
     EXPECT_TRUE(vdbfile2.hasGrid("temperature"));
     EXPECT_TRUE(!vdbfile2.hasGrid("Temperature"));
     EXPECT_TRUE(!vdbfile2.hasGrid("densitY"));
-
-    // Clear registries.
-    GridBase::clearRegistry();
-    Metadata::clearRegistry();
-    math::MapRegistry::clear();
 
     vdbfile2.close();
 
@@ -2048,9 +2056,6 @@ TEST_F(TestFile, testNameIterator)
     grid = createGrid(ftree);
     grid->setName("level_set");
     grids.push_back(grid);
-
-    // Register types.
-    openvdb::initialize();
 
     const char* filename = "testNameIterator.vdb2";
     SharedPtr<const char> scopedFile(filename, ::remove);
@@ -2099,9 +2104,6 @@ TEST_F(TestFile, testCompression)
 
     using IntGrid = openvdb::Int32Grid;
 
-    // Register types.
-    openvdb::initialize();
-
     // Create reference grids.
     IntGrid::Ptr intGrid = IntGrid::create(/*background=*/0);
     intGrid->fill(CoordBBox(Coord(0), Coord(49)), /*value=*/999, /*active=*/true);
@@ -2147,18 +2149,10 @@ TEST_F(TestFile, testCompression)
     // and verify that they can be read back successfully.
     // See io/Compression.h for the flag values.
 
-#ifdef OPENVDB_USE_BLOSC
-    #ifdef OPENVDB_USE_ZLIB
-        std::vector<uint32_t> validFlags{0x0,0x1,0x2,0x3,0x4,0x6};
-    #else
-        std::vector<uint32_t> validFlags{0x0,0x2,0x4,0x6};
-    #endif
+#ifdef OPENVDB_USE_ZLIB
+    std::vector<uint32_t> validFlags{0x0,0x1,0x2,0x3,0x4,0x6};
 #else
-    #ifdef OPENVDB_USE_ZLIB
-        std::vector<uint32_t> validFlags{0x0,0x1,0x2,0x3};
-    #else
-        std::vector<uint32_t> validFlags{0x0,0x2};
-    #endif
+    std::vector<uint32_t> validFlags{0x0,0x2,0x4,0x6};
 #endif
     for (uint32_t flags : validFlags) {
 
@@ -2311,9 +2305,6 @@ TEST_F(TestFile, testAsync)
 {
     using namespace openvdb;
 
-    // Register types.
-    openvdb::initialize();
-
     // Create a grid.
     FloatGrid::Ptr lsGrid = createLevelSet<FloatGrid>();
     unittest_util::makeSphere(/*dim=*/Coord(100), /*ctr=*/Vec3f(50, 50, 50), /*r=*/20.0,
@@ -2424,265 +2415,3 @@ TEST_F(TestFile, testAsync)
         }
     }
 }
-
-
-#ifdef OPENVDB_USE_BLOSC
-// This tests for a data corruption bug that existed in versions of Blosc prior to 1.5.0
-// (see https://github.com/Blosc/c-blosc/pull/63).
-TEST_F(TestFile, testBlosc)
-{
-    openvdb::initialize();
-
-    const unsigned char rawdata[] = {
-        0x93, 0xb0, 0x49, 0xaf, 0x62, 0xad, 0xe3, 0xaa, 0xe4, 0xa5, 0x43, 0x20, 0x24,
-        0x29, 0xc9, 0xaf, 0xee, 0xad, 0x0b, 0xac, 0x3d, 0xa8, 0x1f, 0x99, 0x53, 0x27,
-        0xb6, 0x2b, 0x16, 0xb0, 0x5f, 0xae, 0x89, 0xac, 0x51, 0xa9, 0xfc, 0xa1, 0xc9,
-        0x24, 0x59, 0x2a, 0x2f, 0x2d, 0xb4, 0xae, 0xeb, 0xac, 0x2f, 0xaa, 0xec, 0xa4,
-        0x53, 0x21, 0x31, 0x29, 0x8f, 0x2c, 0x8e, 0x2e, 0x31, 0xad, 0xd6, 0xaa, 0x6d,
-        0xa6, 0xad, 0x1b, 0x3e, 0x28, 0x0a, 0x2c, 0xfd, 0x2d, 0xf8, 0x2f, 0x45, 0xab,
-        0x81, 0xa7, 0x1f, 0x95, 0x02, 0x27, 0x3d, 0x2b, 0x85, 0x2d, 0x75, 0x2f, 0xb6,
-        0x30, 0x13, 0xa8, 0xb2, 0x9c, 0xf3, 0x25, 0x9c, 0x2a, 0x28, 0x2d, 0x0b, 0x2f,
-        0x7b, 0x30, 0x68, 0x9e, 0x51, 0x25, 0x31, 0x2a, 0xe6, 0x2c, 0xbc, 0x2e, 0x4e,
-        0x30, 0x5a, 0xb0, 0xe6, 0xae, 0x0e, 0xad, 0x59, 0xaa, 0x08, 0xa5, 0x89, 0x21,
-        0x59, 0x29, 0xb0, 0x2c, 0x57, 0xaf, 0x8c, 0xad, 0x6f, 0xab, 0x65, 0xa7, 0xd3,
-        0x12, 0xf5, 0x27, 0xeb, 0x2b, 0xf6, 0x2d, 0xee, 0xad, 0x27, 0xac, 0xab, 0xa8,
-        0xb1, 0x9f, 0xa2, 0x25, 0xaa, 0x2a, 0x4a, 0x2d, 0x47, 0x2f, 0x7b, 0xac, 0x6d,
-        0xa9, 0x45, 0xa3, 0x73, 0x23, 0x9d, 0x29, 0xb7, 0x2c, 0xa8, 0x2e, 0x51, 0x30,
-        0xf7, 0xa9, 0xec, 0xa4, 0x79, 0x20, 0xc5, 0x28, 0x3f, 0x2c, 0x24, 0x2e, 0x09,
-        0x30, 0xc8, 0xa5, 0xb1, 0x1c, 0x23, 0x28, 0xc3, 0x2b, 0xba, 0x2d, 0x9c, 0x2f,
-        0xc3, 0x30, 0x44, 0x18, 0x6e, 0x27, 0x3d, 0x2b, 0x6b, 0x2d, 0x40, 0x2f, 0x8f,
-        0x30, 0x02, 0x27, 0xed, 0x2a, 0x36, 0x2d, 0xfe, 0x2e, 0x68, 0x30, 0x66, 0xae,
-        0x9e, 0xac, 0x96, 0xa9, 0x7c, 0xa3, 0xa9, 0x23, 0xc5, 0x29, 0xd8, 0x2c, 0xd7,
-        0x2e, 0x0e, 0xad, 0x90, 0xaa, 0xe4, 0xa5, 0xf8, 0x1d, 0x82, 0x28, 0x2b, 0x2c,
-        0x1e, 0x2e, 0x0c, 0x30, 0x53, 0xab, 0x9c, 0xa7, 0xd4, 0x96, 0xe7, 0x26, 0x30,
-        0x2b, 0x7f, 0x2d, 0x6e, 0x2f, 0xb3, 0x30, 0x74, 0xa8, 0xb1, 0x9f, 0x36, 0x25,
-        0x3e, 0x2a, 0xfa, 0x2c, 0xdd, 0x2e, 0x65, 0x30, 0xfc, 0xa1, 0xe0, 0x23, 0x82,
-        0x29, 0x8f, 0x2c, 0x66, 0x2e, 0x23, 0x30, 0x2d, 0x22, 0xfb, 0x28, 0x3f, 0x2c,
-        0x0a, 0x2e, 0xde, 0x2f, 0xaa, 0x28, 0x0a, 0x2c, 0xc8, 0x2d, 0x8f, 0x2f, 0xb0,
-        0x30, 0xde, 0x2b, 0xa0, 0x2d, 0x5a, 0x2f, 0x8f, 0x30, 0x12, 0xac, 0x9d, 0xa8,
-        0x0f, 0xa0, 0x51, 0x25, 0x66, 0x2a, 0x1b, 0x2d, 0x0b, 0x2f, 0x82, 0x30, 0x7b,
-        0xa9, 0xea, 0xa3, 0x63, 0x22, 0x3f, 0x29, 0x7b, 0x2c, 0x60, 0x2e, 0x26, 0x30,
-        0x76, 0xa5, 0xf8, 0x1d, 0x4c, 0x28, 0xeb, 0x2b, 0xce, 0x2d, 0xb0, 0x2f, 0xd3,
-        0x12, 0x1d, 0x27, 0x15, 0x2b, 0x57, 0x2d, 0x2c, 0x2f, 0x85, 0x30, 0x0e, 0x26,
-        0x74, 0x2a, 0xfa, 0x2c, 0xc3, 0x2e, 0x4a, 0x30, 0x08, 0x2a, 0xb7, 0x2c, 0x74,
-        0x2e, 0x1d, 0x30, 0x8f, 0x2c, 0x3f, 0x2e, 0xf8, 0x2f, 0x24, 0x2e, 0xd0, 0x2f,
-        0xc3, 0x30, 0xdb, 0xa6, 0xd3, 0x0e, 0x38, 0x27, 0x3d, 0x2b, 0x78, 0x2d, 0x5a,
-        0x2f, 0xa3, 0x30, 0x68, 0x9e, 0x51, 0x25, 0x31, 0x2a, 0xe6, 0x2c, 0xbc, 0x2e,
-        0x4e, 0x30, 0xa9, 0x23, 0x59, 0x29, 0x6e, 0x2c, 0x38, 0x2e, 0x06, 0x30, 0xb8,
-        0x28, 0x10, 0x2c, 0xce, 0x2d, 0x95, 0x2f, 0xb3, 0x30, 0x9b, 0x2b, 0x7f, 0x2d,
-        0x39, 0x2f, 0x7f, 0x30, 0x4a, 0x2d, 0xf8, 0x2e, 0x58, 0x30, 0xd0, 0x2e, 0x3d,
-        0x30, 0x30, 0x30, 0x53, 0x21, 0xc5, 0x28, 0x24, 0x2c, 0xef, 0x2d, 0xc3, 0x2f,
-        0xda, 0x27, 0x58, 0x2b, 0x6b, 0x2d, 0x33, 0x2f, 0x82, 0x30, 0x9c, 0x2a, 0x00,
-        0x2d, 0xbc, 0x2e, 0x41, 0x30, 0xb0, 0x2c, 0x60, 0x2e, 0x0c, 0x30, 0x1e, 0x2e,
-        0xca, 0x2f, 0xc0, 0x30, 0x95, 0x2f, 0x9f, 0x30, 0x8c, 0x30, 0x23, 0x2a, 0xc4,
-        0x2c, 0x81, 0x2e, 0x23, 0x30, 0x5a, 0x2c, 0x0a, 0x2e, 0xc3, 0x2f, 0xc3, 0x30,
-        0xad, 0x2d, 0x5a, 0x2f, 0x88, 0x30, 0x0b, 0x2f, 0x5b, 0x30, 0x3a, 0x30, 0x7f,
-        0x2d, 0x2c, 0x2f, 0x72, 0x30, 0xc3, 0x2e, 0x37, 0x30, 0x09, 0x30, 0xb6, 0x30
-    };
-
-    const char* indata = reinterpret_cast<const char*>(rawdata);
-    size_t inbytes = sizeof(rawdata);
-
-    const int
-        compbufbytes = int(inbytes + BLOSC_MAX_OVERHEAD),
-        decompbufbytes = int(inbytes + BLOSC_MAX_OVERHEAD);
-
-    std::unique_ptr<char[]>
-        compresseddata(new char[compbufbytes]),
-        outdata(new char[decompbufbytes]);
-
-    for (int compcode = 0; compcode <= BLOSC_ZLIB; ++compcode) {
-        char* compname = nullptr;
-#if BLOSC_VERSION_MAJOR > 1 || (BLOSC_VERSION_MAJOR == 1 && BLOSC_VERSION_MINOR >= 15)
-        if (0 > blosc_compcode_to_compname(compcode, const_cast<const char**>(&compname)))
-#else
-        if (0 > blosc_compcode_to_compname(compcode, &compname))
-#endif
-            continue;
-        /// @todo This changes the compressor setting globally.
-        if (blosc_set_compressor(compname) < 0) continue;
-
-        for (int typesize = 1; typesize <= 4; ++typesize) {
-
-            // Compress the data.
-            ::memset(compresseddata.get(), 0, compbufbytes);
-            int compressedbytes = blosc_compress(
-                /*clevel=*/9,
-                /*doshuffle=*/true,
-                typesize,
-                /*srcsize=*/inbytes,
-                /*src=*/indata,
-                /*dest=*/compresseddata.get(),
-                /*destsize=*/compbufbytes);
-
-            EXPECT_TRUE(compressedbytes > 0);
-
-            // Decompress the data.
-            ::memset(outdata.get(), 0, decompbufbytes);
-            int outbytes = blosc_decompress(
-                compresseddata.get(), outdata.get(), decompbufbytes);
-
-            EXPECT_TRUE(outbytes > 0);
-            EXPECT_EQ(int(inbytes), outbytes);
-
-            // Compare original and decompressed data.
-            int diff = 0;
-            for (size_t i = 0; i < inbytes; ++i) {
-                if (outdata[i] != indata[i]) ++diff;
-            }
-            if (diff > 0) {
-                if (diff != 0) {
-                    FAIL() << "Your version of the Blosc library is most likely"
-                    " out of date; please install the latest version.  "
-                    "(Earlier versions have a bug that can cause data corruption.)";
-                }
-                return;
-            }
-        }
-    }
-}
-#endif
-
-
-void
-TestFile::testDelayedLoadMetadata()
-{
-    openvdb::initialize();
-
-    using namespace openvdb;
-
-    io::File file("something.vdb2");
-
-    // Create a level set grid.
-    auto lsGrid = createLevelSet<FloatGrid>();
-    lsGrid->setName("sphere");
-    unittest_util::makeSphere(/*dim=*/Coord(100), /*ctr=*/Vec3f(50, 50, 50), /*r=*/20.0,
-        *lsGrid, unittest_util::SPHERE_SPARSE_NARROW_BAND);
-
-    // Write the VDB to a string stream.
-    std::ostringstream ostr(std::ios_base::binary);
-
-    // Create the grid descriptor out of this grid.
-    io::GridDescriptor gd(Name("sphere"), lsGrid->type());
-
-    // Write out the grid.
-    file.writeGrid(gd, lsGrid, ostr, /*seekable=*/true);
-
-    // Duplicate VDB string stream.
-    std::ostringstream ostr2(std::ios_base::binary);
-
-    { // Read back in, clip and write out again to verify metadata is rebuilt.
-        std::istringstream istr(ostr.str(), std::ios_base::binary);
-        io::setVersion(istr, file.libraryVersion(), file.fileVersion());
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-
-        const BBoxd clipBbox(Vec3d(-10.0,-10.0,-10.0), Vec3d(10.0,10.0,10.0));
-        io::Archive::readGrid(grid, gd2, istr, clipBbox);
-
-        // Verify clipping is working as expected.
-        EXPECT_TRUE(grid->baseTreePtr()->leafCount() < lsGrid->tree().leafCount());
-
-        file.writeGrid(gd, grid, ostr2, /*seekable=*/true);
-    }
-
-    // Since the input is only a fragment of a VDB file (in particular,
-    // it doesn't have a header), set the file format version number explicitly.
-    // On read, the delayed load metadata for OpenVDB library versions less than 6.1
-    // should be removed to ensure correctness as it possible for the metadata to
-    // have been treated as unknown and blindly copied over when read and re-written
-    // using this library version resulting in out-of-sync metadata.
-
-    // By default, DelayedLoadMetadata is dropped from the grid during read so
-    // as not to be exposed to the user.
-
-    { // read using current library version
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, file.libraryVersion(), file.fileVersion());
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(!((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    // To test the version mechanism, a stream metadata object is created with
-    // a non-zero test value and set on the input stream. This disables the
-    // behaviour where the DelayedLoadMetadata is dropped from the grid.
-
-    io::StreamMetadata::Ptr streamMetadata(new io::StreamMetadata);
-    streamMetadata->__setTest(uint32_t(1));
-
-    { // read using current library version
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, file.libraryVersion(), file.fileVersion());
-        io::setStreamMetadataPtr(istr, streamMetadata, /*transfer=*/false);
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    { // read using library version of 5.0
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, VersionId(5,0), file.fileVersion());
-        io::setStreamMetadataPtr(istr, streamMetadata, /*transfer=*/false);
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(!((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    { // read using library version of 4.9
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, VersionId(4,9), file.fileVersion());
-        io::setStreamMetadataPtr(istr, streamMetadata, /*transfer=*/false);
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(!((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    { // read using library version of 6.1
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, VersionId(6,1), file.fileVersion());
-        io::setStreamMetadataPtr(istr, streamMetadata, /*transfer=*/false);
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(!((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    { // read using library version of 6.2
-        std::istringstream istr(ostr2.str(), std::ios_base::binary);
-        io::setVersion(istr, VersionId(6,2), file.fileVersion());
-        io::setStreamMetadataPtr(istr, streamMetadata, /*transfer=*/false);
-
-        io::GridDescriptor gd2;
-        GridBase::Ptr grid = gd2.read(istr);
-        gd2.seekToGrid(istr);
-        io::Archive::readGrid(grid, gd2, istr);
-
-        EXPECT_TRUE(((*grid)[GridBase::META_FILE_DELAYED_LOAD]));
-    }
-
-    remove("something.vdb2");
-}
-TEST_F(TestFile, testDelayedLoadMetadata) { testDelayedLoadMetadata(); }
-

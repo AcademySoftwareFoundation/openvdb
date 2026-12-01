@@ -31,139 +31,17 @@
 #include <utility> // std::pair, std::make_pair
 #include <vector>
 
+// This header is only needed when PointData I/O methods are present (ie ABI<14)
+// otherwise, this header is included in the PointDataCodec instead.
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+#include <openvdb/points/PointDataIO.h> // io::readCompressedValues(), io::writeCompressedValues(), io::writeCompressedValuesSize()
+#endif
+
 class TestPointDataLeaf;
 
 namespace openvdb {
 OPENVDB_USE_VERSION_NAMESPACE
 namespace OPENVDB_VERSION_NAME {
-
-namespace io
-{
-
-/// @brief openvdb::io::readCompressedValues specialized on PointDataIndex32 arrays to
-/// ignore the value mask, use a larger block size and use 16-bit size instead of 64-bit
-template<>
-inline void
-readCompressedValues(   std::istream& is, PointDataIndex32* destBuf, Index destCount,
-                        const util::NodeMask<3>& /*valueMask*/, bool /*fromHalf*/)
-{
-    using compression::bloscDecompress;
-
-    const bool seek = destBuf == nullptr;
-
-    const size_t destBytes = destCount*sizeof(PointDataIndex32);
-    const size_t maximumBytes = std::numeric_limits<uint16_t>::max();
-    if (destBytes >= maximumBytes) {
-        OPENVDB_THROW(openvdb::IoError, "Cannot read more than " <<
-                                maximumBytes << " bytes in voxel values.")
-    }
-
-    uint16_t bytes16;
-
-    const io::StreamMetadata::Ptr meta = io::getStreamMetadataPtr(is);
-
-    if (seek && meta) {
-        // buffer size temporarily stored in the StreamMetadata pass
-        // to avoid having to perform an expensive disk read for 2-bytes
-        bytes16 = static_cast<uint16_t>(meta->pass());
-        // seek over size of the compressed buffer
-        is.seekg(sizeof(uint16_t), std::ios_base::cur);
-    }
-    else {
-        // otherwise read from disk
-        is.read(reinterpret_cast<char*>(&bytes16), sizeof(uint16_t));
-    }
-
-    if (bytes16 == std::numeric_limits<uint16_t>::max()) {
-        // read or seek uncompressed data
-        if (seek) {
-            is.seekg(destBytes, std::ios_base::cur);
-        }
-        else {
-            is.read(reinterpret_cast<char*>(destBuf), destBytes);
-        }
-    }
-    else {
-        // read or seek uncompressed data
-        if (seek) {
-            is.seekg(int(bytes16), std::ios_base::cur);
-        }
-        else {
-            // decompress into the destination buffer
-            std::unique_ptr<char[]> bloscBuffer(new char[int(bytes16)]);
-            is.read(bloscBuffer.get(), bytes16);
-            std::unique_ptr<char[]> buffer = bloscDecompress(   bloscBuffer.get(),
-                                                                destBytes,
-                                                                /*resize=*/false);
-            std::memcpy(destBuf, buffer.get(), destBytes);
-        }
-    }
-}
-
-/// @brief openvdb::io::writeCompressedValues specialized on PointDataIndex32 arrays to
-/// ignore the value mask, use a larger block size and use 16-bit size instead of 64-bit
-template<>
-inline void
-writeCompressedValues(  std::ostream& os, const PointDataIndex32* srcBuf, Index srcCount,
-                        const util::NodeMask<3>& /*valueMask*/,
-                        const util::NodeMask<3>& /*childMask*/, bool /*toHalf*/)
-{
-    using compression::bloscCompress;
-
-    const size_t srcBytes = srcCount*sizeof(PointDataIndex32);
-    const size_t maximumBytes = std::numeric_limits<uint16_t>::max();
-    if (srcBytes >= maximumBytes) {
-        OPENVDB_THROW(openvdb::IoError, "Cannot write more than " <<
-                                maximumBytes << " bytes in voxel values.")
-    }
-
-    const char* charBuffer = reinterpret_cast<const char*>(srcBuf);
-
-    size_t compressedBytes;
-    std::unique_ptr<char[]> buffer = bloscCompress( charBuffer, srcBytes,
-                                                    compressedBytes, /*resize=*/false);
-
-    if (compressedBytes > 0) {
-        auto bytes16 = static_cast<uint16_t>(compressedBytes); // clamp to 16-bit unsigned integer
-        os.write(reinterpret_cast<const char*>(&bytes16), sizeof(uint16_t));
-        os.write(reinterpret_cast<const char*>(buffer.get()), compressedBytes);
-    }
-    else {
-        auto bytes16 = static_cast<uint16_t>(maximumBytes); // max value indicates uncompressed
-        os.write(reinterpret_cast<const char*>(&bytes16), sizeof(uint16_t));
-        os.write(reinterpret_cast<const char*>(srcBuf), srcBytes);
-    }
-}
-
-template <typename T>
-inline void
-writeCompressedValuesSize(std::ostream& os, const T* srcBuf, Index srcCount)
-{
-    using compression::bloscCompressedSize;
-
-    const size_t srcBytes = srcCount*sizeof(T);
-    const size_t maximumBytes = std::numeric_limits<uint16_t>::max();
-    if (srcBytes >= maximumBytes) {
-        OPENVDB_THROW(openvdb::IoError, "Cannot write more than " <<
-                                maximumBytes << " bytes in voxel values.")
-    }
-
-    const char* charBuffer = reinterpret_cast<const char*>(srcBuf);
-
-    // calculate voxel buffer size after compression
-    size_t compressedBytes = bloscCompressedSize(charBuffer, srcBytes);
-
-    if (compressedBytes > 0) {
-        auto bytes16 = static_cast<uint16_t>(compressedBytes); // clamp to 16-bit unsigned integer
-        os.write(reinterpret_cast<const char*>(&bytes16), sizeof(uint16_t));
-    }
-    else {
-        auto bytes16 = static_cast<uint16_t>(maximumBytes); // max value indicates uncompressed
-        os.write(reinterpret_cast<const char*>(&bytes16), sizeof(uint16_t));
-    }
-}
-
-} // namespace io
 
 
 // forward declaration
@@ -208,36 +86,13 @@ inline AttributeSet::Descriptor::Ptr
 makeDescriptorUnique(PointDataTreeT& tree);
 
 
-/// @brief  Toggle the streaming mode on all attributes in the tree to collapse the attributes
-///         after deconstructing a bound AttributeHandle to each array. This results in better
-///         memory efficiency when the data is streamed into another data structure
-///         (typically for rendering).
-///
-/// @param  tree the PointDataTree.
-/// @param  on @c true to enable streaming
-///
-/// @note   Multiple threads cannot safely access the same AttributeArray when using streaming.
-template <typename PointDataTreeT>
-inline void
-setStreamingMode(PointDataTreeT& tree, bool on = true);
-
-
-/// @brief  Sequentially pre-fetch all delayed-load voxel and attribute data from disk in order
-///         to accelerate subsequent random access.
-///
-/// @param  tree                the PointDataTree.
-/// @param  position            if enabled, prefetch the position attribute (default is on)
-/// @param  otherAttributes     if enabled, prefetch all other attributes (default is on)
-template <typename PointDataTreeT>
-inline void
-prefetch(PointDataTreeT& tree, bool position = true, bool otherAttributes = true);
 
 
 ////////////////////////////////////////
 
 
 template <typename T, Index Log2Dim>
-class PointDataLeafNode : public tree::LeafNode<T, Log2Dim>, io::MultiPass {
+class PointDataLeafNode : public tree::LeafNode<T, Log2Dim>, io::PointDataGridMultiPass {
 
 public:
     using LeafNodeType  = PointDataLeafNode<T, Log2Dim>;
@@ -493,6 +348,7 @@ public:
 
     // I/O methods
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
     void readTopology(std::istream& is, bool fromHalf = false);
     void writeTopology(std::ostream& os, bool toHalf = false) const;
 
@@ -502,9 +358,11 @@ public:
     void readBuffers(std::istream& is, const CoordBBox&, bool fromHalf = false);
     void writeBuffers(std::ostream& os, bool toHalf = false) const;
 
+    OPENVDB_DEPRECATED_MESSAGE("Use memUsage() instead. This method is deprecated and will be removed. Delayed loading is no longer supported.")
+    Index64 memUsageIfLoaded() const { return memUsage(); }
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
     Index64 memUsage() const;
-    Index64 memUsageIfLoaded() const;
 
     void evalActiveBoundingBox(CoordBBox& bbox, bool visitVoxels = true) const;
 
@@ -1116,6 +974,39 @@ PointDataLeafNode<T, Log2Dim>::setOffsetOnly(Index offset, const ValueType& val)
     this->buffer().setValue(offset, val);
 }
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+
+namespace internal {
+
+/// Throws an IoError if a voxel offset could index past the end of an attribute array
+/// or if an array was not read. Offsets and array sizes are separate values in the file.
+template <typename LeafT>
+inline void validateReadOffsets(const LeafT& leaf)
+{
+    // offsets may be 64-bit, so compare them without narrowing
+    const Index64 lastOffset(leaf.getValue(LeafT::SIZE-1));
+    for (Index index = 0; index < LeafT::SIZE; ++index) {
+        if (Index64(leaf.getValue(index)) > lastOffset) {
+            OPENVDB_THROW(IoError, "PointDataGrid voxel offset " << Index64(leaf.getValue(index))
+                << " exceeds the last voxel offset " << lastOffset << ".");
+        }
+    }
+
+    const AttributeSet& attributeSet = leaf.attributeSet();
+    for (size_t attributeIndex = 0; attributeIndex < attributeSet.size(); ++attributeIndex) {
+        const AttributeArray* array = attributeSet.getConst(attributeIndex);
+        if (array->flags() & AttributeArray::PARTIALREAD) {
+            OPENVDB_THROW(IoError, "PointDataGrid attribute array was not read.");
+        }
+        if (lastOffset > array->size()) {
+            OPENVDB_THROW(IoError, "PointDataGrid voxel offset " << lastOffset
+                << " exceeds attribute array size " << array->size() << ".");
+        }
+    }
+}
+
+} // namespace internal
+
 template<typename T, Index Log2Dim>
 inline void
 PointDataLeafNode<T, Log2Dim>::readTopology(std::istream& is, bool fromHalf)
@@ -1229,7 +1120,8 @@ PointDataLeafNode<T, Log2Dim>::readBuffers(std::istream& is, const CoordBBox& /*
     const Index pass(static_cast<uint16_t>(meta->pass()));
     const Index maximumPass(static_cast<uint16_t>(meta->pass() >> 16));
 
-    const Index attributes = (maximumPass - 4) / 2;
+    // the pass count comes from the file, so guard against unsigned underflow
+    const Index attributes = maximumPass >= 4 ? (maximumPass - 4) / 2 : 0;
 
     if (pass == 0) {
         // pass 0 - voxel data sizes
@@ -1272,6 +1164,11 @@ PointDataLeafNode<T, Log2Dim>::readBuffers(std::istream& is, const CoordBBox& /*
             }
         }
         mAttributeSet->readMetadata(is);
+        // arrays beyond the pass count would never be read
+        if (mAttributeSet->size() > attributes) {
+            OPENVDB_THROW(IoError, "PointDataGrid declares " << mAttributeSet->size()
+                << " attributes, but only " << attributes << " can be read.");
+        }
     }
     else if (pass < (attributes + 2)) {
         // pass 2...n+2 - attribute uniform values
@@ -1322,6 +1219,11 @@ PointDataLeafNode<T, Log2Dim>::readBuffers(std::istream& is, const CoordBBox& /*
         // pass 2n+3 - cleanup last paged stream
         const Index attributeIndex = pass - attributes - 4;
         Local::destroyPagedStream(meta->auxData(), attributeIndex);
+    }
+
+    // all data for this leaf has been read after the last pass of the grid
+    if (pass + 1 == maximumPass) {
+        internal::validateReadOffsets(*this);
     }
 }
 
@@ -1515,18 +1417,13 @@ PointDataLeafNode<T, Log2Dim>::writeBuffers(std::ostream& os, bool toHalf) const
     }
 }
 
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
+
 template<typename T, Index Log2Dim>
 inline Index64
 PointDataLeafNode<T, Log2Dim>::memUsage() const
 {
     return BaseLeaf::memUsage() + mAttributeSet->memUsage();
-}
-
-template<typename T, Index Log2Dim>
-inline Index64
-PointDataLeafNode<T, Log2Dim>::memUsageIfLoaded() const
-{
-    return BaseLeaf::memUsageIfLoaded() + mAttributeSet->memUsageIfLoaded();
 }
 
 template<typename T, Index Log2Dim>
@@ -1595,63 +1492,6 @@ makeDescriptorUnique(PointDataTreeT& tree)
     }
 
     return newDescriptor;
-}
-
-
-template <typename PointDataTreeT>
-inline void
-setStreamingMode(PointDataTreeT& tree, bool on)
-{
-    auto leafIter = tree.beginLeaf();
-    for (; leafIter; ++leafIter) {
-        for (size_t i = 0; i < leafIter->attributeSet().size(); i++) {
-            leafIter->attributeArray(i).setStreaming(on);
-        }
-    }
-}
-
-
-template <typename PointDataTreeT>
-inline void
-prefetch(PointDataTreeT& tree, bool position, bool otherAttributes)
-{
-    // NOTE: the following is intentionally not multi-threaded, as the I/O
-    // is faster if done in the order in which it is stored in the file
-
-    auto leaf = tree.cbeginLeaf();
-    if (!leaf)  return;
-
-    const auto& attributeSet = leaf->attributeSet();
-
-    // pre-fetch leaf data
-
-    for ( ; leaf; ++leaf) {
-        leaf->buffer().data();
-    }
-
-    // pre-fetch position attribute data (position will typically have index 0)
-
-    size_t positionIndex = attributeSet.find("P");
-
-    if (position && positionIndex != AttributeSet::INVALID_POS) {
-        for (leaf = tree.cbeginLeaf(); leaf; ++leaf) {
-            OPENVDB_ASSERT(leaf->hasAttribute(positionIndex));
-            leaf->constAttributeArray(positionIndex).loadData();
-        }
-    }
-
-    // pre-fetch other attribute data
-
-    if (otherAttributes) {
-        const size_t attributes = attributeSet.size();
-        for (size_t attributeIndex = 0; attributeIndex < attributes; attributeIndex++) {
-            if (attributeIndex == positionIndex)     continue;
-            for (leaf = tree.cbeginLeaf(); leaf; ++leaf) {
-                OPENVDB_ASSERT(leaf->hasAttribute(attributeIndex));
-                leaf->constAttributeArray(attributeIndex).loadData();
-            }
-        }
-    }
 }
 
 

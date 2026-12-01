@@ -22,8 +22,7 @@ namespace cuda {
 ///       Resource concept (as in CCCL's cuda::mr): the instance methods
 ///       provide both the stream-ordered allocate_async / deallocate_async
 ///       and the synchronous allocate / deallocate. The type is stateless,
-///       so a default-constructed instance adds no overhead. The static
-///       allocateAsync / deallocateAsync methods are deprecated.
+///       so a default-constructed instance adds no overhead.
 class DeviceResource
 {
 public:
@@ -67,15 +66,11 @@ public:
         this->deallocate_async(p, bytes, alignment, cudaStream_t(0));
     }
 
-    [[deprecated("use the instance method allocate_async")]]
-    static void* allocateAsync(size_t bytes, size_t alignment, cudaStream_t stream) {
-        return DeviceResource().allocate_async(bytes, alignment, stream);
-    }
-
-    [[deprecated("use the instance method deallocate_async")]]
-    static void deallocateAsync(void *p, size_t bytes, size_t alignment, cudaStream_t stream) {
-        DeviceResource().deallocate_async(p, bytes, alignment, stream);
-    }
+    /// @brief Stateless: memory allocated through one instance may be
+    ///        deallocated through any other, so every two instances compare
+    ///        equal (the equality cuda::mr's resource concepts require).
+    friend bool operator==(const DeviceResource&, const DeviceResource&) { return true; }
+    friend bool operator!=(const DeviceResource&, const DeviceResource&) { return false; }
 };
 
 /// @brief Returns a program-lifetime, address-stable reference to a default
@@ -170,6 +165,21 @@ struct is_resource<R, std::void_t<
     decltype(std::declval<R&>().deallocate(std::declval<void*>(), size_t{0}, size_t{0}))>>
     : std::true_type {};
 
+/// @brief Detection trait: @c is_equality_comparable_resource<R>::value is
+///        true iff @c R models a resource concept and provides operator==:
+///        two resources compare equal when memory allocated through one may
+///        be deallocated through the other. cuda::Buffer and
+///        cuda::ResourceRef static_assert it, as cuda::mr's resource concepts
+///        require it.
+template <class R, class = void>
+struct is_equality_comparable_resource : std::false_type {};
+
+template <class R>
+struct is_equality_comparable_resource<R, std::void_t<
+    std::enable_if_t<is_resource<R>::value || is_async_resource<R>::value>,
+    decltype(bool(std::declval<const R&>() == std::declval<const R&>()))>>
+    : std::true_type {};
+
 /// @brief CRTP base supplying the synchronous half of the resource concept in
 ///        terms of the stream-ordered half, so a custom stream-ordered resource
 ///        only has to write allocate_async and deallocate_async.
@@ -188,6 +198,9 @@ struct is_resource<R, std::void_t<
 ///     static constexpr size_t DEFAULT_ALIGNMENT = 256;
 ///     void* allocate_async(size_t bytes, size_t alignment, cudaStream_t stream);
 ///     void  deallocate_async(void* p, size_t bytes, size_t alignment, cudaStream_t stream);
+///     // equality, as cuda::mr requires: stateless, so every instance is interchangeable
+///     friend bool operator==(const MyResource&, const MyResource&) { return true; }
+///     friend bool operator!=(const MyResource&, const MyResource&) { return false; }
 /// };
 /// @endcode
 template <class Derived>
@@ -242,6 +255,12 @@ public:
     /// @brief Frees @c p with cudaFree; the caller guarantees that device work
     ///        touching the memory has completed.
     void deallocate(void* p, size_t, size_t) { cudaCheck(cudaFree(p)); }
+
+    /// @brief Stateless: memory allocated through one instance may be
+    ///        deallocated through any other, so every two instances compare
+    ///        equal (the equality cuda::mr's resource concepts require).
+    friend bool operator==(const MallocResource&, const MallocResource&) { return true; }
+    friend bool operator!=(const MallocResource&, const MallocResource&) { return false; }
 };// MallocResource
 
 /// @brief Wrapper presenting a synchronous resource as a stream-ordered one,
@@ -292,6 +311,13 @@ struct AsyncFromSync
     /// @brief Synchronous pair, forwarding to the wrapped resource.
     void* allocate(size_t bytes, size_t alignment) { return resource.allocate(bytes, alignment); }
     void  deallocate(void* p, size_t bytes, size_t alignment) { resource.deallocate(p, bytes, alignment); }
+
+    /// @brief Two adapters compare equal iff their wrapped resources do;
+    ///        present only when @c R itself is equality-comparable.
+    template<class S = R, std::enable_if_t<is_equality_comparable_resource<S>::value, int> = 0>
+    friend bool operator==(const AsyncFromSync& lhs, const AsyncFromSync& rhs) { return lhs.resource == rhs.resource; }
+    template<class S = R, std::enable_if_t<is_equality_comparable_resource<S>::value, int> = 0>
+    friend bool operator!=(const AsyncFromSync& lhs, const AsyncFromSync& rhs) { return !(lhs.resource == rhs.resource); }
 };// AsyncFromSync<R>
 
 /// @brief Non-owning reference to a memory resource that is itself a resource:
@@ -312,6 +338,10 @@ struct ResourceRef
 {
     static_assert(is_async_resource<R>::value || is_resource<R>::value,
                   "ResourceRef requires R to model the AsyncResource or the Resource concept");
+    static_assert(is_equality_comparable_resource<R>::value,
+                  "a memory resource needs operator==: add friend bool operator==(const R&, const R&), true when memory "
+                  "allocated through one may be deallocated through the other (always, for a stateless resource), "
+                  "and operator!= for cuda::mr under C++17");
 
     static constexpr size_t DEFAULT_ALIGNMENT = R::DEFAULT_ALIGNMENT;
 
@@ -342,17 +372,31 @@ struct ResourceRef
     void* allocate(size_t bytes, size_t alignment) { return mResource->allocate(bytes, alignment); }
     void  deallocate(void* p, size_t bytes, size_t alignment) { mResource->deallocate(p, bytes, alignment); }
 
-    /// @brief Two refs compare equal iff they reference the same resource, i.e.
-    ///        memory allocated through one may be deallocated through the other.
-    friend bool operator==(ResourceRef lhs, ResourceRef rhs) { return lhs.mResource == rhs.mResource; }
-    friend bool operator!=(ResourceRef lhs, ResourceRef rhs) { return lhs.mResource != rhs.mResource; }
+    /// @brief Two refs compare equal iff memory allocated through one may be
+    ///        deallocated through the other: they reference the same resource,
+    ///        or resources that compare equal, as cuda::mr::resource_ref does.
+    friend bool operator==(ResourceRef lhs, ResourceRef rhs)
+    {
+        return lhs.mResource == rhs.mResource || *lhs.mResource == *rhs.mResource;
+    }
+    friend bool operator!=(ResourceRef lhs, ResourceRef rhs) { return !(lhs == rhs); }
 
 private:
     R* mResource;
 };// ResourceRef<R>
 
+namespace detail {
+
+/// @brief Returns a ResourceRef to @c resource: the one spelling NanoVDB's
+///        own components use to borrow a caller's resource.
+template<class R>
+ResourceRef<R> borrowInternal(R& resource) { return ResourceRef<R>(resource); }
+
+}// namespace detail
+
 }
 
 } // namespace nanovdb::cuda
+
 
 #endif // end of NANOVDB_CUDA_DEVICERESOURCE_H_HAS_BEEN_INCLUDED

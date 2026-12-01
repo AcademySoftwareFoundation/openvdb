@@ -22,10 +22,10 @@
 #include <nanovdb/cuda/ManagedResource.h>
 #include <nanovdb/cuda/PinnedResource.h>
 #include <nanovdb/cuda/TempPool.h>
-#include <nanovdb/cuda/UnifiedBuffer.h>
 #include <nanovdb/tools/cuda/PointsToGrid.cuh>
 #include <nanovdb/util/cuda/Util.h>
 #include <algorithm>
+#include <cstddef> // for std::byte
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -424,36 +424,40 @@ public:
     ///        routing device-local allocations through the default instance of @c ResourceT on every device
     /// @param deviceMesh DeviceMesh on which to run/distribute the operation
     /// @param map Map to be used for the output grid
+    /// @throw std::invalid_argument if the map is singular or not finite
     DistributedPointsToGrid(const nanovdb::cuda::DeviceMesh& deviceMesh, const Map &map);
     /// @brief Constructor that also supplies the per-device memory resources
     /// @param deviceMesh DeviceMesh on which to run/distribute the operation
     /// @param map Map to be used for the output grid
     /// @param resources one non-null resource-instance pointer per device in the mesh,
     ///        indexed by device id; each instance allocates on its device and must outlive this class
-    /// @throw std::invalid_argument if the resource count differs from the mesh's device count
-    ///        or any entry is null
+    /// @throw std::invalid_argument if the map is singular or not finite, the resource count differs
+    ///        from the mesh's device count, or any entry is null
     DistributedPointsToGrid(const nanovdb::cuda::DeviceMesh& deviceMesh, const Map &map, const std::vector<ResourceT*>& resources);
     /// @brief Constructor that specifies the devices on which to execute and the scale and translation used to create the map for the output grid
     /// @param deviceMesh DeviceMesh on which to run/distribute the operation
     /// @param scale optional scale factor
     /// @param trans optional translation
+    /// @throw std::invalid_argument if @c scale is zero or not finite
     DistributedPointsToGrid(const nanovdb::cuda::DeviceMesh& deviceMesh, const double scale = 1.0, const Vec3d &trans = Vec3d(0.0));
     /// @brief Constructor that specifies the map as a scale and translation, and supplies the per-device
     ///        memory resources; see the map-taking overload for the contract on @c resources
+    /// @throw std::invalid_argument as for the map-taking overload with resources
     DistributedPointsToGrid(const nanovdb::cuda::DeviceMesh& deviceMesh, const double scale, const Vec3d &trans, const std::vector<ResourceT*>& resources);
 
     /// @brief Creates a handle to a grid with the specified build type from a list of points in index or world space
     /// @tparam BuildT Build type of the output grid, i.e NanoGrid<BuildT>
     /// @tparam PtrT Template type to a raw or fancy-pointer of point coordinates in world or index space.
     /// @tparam BufferT Template type of buffer used for memory allocation on the device. Must hold storage
-    ///         that every device in the mesh and the host can address, i.e. managed memory: the legacy
-    ///         UnifiedBuffer or a cuda::Buffer over a host- and device-accessible resource such as
+    ///         that every device in the mesh and the host can address, i.e. managed memory: a
+    ///         cuda::Buffer over a host- and device-accessible resource such as
     ///         cuda::Buffer<std::byte, cuda::ManagedResource>.
     /// @param points device pointer to an array of points or voxels
     /// @param pointCount number of input points or voxels
     /// @param buffer Optional buffer to guide the allocation
     /// @return returns a handle with a grid of type NanoGrid<BuildT> in unified memory
-    template <typename PtrT, typename BufferT = nanovdb::cuda::DualUnifiedBuffer>
+    /// @note An empty input (@c pointCount == 0) yields a valid empty grid, built on device 0.
+    template <typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ManagedResource>>
     GridHandle<BufferT> getHandle(const PtrT points,
                                   size_t pointCount,
                                   const BufferT &buffer = BufferT());
@@ -461,7 +465,7 @@ public:
     template <typename PtrT>
     void countNodes(const PtrT coords, size_t coordCount);
 
-    template <typename PtrT, typename BufferT = nanovdb::cuda::DualUnifiedBuffer>
+    template <typename PtrT, typename BufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ManagedResource>>
     BufferT getBuffer(const PtrT, size_t pointCount, const BufferT &buffer);
 
     template <typename PtrT>
@@ -558,6 +562,7 @@ DistributedPointsToGrid<BuildT, ResourceT>::DistributedPointsToGrid(const nanovd
 template <typename BuildT, typename ResourceT>
 void DistributedPointsToGrid<BuildT, ResourceT>::init(const Map &map)
 {
+    detail::checkMap(map, "DistributedPointsToGrid");
     mTempDevicePools.reserve(mDeviceMesh.deviceCount());
     for (const auto& [deviceId, stream] : mDeviceMesh) {
         mTempDevicePools.emplace_back(*mResources[deviceId]);
@@ -600,6 +605,14 @@ template<typename PtrT, typename BufferT>
 inline GridHandle<BufferT>
 DistributedPointsToGrid<BuildT, ResourceT>::getHandle(const PtrT points, size_t pointCount, const BufferT &pool)
 {
+    if (pointCount == 0) {// no points: an empty grid, which one device builds
+        const int deviceId = 0;
+        cudaCheck(cudaSetDevice(deviceId));
+        PointsToGrid<BuildT, ResourceT> converter(mData->map, mDeviceMesh[deviceId].stream, *mResources[deviceId]);
+        converter.setGridName(mGridName);
+        converter.setChecksum(mChecksum);
+        return converter.getHandle(points, 0, pool);
+    }
     this->countNodes(points, pointCount);
 
     auto buffer = this->getBuffer<PtrT, BufferT>(points, pointCount, pool);
@@ -815,7 +828,7 @@ void DistributedPointsToGrid<BuildT, ResourceT>::countNodes(const PtrT coords, s
             // Only this device's stream touches the offsets, so they come from the per-device
             // resource, stream-ordered, and are freed on the same stream at scope exit (the
             // synchronous cudaFree this replaces stalled the whole device mid-pipeline).
-            DeviceBufT<uint32_t> tileOffsetsBuf(stream, nanovdb::cuda::ResourceRef<ResourceT>(*mResources[deviceId]), numDeviceTiles + 1, nanovdb::cuda::noInit);
+            DeviceBufT<uint32_t> tileOffsetsBuf(stream, nanovdb::cuda::detail::borrowInternal(*mResources[deviceId]), numDeviceTiles + 1, nanovdb::cuda::noInit);
             uint32_t* d_tile_offsets = tileOffsetsBuf.data();
             cudaCheck(cudaMemsetAsync(d_tile_offsets, 0, sizeof(uint32_t), stream));
             CUB_LAUNCH(DeviceScan::InclusiveSum, mTempDevicePools[deviceId], stream, devicePointsPerTile, d_tile_offsets + 1, numDeviceTiles);
@@ -873,7 +886,7 @@ void DistributedPointsToGrid<BuildT, ResourceT>::countNodes(const PtrT coords, s
                 CUB_LAUNCH(DeviceRunLengthEncode::Encode, mTempDevicePools[deviceId], stream, deviceOutputKeys, deviceInputKeys, devicePointsPerVoxel, mVoxelCounts + deviceId, mStripeCounts[deviceId]);
                 cudaCheck(cudaEventRecord(voxelCountEvents[deviceId], stream));
 
-                CUB_LAUNCH(DeviceRunLengthEncode::Encode, mTempDevicePools[deviceId], stream, thrust::make_transform_iterator(deviceOutputKeys, ShiftRight<9>()), deviceInputKeys, devicePointsPerLeaf, deviceNodeCount(deviceId), mStripeCounts[deviceId]);
+                CUB_LAUNCH(DeviceRunLengthEncode::Encode, mTempDevicePools[deviceId], stream, ::cuda::make_transform_iterator(deviceOutputKeys, ShiftRight<9>()), deviceInputKeys, devicePointsPerLeaf, deviceNodeCount(deviceId), mStripeCounts[deviceId]);
                 cudaCheck(cudaEventRecord(leafCountEvents[deviceId], stream));
             } else {
                 cudaCheck(cudaMemsetAsync(mVoxelCounts + deviceId, 0, sizeof(uint32_t), stream));
@@ -908,7 +921,7 @@ void DistributedPointsToGrid<BuildT, ResourceT>::countNodes(const PtrT coords, s
         uint64_t* deviceOutputKeys = mData->d_keys + mStripeOffsets[deviceId];
 
         if (mStripeCounts[deviceId]) {
-            CUB_LAUNCH(DeviceSelect::Unique, mTempDevicePools[deviceId], stream, thrust::make_transform_iterator(deviceOutputKeys, ShiftRight<21>()), deviceInputKeys, deviceNodeCount(deviceId) + 1, mStripeCounts[deviceId]);
+            CUB_LAUNCH(DeviceSelect::Unique, mTempDevicePools[deviceId], stream, ::cuda::make_transform_iterator(deviceOutputKeys, ShiftRight<21>()), deviceInputKeys, deviceNodeCount(deviceId) + 1, mStripeCounts[deviceId]);
         } else {
             cudaCheck(cudaMemsetAsync(deviceNodeCount(deviceId) + 1, 0, sizeof(uint32_t), stream));
         }
@@ -955,6 +968,9 @@ template <typename BuildT, typename ResourceT>
 template <typename PtrT, typename BufferT>
 inline BufferT DistributedPointsToGrid<BuildT, ResourceT>::getBuffer(const PtrT, size_t pointCount, const BufferT &pool)
 {
+    static_assert(BufferHasHostSingle<BufferT>::value && BufferHasDeviceSingle<BufferT>::value,
+                  "DistributedPointsToGrid: every device in the mesh writes the grid, so BufferT must hold "
+                  "host- and device-accessible storage, e.g. cuda::Buffer<std::byte, cuda::ManagedResource>");
     auto sizeofPoint = [&]()->size_t{
         switch (mPointType){
         case PointType::PointID: return sizeof(uint32_t);
@@ -992,10 +1008,7 @@ inline BufferT DistributedPointsToGrid<BuildT, ResourceT>::getBuffer(const PtrT,
     mData->blind = mData->meta  + sizeof(GridBlindMetaData)*int( mPointType!=PointType::Disable ); // meta data ends and blind data begins
     mData->size  = mData->blind + pointCount*sizeofPoint();// end of buffer
 
-    // cudaCpuDeviceId keeps the legacy create(size, pool) behavior for the dual/managed
-    // family: pages start host-preferred and migrate to each writing device on first touch.
-    // Single-space buffers allocate through their resource and ignore the device argument.
-    auto buffer = nanovdb::cuda::detail::createDeviceStorage<BufferT>(mData->size, &pool, cudaCpuDeviceId, mDeviceMesh[0].stream);
+    auto buffer = nanovdb::cuda::detail::createDeviceStorage<BufferT>(mData->size, &pool, mDeviceMesh[0].stream);
     mData->d_bufferPtr = nanovdb::cuda::detail::deviceStorageData(buffer);
     if (!mData->d_bufferPtr)
         throw std::runtime_error("The grid buffer type produced no device-accessible memory");

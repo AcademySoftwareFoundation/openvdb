@@ -13,7 +13,6 @@
 #include <openvdb/io/Compression.h> // for truncateRealToHalf()
 #include <openvdb/math/Math.h> // for isZero(), isExactlyEqual(), etc.
 #include <openvdb/math/BBox.h>
-#include <openvdb/util/NodeMasks.h> // for backward compatibility only (see readTopology())
 #include <openvdb/util/Assert.h>
 #include <openvdb/version.h>
 #include <tbb/parallel_for.h>
@@ -496,8 +495,6 @@ public:
     Index64 offLeafVoxelCount() const;
     Index64 onTileCount() const;
     void nodeCount(std::vector<Index64> &vec) const;
-    OPENVDB_DEPRECATED_MESSAGE("Use input type std::vector<Index64> for nodeCount.")
-    void nodeCount(std::vector<Index32> &vec) const;
 
     bool isValueOn(const Coord& xyz) const;
 
@@ -575,6 +572,7 @@ public:
     void copyToDense(const CoordBBox& bbox, DenseT& dense) const;
 
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
     //
     // I/O
     //
@@ -584,6 +582,7 @@ public:
     void writeBuffers(std::ostream&, bool toHalf = false) const;
     void readBuffers(std::istream&, bool fromHalf = false);
     void readBuffers(std::istream&, const CoordBBox&, bool fromHalf = false);
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
 
     //
@@ -1178,7 +1177,11 @@ struct RootNodeCopyHelper<RootT, OtherRootT, /*Compatible=*/true>
 
         struct Local {
             /// @todo Consider using a value conversion functor passed as an argument instead.
-            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }
+            static inline ValueT convertValue(const OtherValueT& val) {
+                OPENVDB_NO_TYPE_CONVERSION_WARNING_BEGIN
+                return ValueT(val);
+                OPENVDB_NO_TYPE_CONVERSION_WARNING_END
+            }
         };
 
         self.mBackground = Local::convertValue(other.mBackground);
@@ -1695,24 +1698,6 @@ RootNode<ChildT>::nodeCount(std::vector<Index64> &vec) const
         if (isChild(i)) {
             ++sum;
             getChild(i).nodeCount(vec);
-        }
-    }
-    vec[LEVEL] = 1;// one root node
-    vec[ChildNodeType::LEVEL] = sum;
-}
-
-template<typename ChildT>
-inline void
-RootNode<ChildT>::nodeCount(std::vector<Index32> &vec) const
-{
-    OPENVDB_ASSERT(vec.size() > LEVEL);
-    Index32 sum = 0;
-    for (MapCIter i = mTable.begin(), e = mTable.end(); i != e; ++i) {
-        if (isChild(i)) {
-            ++sum;
-            OPENVDB_NO_DEPRECATION_WARNING_BEGIN
-            getChild(i).nodeCount(vec);
-            OPENVDB_NO_DEPRECATION_WARNING_END
         }
     }
     vec[LEVEL] = 1;// one root node
@@ -2343,6 +2328,8 @@ RootNode<ChildT>::copyToDense(const CoordBBox& bbox, DenseT& dense) const
 ////////////////////////////////////////
 
 
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+
 template<typename ChildT>
 inline bool
 RootNode<ChildT>::writeTopology(std::ostream& os, bool toHalf) const
@@ -2463,6 +2450,8 @@ RootNode<ChildT>::readBuffers(std::istream& is, const CoordBBox& clipBBox, bool 
     // Clip root-level tiles and prune children that were clipped.
     this->clip(clipBBox);
 }
+
+#endif // OPENVDB_ABI_VERSION_NUMBER < 14
 
 
 ////////////////////////////////////////

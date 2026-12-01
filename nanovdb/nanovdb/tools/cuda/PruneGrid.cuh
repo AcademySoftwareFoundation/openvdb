@@ -12,18 +12,23 @@
              to only include it in .cu files (or other .cuh files)
 */
 
-#ifndef NVIDIA_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
-#define NVIDIA_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
+#ifndef NANOVDB_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
+#define NANOVDB_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
 
 #include <cub/cub.cuh>
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/GridHandle.h>
+#include <nanovdb/cuda/Buffer.h>
 #include <nanovdb/tools/cuda/TopologyBuilder.cuh>
 #include <nanovdb/util/cuda/DeviceGridTraits.cuh>
 #include <nanovdb/util/cuda/Morphology.cuh>
 #include <nanovdb/util/cuda/Timer.h>
 #include <nanovdb/util/cuda/Util.h>
+#include <cstddef> // for std::byte
+#include <map>
+#include <stdexcept>
+#include <utility>
 
 
 namespace nanovdb {
@@ -63,11 +68,21 @@ public:
 
     /// @brief Creates a handle to the pruned grid
     /// @tparam BufferT Buffer type used for allocation of the grid handle
-    /// @param buffer optional buffer (currently ignored)
+    /// @param buffer prototype buffer whose resource allocates the output
     /// @return returns a handle with a grid of type NanoGrid<BuildT>
-    template<typename BufferT = nanovdb::cuda::DualDeviceBuffer>
+    template<typename BufferT = nanovdb::cuda::Buffer<std::byte>>
     GridHandle<BufferT>
     getHandle(const BufferT &buffer = BufferT());
+
+    /// @brief Resource form of getHandle: the grid allocates through this
+    ///        builder's resource, the one its scratch uses, on its stream.
+    /// @return a handle over cuda::Buffer<std::byte, ResourceRef<ResourceT>>,
+    ///         which borrows the resource: it must outlive the handle
+    GridHandle<nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ResourceRef<ResourceT>>> build()
+    {
+        using BufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::ResourceRef<ResourceT>>;
+        return this->getHandle(BufferT(mStream, mBuilder.ref(), 0, nanovdb::cuda::noInit));
+    }
 
 private:
     void pruneRoot();
@@ -98,8 +113,7 @@ GridHandle<BufferT>
 PruneGrid<BuildT, ResourceT>::getHandle(const BufferT &pool)
 {
     // Copy TreeData from GPU -> CPU
-    cudaStreamSynchronize(mStream);
-    mSrcTreeData = util::cuda::DeviceGridTraits<BuildT>::getTreeData(mDeviceSrcGrid);
+    mSrcTreeData = util::cuda::DeviceGridTraits<BuildT>::getTreeData(mDeviceSrcGrid, mStream);
 
     // Ensure that the input grid contains no tile values
     if (mSrcTreeData.mTileCount[2] || mSrcTreeData.mTileCount[1] || mSrcTreeData.mTileCount[0])
@@ -121,8 +135,6 @@ PruneGrid<BuildT, ResourceT>::getHandle(const BufferT &pool)
     // Enumerate tree nodes
     if (mVerbose==1) mTimer.restart("Count pruned tree nodes");
     mBuilder.countNodes(mStream);
-
-    cudaStreamSynchronize(mStream);
 
     // Allocate new device grid buffer for pruned result
     if (mVerbose==1) mTimer.restart("Allocating pruned grid buffer");
@@ -164,22 +176,10 @@ template<typename BuildT, typename ResourceT>
 void PruneGrid<BuildT, ResourceT>::pruneRoot()
 {
     // This method conservatively (and trivially) prunes the root tile table.
-    // For this simple approximation, it is assumed that all root tiles currently present will presist,
+    // For this simple approximation, it is assumed that all root tiles currently present will persist,
     // and they will be pruned at a later stage if deemed empty.
 
-    int device = 0;
-    cudaGetDevice(&device);
-
-    std::map<uint64_t, typename RootT::DataType::Tile> prunedTiles;
-
-    // This encoding scheme mirrors the one used in PointsToGrid; note that it is different from Tile::key
-    auto coordToKey = [](const Coord &ijk)->uint64_t{
-        // Note: int32_t has a range of -2^31 to 2^31 - 1 whereas uint32_t has a range of 0 to 2^32 - 1
-        static constexpr int64_t kOffset = 1 << 31;
-        return (uint64_t(uint32_t(int64_t(ijk[2]) + kOffset) >> 12)      ) | // z is the lower 21 bits
-            (uint64_t(uint32_t(int64_t(ijk[1]) + kOffset) >> 12) << 21) | // y is the middle 21 bits
-            (uint64_t(uint32_t(int64_t(ijk[0]) + kOffset) >> 12) << 42); //  x is the upper 21 bits
-    };// coordToKey lambda functor
+    topology::detail::ProcessedTileMap<RootT> tiles;
 
     if (mSrcTreeData.mVoxelCount) { // If the input grid is not empty
         // Make a host copy of the source topology RootNode
@@ -190,20 +190,13 @@ void PruneGrid<BuildT, ResourceT>::pruneRoot()
         auto srcRoot = static_cast<RootT*>(srcRootBuffer.data());
 
         // Add all root tiles, reordering if necessary
-        for (uint32_t t = 0; t < srcRoot->tileCount(); t++) {
-            auto tile = srcRoot->tile(t);
-            auto sortKey = coordToKey(tile->origin());
-            prunedTiles.emplace(sortKey, *tile);
-        }
+        for (uint32_t t = 0; t < srcRoot->tileCount(); t++)
+            topology::detail::insertProcessedTile<RootT>(tiles, srcRoot->tile(t)->origin());
     }
 
     // Package the duplicated root topology into a RootNode plus Tile list; upload to the GPU
-    uint64_t rootSize = RootT::memUsage(prunedTiles.size());
-    auto prunedRootPtr = mBuilder.allocateProcessedRoot(rootSize);
-    prunedRootPtr->mTableSize = prunedTiles.size();
-    uint32_t t = 0;
-    for (const auto& [key, tile] : prunedTiles)
-        *prunedRootPtr->tile(t++) = tile;
+    auto rootPtr = mBuilder.allocateProcessedRootTiles(static_cast<uint32_t>(tiles.size()));
+    topology::detail::packProcessedRoot(tiles, rootPtr);
     mBuilder.uploadProcessedRoot(mStream);
 }// PruneGrid<BuildT, ResourceT>::pruneRoot
 
@@ -257,4 +250,4 @@ void PruneGrid<BuildT, ResourceT>::pruneLeafNodes()
 
 }// namespace nanovdb
 
-#endif // NVIDIA_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
+#endif // NANOVDB_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED

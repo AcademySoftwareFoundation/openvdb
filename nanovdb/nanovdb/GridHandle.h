@@ -9,8 +9,8 @@
     \date January 8, 2020
 
     \brief Defines GridHandle, which manages a memory buffer containing one
-           or more NanoVDB grids: host-resident, dual host/device, or a
-           single-space device-only buffer.
+           or more NanoVDB grids: host-resident, or a single-space buffer
+           such as cuda::Buffer.
 */
 
 #ifndef NANOVDB_GRID_HANDLE_H_HAS_BEEN_INCLUDED
@@ -18,11 +18,16 @@
 
 #include <fstream> // for std::ifstream
 #include <iostream> // for std::cerr/cout
-#include <cstring> // for std::memcpy
+#include <cstring> // for std::memcpy, std::memchr
+#include <type_traits> // for std::is_unsigned, std::is_trivially_copyable
+#include <limits> // for std::numeric_limits
 #include <stdexcept> // for std::runtime_error
 #include <string> // for std::to_string
 #include <vector>
 #include <initializer_list>
+#include <cstddef> // for std::byte
+#include <type_traits> // for std::void_t
+#include <utility> // for std::move
 
 #include <nanovdb/NanoVDB.h>// for toGridType
 #include <nanovdb/HostBuffer.h>
@@ -34,14 +39,11 @@ namespace nanovdb {
 
 struct GridHandleMetaData {uint64_t offset, size; GridType gridType;};
 
-namespace cuda { namespace detail {
-// Defined in nanovdb/cuda/HandleStorage.h: the one gateway to constructing a
-// handle from a buffer plus already-validated metadata (handle-to-handle
-// transfers), so the trust boundary stays visible in a single place.
-struct HandleFactory;
-}}// namespace cuda::detail
+template<typename BufferT> class GridHandle;
 
 namespace detail {
+
+struct LayoutCopy;
 
 /// @brief Allocates @c bytes of host-readable storage for a GridHandle:
 ///        through @c BufferT::create for buffers that provide it, and through
@@ -61,13 +63,157 @@ inline BufferT createHostStorage(uint64_t bytes, const BufferT& pool)
     }
 }
 
+/// @brief Pointer-taking form for callers whose pool is optional: a null pool
+///        default-constructs the buffer type as the prototype, which for a
+///        single-space buffer means a default-constructed resource.
+template<typename BufferT>
+inline BufferT createHostStorage(uint64_t bytes, const BufferT* pool)
+{
+    if constexpr (!BufferHasHostSingle<BufferT>::value) {
+        return BufferT::create(bytes, pool);
+    } else if constexpr (BufferIsDefaultConstructible<BufferT>::value) {
+        return pool ? createHostStorage(bytes, *pool) : createHostStorage(bytes, BufferT());
+    } else {
+        if (!pool) throw std::runtime_error("GridHandle: a host-accessible buffer over a non-default-constructible "
+                                            "resource requires a pool buffer to take the resource from");
+        return createHostStorage(bytes, *pool);
+    }
+}
+
+/// @brief Checks that @a meta describes grids laid out back to back from
+///        offset zero inside @a bytes of storage, each starting at a multiple
+///        of NANOVDB_DATA_ALIGNMENT and naming a grid type below GridType::End.
+///        This is all the validation a handle adopting caller-supplied
+///        metadata performs: no header is read. No grids at all is accepted
+///        only over an empty buffer (an empty handle).
+inline void validateGridLayout(const std::vector<GridHandleMetaData>& meta, uint64_t bytes)
+{
+    if (meta.empty()) {
+        if (bytes == 0) return;
+        throw std::runtime_error("GridHandle::adopt: the metadata describes no grids but the buffer is not empty");
+    }
+    uint64_t offset = 0;
+    for (size_t i = 0; i < meta.size(); ++i) {
+        auto where = [&] { return " (grid " + std::to_string(i) + " of " + std::to_string(meta.size()) + ")"; };
+        if (meta[i].offset != offset)
+            throw std::runtime_error("GridHandle::adopt: grids must be contiguous from offset zero" + where());
+        if (offset % NANOVDB_DATA_ALIGNMENT != 0)
+            throw std::runtime_error("GridHandle::adopt: grid offset is not a multiple of NANOVDB_DATA_ALIGNMENT" + where());
+        if (meta[i].size < sizeof(GridData))
+            throw std::runtime_error("GridHandle::adopt: grid size is smaller than a grid header" + where());
+        if (meta[i].size > bytes - offset)
+            throw std::runtime_error("GridHandle::adopt: grid exceeds the buffer" + where());
+        if (!(meta[i].gridType < GridType::End))
+            throw std::runtime_error("GridHandle::adopt: invalid grid type" + where());
+        offset += meta[i].size;
+    }
+}
+
+/// @brief Read exactly @a bytes from @a is into @a dst, or throw @a error
+inline void readBytes(std::istream& is, void* dst, uint64_t bytes, const char* error)
+{
+    if (!is.read(static_cast<char*>(dst), std::streamsize(bytes))) throw std::runtime_error(error);
+}
+
+/// @brief Read one trivially copyable value from @a is, or throw @a error
+template<typename T>
+inline void readValue(std::istream& is, T& value, const char* error)
+{
+    static_assert(std::is_trivially_copyable<T>::value, "raw stream reads need a trivially copyable type");
+    readBytes(is, &value, sizeof(T), error);
+}
+
+/// @brief Add a grid size read from a stream to a running byte count
+/// @throw std::runtime_error if the sum wraps around
+template<typename SizeT>
+inline void addGridSize(SizeT& total, SizeT gridSize)
+{
+    static_assert(std::is_unsigned<SizeT>::value, "addGridSize relies on unsigned wrap-around to detect overflow");
+    const SizeT sum = total + gridSize;// unsigned wrap-around is well defined
+    if (sum < total) throw std::runtime_error("Grid sizes in stream overflow a byte count");
+    total = sum;
+}
+
+/// @brief Return the end position of @a is, or -1 if the stream cannot report it.
+///        Measuring seeks, which discards a file stream's read buffer, so readers
+///        measure once and pass the result on.
+inline std::streampos streamEnd(std::istream& is)
+{
+    const std::streampos pos = is.tellg();
+    if (pos == std::streampos(-1)) return pos;
+    is.seekg(0, std::ios_base::end);
+    const std::streampos end = is.tellg();
+    is.clear();
+    is.seekg(pos);
+    return end;
+}
+
+/// @brief Return the bytes left in @a is before @a end, or the largest uint64_t
+///        if either position is unknown
+inline uint64_t remainingBytes(std::istream& is, std::streampos end)
+{
+    const std::streampos pos = is.tellg();
+    if (pos == std::streampos(-1) || end == std::streampos(-1)) return std::numeric_limits<uint64_t>::max();
+    return end > pos ? uint64_t(end - pos) : 0u;
+}
+
+/// @brief Return the bytes left in @a is after its current position, or the
+///        largest uint64_t if the stream cannot report its position
+inline uint64_t remainingBytes(std::istream& is)
+{
+    return remainingBytes(is, streamEnd(is));
+}
+
+/// @brief Throw @a error unless @a is holds at least @a bytes after its current position.
+///        Sizes read from a stream are checked this way before they size an allocation.
+inline void checkRemaining(std::istream& is, uint64_t bytes, const char* error)
+{
+    if (bytes > remainingBytes(is)) throw std::runtime_error(error);
+}
+
+/// @brief Return @a is to @a start after a raw-buffer probe that found no raw grid
+/// @throw std::runtime_error if the probe consumed bytes from a stream that cannot report its position
+inline void rewindProbe(std::istream& is, std::streampos start)
+{
+    const std::streamsize consumed = is.gcount();
+    is.clear();// a stream shorter than GridData is left failed, which would block the rewind
+    if (start != std::streampos(-1)) {
+        is.seekg(start);
+    } else if (consumed > 0) {
+        throw std::runtime_error("GridHandle::read: cannot rewind a stream that does not report its position");
+    }
+}
+
+/// @brief Throw unless the size of a raw grid header covers the header
+inline void checkRawGridSize(const GridData& data)
+{
+    if (data.mGridSize < sizeof(GridData))
+        throw std::runtime_error("GridHandle::read: grid size is smaller than a grid header");
+}
+
+/// @brief Throw unless the header span that tools::updateGridCount checksums lies
+///        inside the first @a bytes of the grid at @a grid
+inline void checkGridHead(const void* grid, uint64_t bytes)
+{
+    if (bytes < sizeof(GridData) + sizeof(TreeData))
+        throw std::runtime_error("Grid is smaller than its grid and tree headers");
+
+    // up to v32.6.0 the end of the checksummed head comes from offsets that are grid data
+    const GridData* data = static_cast<const GridData*>(grid);
+    if (!data->mChecksum.isEmpty()) {
+        const uint64_t headSize = tools::crc32HeadSize(data);
+        if (headSize < sizeof(GridData) + sizeof(TreeData) || headSize > bytes)
+            throw std::runtime_error("Grid head checksum extends past the grid");
+    }
+}
+
 /// @brief Validates the grid chain in @a bytes of host-readable memory headed
 ///        by @a head and fills @a meta with one entry per grid: every header
 ///        must be valid, carry its expected index and the chain's total count,
 ///        and fit inside the buffer, so a truncated buffer or a forged header
 ///        is rejected before its metadata is trusted. This is the host
-///        counterpart of the device-side chain parse, and it is what makes a
-///        handle's metadata safe to adopt without re-validation (cuda::copyTo).
+///        counterpart of the device-side chain parse. Like it, this does not
+///        require grid offsets to be aligned, unlike GridHandle::adopt.
 inline void parseHostGridChain(const GridData* head, uint64_t bytes, std::vector<GridHandleMetaData>& meta)
 {
     if (bytes < sizeof(GridData))
@@ -99,6 +245,15 @@ inline void parseHostGridChain(const GridData* head, uint64_t bytes, std::vector
     }
 }
 
+/// @brief Detects a BufferTraits specialization that still declares the
+///        hasDeviceDual member removed in NanoVDB 14.0, so GridHandle can reject
+///        it instead of parsing the device-only grids as an empty host buffer.
+template<typename BufferT, typename = void>
+struct BufferDeclaresDeviceDual { static constexpr bool value = false; };
+template<typename BufferT>
+struct BufferDeclaresDeviceDual<BufferT, std::void_t<decltype(BufferTraits<BufferT>::hasDeviceDual)>>
+{ static constexpr bool value = true; };
+
 }// namespace detail
 
 /// @brief This class serves to manage a buffer containing one or more NanoVDB Grids.
@@ -107,11 +262,13 @@ inline void parseHostGridChain(const GridData* head, uint64_t bytes, std::vector
 template<typename BufferT = HostBuffer>
 class GridHandle
 {
-    static_assert(!(BufferTraits<BufferT>::hasDeviceDual && BufferHasDeviceSingle<BufferT>::value),
-                  "a buffer cannot be both dual-space and single-space");
     static_assert(!(BufferHasDeviceSingle<BufferT>::value || BufferHasHostSingle<BufferT>::value)
                       || BufferHasByteElements<BufferT>::value,
                   "GridHandle requires byte-addressed single-space storage, e.g. cuda::Buffer<std::byte, R>");
+    static_assert(!detail::BufferDeclaresDeviceDual<BufferT>::value,
+                  "BufferTraits::hasDeviceDual was removed in NanoVDB 14.0 together with the dual-space buffers: "
+                  "hold device grids in a single-space buffer such as cuda::Buffer<std::byte> and set "
+                  "BufferTraits::hasDeviceSingle for a custom one");
 
     std::vector<GridHandleMetaData> mMetaData;
     BufferT mBuffer;
@@ -129,38 +286,63 @@ class GridHandle
         return util::PtrAdd<NanoGrid<ValueT>>(base, mMetaData[n].offset);
     }
 
-    /// @brief Adopts a buffer whose metadata is already known, so a deep copy
-    ///        does not re-parse and a non-default-constructible buffer (e.g.
-    ///        over a ResourceRef) never needs default construction.
     GridHandle(BufferT&& buffer, std::vector<GridHandleMetaData> meta)
         : mMetaData(std::move(meta))
         , mBuffer(std::move(buffer)) {}
 
-    friend struct cuda::detail::HandleFactory;
+    /// @brief Parses the grid metadata of a single-space device mBuffer; defined in nanovdb/cuda/GridHandle.cuh
+    void parseSingleBuffer();
+
+    friend struct detail::LayoutCopy;
 
 public:
     using BufferType = BufferT;
 
-    /// @brief  Move constructor from a dual host-device buffer
+    /// @brief Constructs a handle over @a buffer from metadata the caller
+    ///        already knows to describe its contents, because the bytes were
+    ///        copied from another handle (see metaData()) or laid out by the
+    ///        caller. No grid header is read, so this wraps device bytes
+    ///        without a parse kernel and works for buffers that are not
+    ///        default-constructible. Only the layout arithmetic is checked:
+    ///        the grids must be contiguous from offset zero, start aligned to
+    ///        NANOVDB_DATA_ALIGNMENT and fit the buffer,
+    ///        and an empty layout is accepted only over an empty buffer.
+    ///        Each grid type is trusted as given, so a wrong type makes grid()
+    ///        reinterpret the grid's values; only GridType::End is rejected.
+    /// @throw std::runtime_error when the layout does not fit @a buffer
+    static GridHandle adopt(BufferT&& buffer, std::vector<GridHandleMetaData> meta)
+    {
+        detail::validateGridLayout(meta, buffer.size());
+        return GridHandle(std::move(buffer), std::move(meta));
+    }
+
+    /// @brief The layout of the grids in this handle's buffer: offset, size
+    ///        and grid type of each. Valid input to adopt() over a buffer
+    ///        holding a byte-for-byte copy of the grids.
+    const std::vector<GridHandleMetaData>& metaData() const { return mMetaData; }
+
+    /// @brief  Move constructor from a host or single-space device buffer
     /// @param buffer buffer containing one or more NanoGrids that will be moved into this GridHandle
     /// @throw Will throw and error with the buffer does not contain a valid NanoGrid!
-    /// @note The implementation of this template specialization is in nanovdb/cuda/GridHandle.cuh since it requires CUDA
-    template<typename T = BufferT, typename util::enable_if<BufferTraits<T>::hasDeviceDual, int>::type = 0>
-    GridHandle(T&& buffer);
+    /// @note The device variant is implemented in nanovdb/cuda/GridHandle.cuh since it requires CUDA.
+    ///       This is deliberately not a template: clang >= 17 mangles the dependent type of a SFINAE
+    ///       template parameter while g++ does not, which breaks a clang build linked against nvcc with a g++ host compiler.
+    GridHandle(BufferT&& buffer)
+        : mBuffer(std::move(buffer))
+    {
+        if constexpr (BufferHasDeviceSingle<BufferT>::value) {
+            this->parseSingleBuffer();
+        } else {
+            if (auto *data = reinterpret_cast<const GridData*>(mBuffer.data())) {
+                detail::parseHostGridChain(data, mBuffer.size(), mMetaData);
+            }
+        }
+    }
 
-    /// @brief  Move constructor from a host buffer
-    /// @param buffer buffer containing one or more NanoGrids that will be moved into this GridHandle
-    /// @throw Will throw and error with the buffer does not contain a valid NanoGrid!
-    template<typename T = BufferT, typename util::disable_if<BufferTraits<T>::hasDeviceDual || BufferHasDeviceSingle<T>::value, int>::type = 0>
-    GridHandle(T&& buffer);
-
-    /// @brief  Move constructor from a single-space device buffer: the grid
-    ///         metadata is read through the device on the buffer's stream.
-    /// @param buffer buffer containing one or more NanoGrids that will be moved into this GridHandle
-    /// @throw Will throw an error if the buffer does not contain a valid NanoGrid
-    /// @note The implementation of this template specialization is in nanovdb/cuda/GridHandle.cuh since it requires CUDA
-    template<typename T = BufferT, typename util::enable_if<BufferHasDeviceSingle<T>::value, int>::type = 0, typename = void>
-    GridHandle(T&& buffer);
+    /// @brief Reject anything other than a BufferT rvalue, e.g. a size or a different buffer
+    ///        type that would otherwise implicitly convert to BufferT. Never instantiated,
+    ///        so it emits no symbol.
+    template<typename U> GridHandle(U&&) = delete;
 
     /// @brief Constructs an empty GridHandle
     GridHandle() = default;
@@ -227,19 +409,6 @@ public:
     const void* data() const { return mBuffer.data(); }
     //@}
 
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, const void*>::type
-    deviceData() const { return mBuffer.deviceData(); }
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, const void*>::type
-    deviceData(int device) const { return mBuffer.deviceData(device); }
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void*>::type
-    deviceData() { return mBuffer.deviceData(); }
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void*>::type
-    deviceData(int device) { return mBuffer.deviceData(device); }
-
     //@{
     /// @brief For a single-space buffer the device data is the buffer itself.
     template<typename U = BufferT>
@@ -252,14 +421,14 @@ public:
 
     //@{
     /// @brief Returns the size in bytes of the raw memory buffer managed by this GridHandle.
-    [[deprecated("Use GridHandle::bufferSize instead.")]] uint64_t size() const { return mBuffer.size(); }
     uint64_t bufferSize() const { return mBuffer.size(); }
     //@}
 
     //@{
     /// @brief Return true if this handle is empty, i.e. has no allocated memory
-    bool empty()   const { return mBuffer.size() == 0; }
-    bool isEmpty() const { return mBuffer.size() == 0; }
+    bool empty() const { return mBuffer.size() == 0; }
+    /// @deprecated Use GridHandle::empty, the spelling cuda::Buffer and the standard containers use.
+    [[deprecated("Use GridHandle::empty instead.")]] bool isEmpty() const { return this->empty(); }
     //@}
 
     /// @brief Return true if this handle is not empty, i.e. contains at least one grid
@@ -281,24 +450,6 @@ public:
     template<typename ValueT, typename U = BufferT, typename util::disable_if<BufferIsDeviceOnly<U>::value, int>::type = 0>
     NanoGrid<ValueT>* grid(uint32_t n = 0) {return const_cast<NanoGrid<ValueT>*>(static_cast<const GridHandle*>(this)->template grid<ValueT>(n));}
 
-    /// @brief Return a const pointer to the @a n'th grid encoded in this GridHandle on the device, e.g. GPU
-    /// @tparam ValueT Value type of the grid point to be returned
-    /// @param n Index of the (device) grid pointer to be returned
-    /// @warning Note that the return pointer can be NULL if the GridHandle has no device grid, @a n is invalid,
-    ///          or if the template parameter does not match the specified grid.
-    template<typename ValueT, typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, const NanoGrid<ValueT>*>::type
-    deviceGrid(uint32_t n=0) const;
-
-    /// @brief Return a const pointer to the @a n'th grid encoded in this GridHandle on the device, e.g. GPU
-    /// @tparam ValueT Value type of the grid point to be returned
-    /// @param n Index of the grid pointer to be returned
-    /// @warning Note that the return pointer can be NULL if the GridHandle was not initialized, @a n is invalid,
-    ///          or if the template parameter does not match the specified grid.
-    template<typename ValueT, typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, NanoGrid<ValueT>*>::type
-    deviceGrid(uint32_t n=0){return const_cast<NanoGrid<ValueT>*>(static_cast<const GridHandle*>(this)->template deviceGrid<ValueT>(n));}
-
     //@{
     /// @brief Return a pointer to the @a n'th grid of a single-space device buffer
     /// @warning Note that the return pointer can be NULL if the GridHandle is empty, @a n is invalid,
@@ -310,30 +461,6 @@ public:
     typename util::enable_if<BufferHasDeviceSingle<U>::value, NanoGrid<ValueT>*>::type
     deviceGrid(uint32_t n=0){return const_cast<NanoGrid<ValueT>*>(static_cast<const GridHandle*>(this)->template deviceGrid<ValueT>(n));}
     //@}
-
-    /// @brief Upload the grid to the device, e.g. from CPU to GPU
-    /// @note This method is only available if the buffer supports devices
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void>::type
-    deviceUpload(void* stream, bool sync = true) { mBuffer.deviceUpload(stream, sync); }
-
-    /// @brief Upload the host buffer to a specific device buffer. It device buffer doesn't exist it's created first
-    /// @param device Device to upload host data to
-    /// @param stream cuda stream
-    /// @param sync if false the memory copy is asynchronous
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void>::type
-    deviceUpload(int device = 0, void* stream = nullptr, bool sync = true) { mBuffer.deviceUpload(device, stream, sync); }
-
-    /// @brief Download the grid to from the device, e.g. from GPU to CPU
-    /// @note This method is only available if the buffer supports devices
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void>::type
-    deviceDownload(void* stream, bool sync = true) { mBuffer.deviceDownload(stream, sync); }
-
-    template<typename U = BufferT>
-    typename util::enable_if<BufferTraits<U>::hasDeviceDual, void>::type
-    deviceDownload(int device = 0, void* stream = nullptr, bool sync = true) { mBuffer.deviceDownload(device, stream, sync); }
 
     /// @brief Check if the buffer is this handle has any padding, i.e. if the buffer is larger than the combined size of all its grids
     /// @return true is the combined size of all grid is smaller than the buffer size
@@ -474,6 +601,26 @@ public:
     }
 }; // GridHandle
 
+namespace detail {
+
+/// @brief Wraps a byte-for-byte copy of a handle's buffer in a handle with
+///        that handle's layout. The layout already passed a header parse or
+///        GridHandle::adopt when the source was made, so it is not checked
+///        again. This also carries grids at unaligned offsets, which the
+///        constructors accept and GridHandle::adopt rejects. Used by cuda::copyTo.
+struct LayoutCopy
+{
+    template<typename DstBufferT, typename SrcBufferT>
+    static GridHandle<DstBufferT> make(DstBufferT&& buffer, const GridHandle<SrcBufferT>& src)
+    {
+        if (buffer.size() != src.bufferSize())
+            throw std::runtime_error("GridHandle: a copied buffer must match the size of its source");
+        return GridHandle<DstBufferT>(std::move(buffer), src.metaData());
+    }
+};
+
+}// namespace detail
+
 // --------------------------> Implementation of private methods in GridHandle <------------------------------------
 
 template<typename BufferT>
@@ -493,18 +640,6 @@ inline const GridMetaData* GridHandle<BufferT>::gridMetaData(uint32_t n) const
     if (data == nullptr || n >= mMetaData.size()) return nullptr;
     return util::PtrAdd<GridMetaData>(data, mMetaData[n].offset);
 }// const GridMetaData* GridHandle<BufferT>::gridMetaData(uint32_t n) const
-
-// template specialization of move constructor from a host buffer
-template<typename BufferT>
-template<typename T, typename util::disable_if<BufferTraits<T>::hasDeviceDual || BufferHasDeviceSingle<T>::value, int>::type>
-GridHandle<BufferT>::GridHandle(T&& buffer)
-    : mBuffer(std::move(buffer))
-{
-    static_assert(util::is_same<T,BufferT>::value, "Expected U==BufferT");
-    if (auto *data = reinterpret_cast<const GridData*>(mBuffer.data())) {
-        detail::parseHostGridChain(data, mBuffer.size(), mMetaData);
-    }
-}// GridHandle<BufferT>::GridHandle(T&& buffer)
 
 template<typename BufferT>
 template <typename OtherBufferT>
@@ -531,7 +666,7 @@ inline GridHandle<OtherBufferT> GridHandle<BufferT>::copy() const
         // Device-to-device deep copy; for a stream-ordered resource it is
         // ordered on the source's retained stream, so synchronize that stream
         // before reading the result. Metadata is host-resident, so the copy
-        // adopts it directly with no device re-parse.
+        // reuses it directly with no device re-parse.
         return GridHandle(mBuffer.copy(), mMetaData);
     } else {
         static_assert(BufferIsDefaultConstructible<OtherBufferT>::value,
@@ -549,34 +684,29 @@ inline const NanoGrid<ValueT>* GridHandle<BufferT>::grid(uint32_t n) const
 }// const NanoGrid<ValueT>* GridHandle<BufferT>::grid(uint32_t n) const
 
 template<typename BufferT>
-template<typename ValueT, typename U>
-inline typename util::enable_if<BufferTraits<U>::hasDeviceDual, const NanoGrid<ValueT>*>::type
-GridHandle<BufferT>::deviceGrid(uint32_t n) const
-{
-    return this->template gridAt<ValueT>(mBuffer.deviceData(), n);
-}// GridHandle<BufferT>::deviceGrid(uint32_t n) cons
-
-template<typename BufferT>
 void GridHandle<BufferT>::read(std::istream& is, const BufferT& pool)
 {
     static_assert(!(BufferIsDeviceOnly<BufferT>::value),
                   "GridHandle::read requires a host-accessible buffer: read into a host-readable handle, then cuda::copyTo");
     const std::streampos start = is.tellg();// remember where the raw buffer begins
     GridData data;
-    is.read((char*)&data, sizeof(GridData));
-    if (data.isValid()) {
-        uint64_t size = data.mGridSize, sum = 0u;
-        while(data.mGridIndex + 1u < data.mGridCount) {// loop over remaining raw grids in stream
+    if (is.read(reinterpret_cast<char*>(&data), sizeof(GridData)) && data.isValid()) {
+        const char* truncated = "GridHandle::read: stream is shorter than its raw grid sizes";
+        uint64_t size = 0u;
+        while (true) {// loop over raw grids in stream
+            detail::checkRawGridSize(data);
+            detail::addGridSize(size, data.mGridSize);
+            if (data.mGridIndex + 1u >= data.mGridCount) break;
             is.seekg(data.mGridSize - sizeof(GridData), std::ios::cur);// skip grid
-            is.read((char*)&data, sizeof(GridData));
-            sum += data.mGridSize;
+            detail::readValue(is, data, truncated);
         }
-        auto buffer = detail::createHostStorage(size + sum, pool);
         is.seekg(start);// rewind to the start of the raw buffer
-        is.read((char*)(buffer.data()), buffer.size());
+        detail::checkRemaining(is, size, truncated);
+        auto buffer = detail::createHostStorage(size, pool);
+        detail::readBytes(is, buffer.data(), buffer.size(), truncated);
         *this = GridHandle(std::move(buffer));
     } else {
-        is.seekg(-sizeof(GridData), std::ios::cur);// rewind
+        detail::rewindProbe(is, start);
         throw std::logic_error("This stream does not contain a valid raw grid buffer");
     }
 }// void GridHandle<BufferT>::read(std::istream& is, const BufferT& pool)
@@ -586,21 +716,30 @@ void GridHandle<BufferT>::read(std::istream& is, uint32_t n, const BufferT& pool
 {
     static_assert(!(BufferIsDeviceOnly<BufferT>::value),
                   "GridHandle::read requires a host-accessible buffer: read into a host-readable handle, then cuda::copyTo");
+    const std::streampos start = is.tellg();
     GridData data;
-    is.read((char*)&data, sizeof(GridData));
-    if (data.isValid()) {
+    if (is.read(reinterpret_cast<char*>(&data), sizeof(GridData)) && data.isValid()) {
         if (n>=data.mGridCount) throw std::runtime_error("stream does not contain a #" + std::to_string(n) + " grid");
-        while(data.mGridIndex != n) {
+        const char* truncated = "GridHandle::read: stream is shorter than its raw grid size";
+        detail::checkRawGridSize(data);
+
+        // visit at most the grid count of the first header, so data after the chain is never read
+        for (uint32_t i = 0, count = data.mGridCount; data.mGridIndex != n;) {
+            if (++i >= count) throw std::runtime_error("GridHandle::read: no raw grid in the chain has index " + std::to_string(n));
             is.seekg(data.mGridSize - sizeof(GridData), std::ios::cur);// skip grid
-            is.read((char*)&data, sizeof(GridData));
+            detail::readValue(is, data, truncated);
+            detail::checkRawGridSize(data);
         }
-        auto buffer = detail::createHostStorage(data.mGridSize, pool);
         is.seekg(-sizeof(GridData), std::ios::cur);// rewind
-        is.read((char*)(buffer.data()), data.mGridSize);
-        tools::updateGridCount((GridData*)buffer.data(), 0u, 1u);
+        detail::checkRemaining(is, data.mGridSize, truncated);
+        auto buffer = detail::createHostStorage(data.mGridSize, pool);
+        void* grid = buffer.data();
+        detail::readBytes(is, grid, data.mGridSize, truncated);
+        detail::checkGridHead(grid, data.mGridSize);
+        tools::updateGridCount(static_cast<GridData*>(grid), 0u, 1u);
         *this = GridHandle(std::move(buffer));
     } else {
-        is.seekg(-sizeof(GridData), std::ios::cur);// rewind sizeof(GridData) bytes to undo initial read
+        detail::rewindProbe(is, start);
         throw std::logic_error("This file does not contain a valid raw buffer");
     }
 }// void GridHandle<BufferT>::read(std::istream& is, uint32_t n, const BufferT& pool)
@@ -611,20 +750,35 @@ void GridHandle<BufferT>::read(std::istream& is, const std::string &gridName, co
     static_assert(!(BufferIsDeviceOnly<BufferT>::value),
                   "GridHandle::read requires a host-accessible buffer: read into a host-readable handle, then cuda::copyTo");
     static const std::streamsize byteSize = sizeof(GridData);
+    const std::streampos start = is.tellg();
     GridData data;
-    is.read((char*)&data, byteSize);
-    is.seekg(-byteSize, std::ios::cur);// rewind
-    if (data.isValid()) {
-        uint32_t n = 0;
-        while(data.mGridName != gridName && n++ < data.mGridCount) {
+    const bool isRaw = is.read(reinterpret_cast<char*>(&data), byteSize) && data.isValid();
+    detail::rewindProbe(is, start);
+    if (isRaw) {
+        const char* truncated = "GridHandle::read: stream is shorter than its raw grid size";
+        auto nameIs = [&]{// the name comes from the stream, so bound it before comparing
+            const void* end = std::memchr(data.mGridName, '\0', GridData::MaxNameSize);
+            return end && gridName == data.mGridName;
+        };
+
+        // visit at most the grid count of the first header, so data after the chain is never matched
+        for (uint32_t i = 0, count = data.mGridCount; !nameIs();) {
+            detail::checkRawGridSize(data);
+            if (++i >= count) {// every grid was visited, so check the last one is complete before reporting a miss
+                detail::checkRemaining(is, data.mGridSize, truncated);
+                throw std::runtime_error("No raw grid named \""+gridName+"\"");
+            }
             is.seekg(data.mGridSize, std::ios::cur);// skip grid
-            is.read((char*)&data, byteSize);// read sizeof(GridData) bytes
+            detail::readValue(is, data, truncated);
             is.seekg(-byteSize, std::ios::cur);// rewind
         }
-        if (n>data.mGridCount) throw std::runtime_error("No raw grid named \""+gridName+"\"");
+        detail::checkRawGridSize(data);
+        detail::checkRemaining(is, data.mGridSize, truncated);
         auto buffer = detail::createHostStorage(data.mGridSize, pool);
-        is.read((char*)(buffer.data()), data.mGridSize);
-        tools::updateGridCount((GridData*)buffer.data(), 0u, 1u);
+        void* grid = buffer.data();
+        detail::readBytes(is, grid, data.mGridSize, truncated);
+        detail::checkGridHead(grid, data.mGridSize);
+        tools::updateGridCount(static_cast<GridData*>(grid), 0u, 1u);
         *this = GridHandle(std::move(buffer));
     } else {
         throw std::logic_error("This file does not contain a valid raw buffer");
@@ -634,85 +788,100 @@ void GridHandle<BufferT>::read(std::istream& is, const std::string &gridName, co
 // --------------------------> free-standing functions <------------------------------------
 
 /// @brief Split all grids in a single GridHandle into a vector of multiple GridHandles each with a single grid
-/// @tparam BufferT Type of the input and output grid buffers
-/// @param handle GridHandle with grids that will be slip into individual GridHandles
+/// @tparam BufferT Type of the input and output grid buffers: HostBuffer, or
+///         a host-accessible single-space buffer such as
+///         cuda::Buffer<std::byte, cuda::PinnedResource>. Device handles use
+///         cuda::splitGridHandles.
+/// @param handle GridHandle with grids that will be split into individual GridHandles
 /// @param other optional pool used for allocation of output GridHandle
 /// @return Vector of GridHandles each containing a single grid
+/// @throw std::runtime_error if a grid header's size disagrees with the handle's metadata
+/// @note Grids are copied on the host without synchronizing any stream. For a
+///       buffer over a stream-ordered resource, synchronize the source's and
+///       the pool's streams first.
 template<typename BufferT, template <class, class...> class VectorT = std::vector>
 inline VectorT<GridHandle<BufferT>>
 splitGrids(const GridHandle<BufferT> &handle, const BufferT* other = nullptr)
 {
-    static_assert(!(BufferIsDeviceOnly<BufferT>::value),
-                  "splitGrids requires a buffer type providing create(): cuda::copyTo a HostBuffer handle first");
-    static_assert(!BufferHasHostSingle<BufferT>::value,
-                  "splitGrids requires a buffer type providing create(): copy the handle to a HostBuffer first");
+    static_assert(!BufferHasDeviceSingle<BufferT>::value,
+                  "splitGrids copies grids on the host: use cuda::splitGridHandles for a device handle");
     using HandleT = GridHandle<BufferT>;
-    const void *ptr = handle.data();
-    if (ptr == nullptr) return VectorT<HandleT>();
-    VectorT<HandleT> handles(handle.gridCount());
-    for (auto &h : handles) {
-        const GridData *src = reinterpret_cast<const GridData*>(ptr);
+    VectorT<HandleT> handles;
+    if (handle.data() == nullptr) return handles;
+    handles.reserve(handle.gridCount());// push_back, since BufferT may not be default-constructible
+    for (uint32_t n = 0; n < handle.gridCount(); ++n) {
+        const uint64_t size = handle.gridSize(n);
+        const GridData *src = handle.gridData(n);
         NANOVDB_ASSERT(src->isValid());
-        auto buffer = BufferT::create(src->mGridSize, other);
+        if (src->mGridSize != size)
+            throw std::runtime_error("splitGrids: grid header size disagrees with the handle's metadata (grid " + std::to_string(n) + ")");
+        auto buffer = detail::createHostStorage<BufferT>(size, other);
         GridData *dst = reinterpret_cast<GridData*>(buffer.data());
-        std::memcpy(dst, src, src->mGridSize);
+        std::memcpy(dst, src, size);
         tools::updateGridCount(dst, 0u, 1u);
-        h = HandleT(std::move(buffer));
-        ptr = util::PtrAdd(ptr, src->mGridSize);
+        handles.push_back(HandleT(std::move(buffer)));
     }
     return handles;
 }// splitGrids
 
 /// @brief Combines (or merges) multiple GridHandles into a single GridHandle containing all grids
-/// @tparam BufferT Type of the input and output grid buffers
+/// @tparam BufferT Type of the input and output grid buffers: HostBuffer, or
+///         a host-accessible single-space buffer such as
+///         cuda::Buffer<std::byte, cuda::PinnedResource>. Device handles use
+///         cuda::mergeGridHandles.
 /// @param handles array of non-owning pointers to the GridHandles to be combined
 /// @param count number of pointers in @a handles
 /// @param pool optional pool used for allocation of output GridHandle
-/// @return single GridHandle containing all input grids
+/// @return single GridHandle containing all input grids, or an empty handle
+///         when the inputs hold no grids
+/// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata
 /// @note This overload borrows the input handles, so it can be used when the
 ///       handles are owned elsewhere (e.g. by a language binding) and can be
 ///       neither moved from nor cheaply copied.
+/// @note Grids are copied on the host without synchronizing any stream. For a
+///       buffer over a stream-ordered resource, synchronize the sources' and
+///       the pool's streams first.
 template<typename BufferT>
 inline GridHandle<BufferT>
 mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const BufferT* pool = nullptr)
 {
     static_assert(!BufferHasDeviceSingle<BufferT>::value,
-                  "mergeGrids requires a buffer type providing create(): cuda::copyTo HostBuffer handles first");
-    static_assert(!BufferHasHostSingle<BufferT>::value,
-                  "mergeGrids requires a buffer type providing create(): copy the handles to HostBuffer first");
+                  "mergeGrids copies grids on the host: use cuda::mergeGridHandles for device handles");
     uint64_t size = 0u;
     uint32_t counter = 0u, gridCount = 0u;
     for (size_t i = 0; i < count; ++i) {
-        gridCount += handles[i]->gridCount();
-        for (uint32_t n=0; n<handles[i]->gridCount(); ++n) size += handles[i]->gridSize(n);
+        const GridHandle<BufferT> &h = *handles[i];
+        gridCount += h.gridCount();
+        for (uint32_t n=0; n<h.gridCount(); ++n) {
+            if (h.gridData(n)->mGridSize != h.gridSize(n))
+                throw std::runtime_error("mergeGrids: grid header size disagrees with its handle's metadata (grid " + std::to_string(n) + ")");
+            size += h.gridSize(n);
+        }
     }
-    // Return an empty handle when there is nothing to merge: BufferT::create(0)
-    // can produce a non-null zero-byte region, from which the GridHandle
-    // constructor would attempt to read a GridData header.
+    // A zero-byte buffer can still be non-null, and the GridHandle constructor
+    // would then read a GridData header from it.
     if (gridCount == 0u) return GridHandle<BufferT>();
-    auto buffer = BufferT::create(size, pool);
+    auto buffer = detail::createHostStorage<BufferT>(size, pool);
     void *dst = buffer.data();
     for (size_t i = 0; i < count; ++i) {
         const GridHandle<BufferT> &h = *handles[i];
         for (uint32_t n=0; n<h.gridCount(); ++n) {
-            // gridData(n) applies the per-grid offset, so padded (non-contiguous)
-            // source buffers are copied correctly.
-            const GridData *src = h.gridData(n);
-            NANOVDB_ASSERT(src && src->isValid());
-            const uint64_t gridSize = h.gridSize(n);
-            std::memcpy(dst, src, gridSize);
-            tools::updateGridCount(reinterpret_cast<GridData*>(dst), counter++, gridCount);
-            dst = util::PtrAdd(dst, gridSize);
+            std::memcpy(dst, h.gridData(n), h.gridSize(n));
+            GridData *data = reinterpret_cast<GridData*>(dst);
+            NANOVDB_ASSERT(data->isValid());
+            tools::updateGridCount(data, counter++, gridCount);
+            dst = util::PtrAdd(dst, h.gridSize(n));
         }
     }
     return GridHandle<BufferT>(std::move(buffer));
 }// mergeGrids
 
 /// @brief Combines (or merges) multiple GridHandles into a single GridHandle containing all grids
-/// @tparam BufferT Type of the input and output grid buffers
+/// @tparam BufferT Type of the input and output grid buffers (see the borrowing overload above)
 /// @param handles Vector of GridHandles to be combined
 /// @param pool optional pool used for allocation of output GridHandle
-/// @return single GridHandle containing all input grids
+/// @return single GridHandle containing all input grids, or an empty handle
+///         when the inputs hold no grids
 template<typename BufferT, template <class, class...> class VectorT>
 inline GridHandle<BufferT>
 mergeGrids(const VectorT<GridHandle<BufferT>> &handles, const BufferT* pool = nullptr)
@@ -725,7 +894,11 @@ mergeGrids(const VectorT<GridHandle<BufferT>> &handles, const BufferT* pool = nu
 
 } // namespace nanovdb
 
-#if defined(__CUDACC__)
+// cuda/HandleStorage.h and tools/cuda/GridChecksum.cuh, which cuda/GridHandle.cuh
+// depends on, include this header before their own definitions; while either is
+// being parsed it defers cuda/GridHandle.cuh to its own end.
+#if defined(__CUDACC__) && !defined(NANOVDB_CUDA_HANDLESTORAGE_DEFERS_GRIDHANDLE_CUH) \
+    && !defined(NANOVDB_TOOLS_CUDA_GRIDCHECKSUM_DEFERS_GRIDHANDLE_CUH)
 #include <nanovdb/cuda/GridHandle.cuh>
 #endif// defined(__CUDACC__)
 

@@ -17,9 +17,12 @@
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/cuda/Buffer.h>
+#include <nanovdb/cuda/NodeManager.cuh> // for cuda::createNodeManager
 #include <nanovdb/tools/GridStats.h>
 
 #include <cub/util_type.cuh>// for cub::Uninitialized
+
+#include <stdexcept> // for std::runtime_error
 
 namespace nanovdb {
 
@@ -57,7 +60,7 @@ class GridStats
 
     template<typename T>
     using BufT = nanovdb::cuda::Buffer<T, nanovdb::cuda::ResourceRef<ResourceT>>;
-    nanovdb::cuda::ResourceRef<ResourceT> ref() { return nanovdb::cuda::ResourceRef<ResourceT>(*mResource); }
+    nanovdb::cuda::ResourceRef<ResourceT> ref() { return nanovdb::cuda::detail::borrowInternal(*mResource); }
 
 public:
     /// @brief Constructor
@@ -358,13 +361,6 @@ void updateGridStats(NanoGrid<BuildT> *d_grid, StatsMode mode, cudaStream_t stre
 }// cuda::updateGridStats
 
 }// namespace tools::cuda
-
-template<typename BuildT>
-[[deprecated("Use nanovdb::cuda::updateGridStats instead")]]
-void cudaGridStats(NanoGrid<BuildT> *d_grid, tools::StatsMode mode = tools::StatsMode::Default, cudaStream_t stream = 0)
-{
-    tools::cuda::updateGridStats<BuildT>(d_grid, mode, stream);
-}
 
 } // namespace nanovdb
 

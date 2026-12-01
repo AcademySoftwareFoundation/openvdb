@@ -144,8 +144,8 @@
 #define NANOVDB_USE_NEW_MAGIC_NUMBERS// enables use of the new magic numbers described above
 
 #define NANOVDB_MAJOR_VERSION_NUMBER 32 // reflects changes to the ABI and hence also the file format
-#define NANOVDB_MINOR_VERSION_NUMBER  9 // reflects changes to the API but not ABI
-#define NANOVDB_PATCH_VERSION_NUMBER  2 // reflects changes that do not affect the ABI or API
+#define NANOVDB_MINOR_VERSION_NUMBER 11 // reflects changes to the API but not ABI
+#define NANOVDB_PATCH_VERSION_NUMBER  0 // reflects changes that do not affect the ABI or API
 
 #define TBB_SUPPRESS_DEPRECATED_MESSAGES 1
 
@@ -182,8 +182,12 @@ class ValueOnIndex{};
 /// @brief Dummy type for a voxel whose value equals its binary active state
 class ValueMask{};
 
-/// @brief Dummy type for a 16 bit floating point values (placeholder for IEEE 754 Half)
-class Half{};
+/// @brief Type containing raw 16 bits for half precision floating point values (IEEE 754 Half)
+class Half
+{
+    public:
+    uint16_t raw;
+};
 
 /// @brief Dummy type for a 4bit quantization of float point values
 class Fp4{};
@@ -225,7 +229,7 @@ enum class GridType : uint32_t { Unknown = 0, //  unknown value type - should ra
                                  Vec3f = 6, //  single precision floating 3D vector
                                  Vec3d = 7, //  double precision floating 3D vector
                                  Mask = 8, //  no value, just the active state
-                                 Half = 9, //  half precision floating point value (placeholder for IEEE 754 Half)
+                                 Half = 9, //  half precision floating point value (IEEE 754 Half)
                                  UInt32 = 10, // single precision unsigned integer value
                                  Boolean = 11, // boolean value, encoded in bit array
                                  RGBA8 = 12, // RGBA packed into 32bit word in reverse-order, i.e. R is lowest byte.
@@ -550,13 +554,6 @@ struct BuildToValueMap<ValueMask>
 };
 
 template<>
-struct BuildToValueMap<Half>
-{
-    using Type = float;
-    using type = float;
-};
-
-template<>
 struct BuildToValueMap<Fp4>
 {
     using Type = float;
@@ -664,7 +661,7 @@ __hostdev__ inline bool isIndex(GridType gridType)
 __hostdev__ inline bool isValid(GridType gridType, GridClass gridClass)
 {
     if (gridClass == GridClass::LevelSet || gridClass == GridClass::FogVolume) {
-        return isFloatingPoint(gridType);
+        return isFloatingPoint(gridType) || gridType == GridType::Half;
     } else if (gridClass == GridClass::Staggered) {
         return isFloatingPointVector(gridType);
     } else if (gridClass == GridClass::PointIndex || gridClass == GridClass::PointData) {
@@ -677,7 +674,7 @@ __hostdev__ inline bool isValid(GridType gridType, GridClass gridClass)
         return gridType == GridType::RGBA8 || gridType == GridType::Float ||
                gridType == GridType::Double || gridType == GridType::Vec3f ||
                gridType == GridType::Vec3d || gridType == GridType::UInt32 ||
-               gridType == GridType::UInt8;
+               gridType == GridType::UInt8 || gridType == GridType::Half;
     }
     return gridClass < GridClass::End && gridType < GridType::End; // any valid combination
 }
@@ -902,10 +899,6 @@ __hostdev__ inline GridType toGridType()
     return GridType::Unknown;
 }// toGridType
 
-template<typename BuildT>
-[[deprecated("Use toGridType<T>() instead.")]]
-__hostdev__ inline GridType mapToGridType(){return toGridType<BuildT>();}
-
 // ----------------------------> mapping BuildType -> GridClass <--------------------------------------
 
 /// @brief Maps from a templated build type to a GridClass enum
@@ -922,13 +915,6 @@ __hostdev__ inline GridClass toGridClass(GridClass defaultClass = GridClass::Unk
         return GridClass::PointIndex;
     }
     return defaultClass;
-}
-
-template<typename BuildT>
-[[deprecated("Use toGridClass<T>() instead.")]]
-__hostdev__ inline GridClass mapToGridClass(GridClass defaultClass = GridClass::Unknown)
-{
-    return toGridClass<BuildT>();
 }
 
 //  ----------------------------> BitFlags <--------------------------------------
@@ -1111,7 +1097,6 @@ public:
             , mParent(parent)
         {
         }
-        Iterator&            operator=(const Iterator&) = default;
         __hostdev__ uint32_t operator*() const { return mPos; }
         __hostdev__ uint32_t pos() const { return mPos; }
         __hostdev__ operator bool() const { return mPos != Mask::SIZE; }
@@ -1139,7 +1124,6 @@ public:
             : mPos(pos)
         {
         }
-        DenseIterator&       operator=(const DenseIterator&) = default;
         __hostdev__ uint32_t operator*() const { return mPos; }
         __hostdev__ uint32_t pos() const { return mPos; }
         __hostdev__ operator bool() const { return mPos != Mask::SIZE; }
@@ -1423,7 +1407,7 @@ struct Map
     double mTaperD; // 8B, placeholder for taper value
 
     /// @brief Default constructor for the identity map
-    __hostdev__ Map()
+    __hostdev__ constexpr Map()
         : mMatF{   1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}
         , mInvMatF{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}
         , mVecF{0.0f, 0.0f, 0.0f}
@@ -1434,7 +1418,7 @@ struct Map
         , mTaperD{1.0}
     {
     }
-    __hostdev__ Map(double s, const Vec3d& t = Vec3d(0.0, 0.0, 0.0))
+    __hostdev__ constexpr Map(double s, const Vec3d& t = Vec3d(0.0, 0.0, 0.0))
         : mMatF{float(s), 0.0f, 0.0f, 0.0f, float(s), 0.0f, 0.0f, 0.0f, float(s)}
         , mInvMatF{1.0f / float(s), 0.0f, 0.0f, 0.0f, 1.0f / float(s), 0.0f, 0.0f, 0.0f, 1.0f / float(s)}
         , mVecF{float(t[0]), float(t[1]), float(t[2])}
@@ -1466,7 +1450,7 @@ struct Map
     /// @param ijk 3D vector to be mapped - typically floating point index coordinates
     /// @return Forward mapping for affine transformation, i.e. (mat x ijk) + translation
     template<typename Vec3T>
-    __hostdev__ Vec3T applyMap(const Vec3T& ijk) const { return math::matMult(mMatD, mVecD, ijk); }
+    __hostdev__ constexpr Vec3T applyMap(const Vec3T& ijk) const { return math::matMult(mMatD, mVecD, ijk); }
 
     /// @brief Apply the forward affine transformation to a vector using 32bit floating point arithmetics.
     /// @note Typically this operation is used for the scale, rotation and translation of index -> world mapping
@@ -1474,7 +1458,7 @@ struct Map
     /// @param ijk 3D vector to be mapped - typically floating point index coordinates
     /// @return Forward mapping for affine transformation, i.e. (mat x ijk) + translation
     template<typename Vec3T>
-    __hostdev__ Vec3T applyMapF(const Vec3T& ijk) const { return math::matMult(mMatF, mVecF, ijk); }
+    __hostdev__ constexpr Vec3T applyMapF(const Vec3T& ijk) const { return math::matMult(mMatF, mVecF, ijk); }
 
     /// @brief Apply the linear forward 3x3 transformation to an input 3d vector using 64bit floating point arithmetics,
     ///        e.g. scale and rotation WITHOUT translation.
@@ -1483,7 +1467,7 @@ struct Map
     /// @param ijk 3D vector to be mapped - typically floating point index coordinates
     /// @return linear forward 3x3 mapping of the input vector
     template<typename Vec3T>
-    __hostdev__ Vec3T applyJacobian(const Vec3T& ijk) const { return math::matMult(mMatD, ijk); }
+    __hostdev__ constexpr Vec3T applyJacobian(const Vec3T& ijk) const { return math::matMult(mMatD, ijk); }
 
     /// @brief Apply the linear forward 3x3 transformation to an input 3d vector using 32bit floating point arithmetics,
     ///        e.g. scale and rotation WITHOUT translation.
@@ -1492,7 +1476,7 @@ struct Map
     /// @param ijk 3D vector to be mapped - typically floating point index coordinates
     /// @return linear forward 3x3 mapping of the input vector
     template<typename Vec3T>
-    __hostdev__ Vec3T applyJacobianF(const Vec3T& ijk) const { return math::matMult(mMatF, ijk); }
+    __hostdev__ constexpr Vec3T applyJacobianF(const Vec3T& ijk) const { return math::matMult(mMatF, ijk); }
 
     /// @brief Apply the inverse affine mapping to a vector using 64bit floating point arithmetics.
     /// @note Typically this operation is used for the world -> index mapping
@@ -1500,9 +1484,10 @@ struct Map
     /// @param xyz 3D vector to be mapped - typically floating point world coordinates
     /// @return Inverse affine mapping of the input @c xyz i.e. (xyz - translation) x mat^-1
     template<typename Vec3T>
-    __hostdev__ Vec3T applyInverseMap(const Vec3T& xyz) const
+    __hostdev__ constexpr Vec3T applyInverseMap(const Vec3T& xyz) const
     {
-        return math::matMult(mInvMatD, Vec3T(xyz[0] - mVecD[0], xyz[1] - mVecD[1], xyz[2] - mVecD[2]));
+        using ValueT = std::decay_t<decltype(xyz[0])>;
+        return math::matMult(mInvMatD, Vec3T(ValueT(xyz[0] - mVecD[0]), ValueT(xyz[1] - mVecD[1]), ValueT(xyz[2] - mVecD[2])));
     }
 
     /// @brief Apply the inverse affine mapping to a vector using 32bit floating point arithmetics.
@@ -1511,7 +1496,7 @@ struct Map
     /// @param xyz 3D vector to be mapped - typically floating point world coordinates
     /// @return Inverse affine mapping of the input @c xyz i.e. (xyz - translation) x mat^-1
     template<typename Vec3T>
-    __hostdev__ Vec3T applyInverseMapF(const Vec3T& xyz) const
+    __hostdev__ constexpr Vec3T applyInverseMapF(const Vec3T& xyz) const
     {
         return math::matMult(mInvMatF, Vec3T(xyz[0] - mVecF[0], xyz[1] - mVecF[1], xyz[2] - mVecF[2]));
     }
@@ -1523,7 +1508,7 @@ struct Map
     /// @param xyz 3D vector to be mapped - typically floating point index coordinates
     /// @return linear inverse 3x3 mapping of the input vector i.e. xyz x mat^-1
     template<typename Vec3T>
-    __hostdev__ Vec3T applyInverseJacobian(const Vec3T& xyz) const { return math::matMult(mInvMatD, xyz); }
+    __hostdev__ constexpr Vec3T applyInverseJacobian(const Vec3T& xyz) const { return math::matMult(mInvMatD, xyz); }
 
     /// @brief Apply the linear inverse 3x3 transformation to an input 3d vector using 32bit floating point arithmetics,
     ///        e.g. inverse scale and inverse rotation WITHOUT translation.
@@ -1532,7 +1517,7 @@ struct Map
     /// @param xyz 3D vector to be mapped - typically floating point index coordinates
     /// @return linear inverse 3x3 mapping of the input vector i.e. xyz x mat^-1
     template<typename Vec3T>
-    __hostdev__ Vec3T applyInverseJacobianF(const Vec3T& xyz) const { return math::matMult(mInvMatF, xyz); }
+    __hostdev__ constexpr Vec3T applyInverseJacobianF(const Vec3T& xyz) const { return math::matMult(mInvMatF, xyz); }
 
     /// @brief Apply the transposed inverse 3x3 transformation to an input 3d vector using 64bit floating point arithmetics,
     ///        e.g. inverse scale and inverse rotation WITHOUT translation.
@@ -1541,12 +1526,12 @@ struct Map
     /// @param xyz 3D vector to be mapped - typically floating point index coordinates
     /// @return linear inverse 3x3 mapping of the input vector i.e. xyz x mat^-1
     template<typename Vec3T>
-    __hostdev__ Vec3T applyIJT(const Vec3T& xyz) const { return math::matMultT(mInvMatD, xyz); }
+    __hostdev__ constexpr Vec3T applyIJT(const Vec3T& xyz) const { return math::matMultT(mInvMatD, xyz); }
     template<typename Vec3T>
-    __hostdev__ Vec3T applyIJTF(const Vec3T& xyz) const { return math::matMultT(mInvMatF, xyz); }
+    __hostdev__ constexpr Vec3T applyIJTF(const Vec3T& xyz) const { return math::matMultT(mInvMatF, xyz); }
 
     /// @brief Return a voxels size in each coordinate direction, measured at the origin
-    __hostdev__ Vec3d getVoxelSize() const { return this->applyMap(Vec3d(1)) - this->applyMap(Vec3d(0)); }
+    __hostdev__ constexpr Vec3d getVoxelSize() const { return this->applyMap(Vec3d(1)) - this->applyMap(Vec3d(0)); }
 }; // Map
 
 template<typename MatT, typename Vec3T>
@@ -1898,14 +1883,6 @@ public:
         if (mode == CheckMode::Partial) mCRC32[1] = EMPTY32;
     }
 
-    /// @brief return the 64 bit checksum of this instance
-    [[deprecated("Use Checksum::data instead.")]]
-    __hostdev__ uint64_t checksum() const { return mCRC64; }
-    [[deprecated("Use Checksum::head and Ckecksum::tail instead.")]]
-    __hostdev__ uint32_t& checksum(int i) {NANOVDB_ASSERT(i==0 || i==1); return mCRC32[i]; }
-    [[deprecated("Use Checksum::head and Ckecksum::tail instead.")]]
-    __hostdev__ uint32_t checksum(int i) const {NANOVDB_ASSERT(i==0 || i==1); return mCRC32[i]; }
-
     __hostdev__ uint64_t  full() const { return mCRC64; }
     __hostdev__ uint64_t& full()       { return mCRC64; }
     __hostdev__ uint32_t  head() const { return mCRC32[0]; }
@@ -1913,9 +1890,7 @@ public:
     __hostdev__ uint32_t  tail() const { return mCRC32[1]; }
     __hostdev__ uint32_t& tail()       { return mCRC32[1]; }
 
-    /// @brief return true if the 64 bit checksum is partial, i.e. of head only
-    [[deprecated("Use Checksum::isHalf instead.")]]
-    __hostdev__ bool isPartial() const { return mCRC32[0] != EMPTY32 && mCRC32[1] == EMPTY32; }
+    /// @brief return true if the 64 bit checksum is half, i.e. of head only
     __hostdev__ bool isHalf() const { return mCRC32[0] != EMPTY32 && mCRC32[1] == EMPTY32; }
 
     /// @brief return true if the 64 bit checksum is fill, i.e. of both had and nodes
@@ -2359,18 +2334,6 @@ public:
     /// @brief Return the index of the first blind data with specified semantic if found, otherwise -1.
     __hostdev__ int findBlindDataForSemantic(GridBlindDataSemantic semantic) const;
 
-    /// @brief Returns a const pointer to the blindData at the specified linear offset.
-    ///
-    /// @warning Pointer might be NULL and the linear offset is assumed to be in the valid range
-    // this method is deprecated !!!!
-    [[deprecated("Use Grid::getBlindData<T>() instead.")]]
-    __hostdev__ const void* blindData(uint32_t n) const
-    {
-        printf("\nnanovdb::Grid::blindData is unsafe and hence deprecated! Please use nanovdb::Grid::getBlindData instead.\n\n");
-        NANOVDB_ASSERT(n < DataType::mBlindMetadataCount);
-        return this->blindMetaData(n).blindData();
-    }
-
     template <typename BlindDataT>
      __hostdev__ const BlindDataT* getBlindData(uint32_t n) const
     {
@@ -2673,9 +2636,10 @@ struct NANOVDB_ALIGN(NANOVDB_DATA_ALIGNMENT) RootData
     __hostdev__ static CoordT KeyToCoord(const KeyT& key)
     {
         static constexpr uint64_t MASK = (1u << 21) - 1; // used to mask out 21 lower bits
-        return CoordT(((key >> 42) & MASK) << ChildT::TOTAL, // x are the upper 21 bits
-                      ((key >> 21) & MASK) << ChildT::TOTAL, // y are the middle 21 bits
-                      ( key        & MASK) << ChildT::TOTAL); // z are the lower 21 bits
+        using CoordValueT = typename CoordT::ValueType;
+        return CoordT(static_cast<CoordValueT>(((key >> 42) & MASK) << ChildT::TOTAL), // x are the upper 21 bits
+                      static_cast<CoordValueT>(((key >> 21) & MASK) << ChildT::TOTAL), // y are the middle 21 bits
+                      static_cast<CoordValueT>(( key        & MASK) << ChildT::TOTAL)); // z are the lower 21 bits
     }
 #else
     using KeyT = CoordT;
@@ -3385,7 +3349,6 @@ public:
             , mParent(parent)
         {
         }
-        ChildIter& operator=(const ChildIter&) = default;
         __hostdev__ NodeT& operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -3427,7 +3390,6 @@ public:
             , mParent(parent)
         {
         }
-        ValueIterator&        operator=(const ValueIterator&) = default;
         __hostdev__ ValueType operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -3466,7 +3428,6 @@ public:
             , mParent(parent)
         {
         }
-        ValueOnIterator&      operator=(const ValueOnIterator&) = default;
         __hostdev__ ValueType operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -3500,7 +3461,6 @@ public:
             , mParent(parent->data())
         {
         }
-        DenseIterator&            operator=(const DenseIterator&) = default;
         __hostdev__ const ChildT* probeChild(ValueType& value) const
         {
             NANOVDB_ASSERT(mParent && bool(*this));
@@ -4013,7 +3973,7 @@ struct NANOVDB_ALIGN(NANOVDB_DATA_ALIGNMENT) LeafData<FpN, CoordT, MaskT, LOG2DI
         return 0;
     }
 
-    __hostdev__ uint8_t       bitWidth() const { return 1 << (BaseT::mFlags >> 5); } // 4,8,16,32 = 2^(2,3,4,5)
+    __hostdev__ uint8_t       bitWidth() const { return uint8_t(1 << (BaseT::mFlags >> 5)); } // 4,8,16,32 = 2^(2,3,4,5)
     __hostdev__ size_t        memUsage() const { return sizeof(*this) + this->bitWidth() * 64; }
     __hostdev__ static size_t memUsage(uint32_t bitWidth) { return 96u + bitWidth * 64; }
     __hostdev__ float         getValue(uint32_t i) const
@@ -4362,7 +4322,6 @@ public:
             , mParent(parent)
         {
         }
-        ValueOnIterator&      operator=(const ValueOnIterator&) = default;
         __hostdev__ ValueType operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -4395,7 +4354,6 @@ public:
             , mParent(parent)
         {
         }
-        ValueOffIterator&     operator=(const ValueOffIterator&) = default;
         __hostdev__ ValueType operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -4429,7 +4387,6 @@ public:
         {
             NANOVDB_ASSERT(parent);
         }
-        ValueIterator&        operator=(const ValueIterator&) = default;
         __hostdev__ ValueType operator*() const
         {
             NANOVDB_ASSERT(*this);
@@ -4792,6 +4749,7 @@ using MaskTree = NanoTree<ValueMask>;
 using BoolTree = NanoTree<bool>;
 using IndexTree = NanoTree<ValueIndex>;
 using OnIndexTree = NanoTree<ValueOnIndex>;
+using HalfTree = NanoTree<Half>;
 
 using FloatGrid = Grid<FloatTree>;
 using Fp4Grid = Grid<Fp4Tree>;
@@ -4812,6 +4770,7 @@ using BoolGrid = Grid<BoolTree>;
 using PointGrid = Grid<Point>;
 using IndexGrid = Grid<IndexTree>;
 using OnIndexGrid = Grid<OnIndexTree>;
+using HalfGrid = Grid<HalfTree>;
 
 // --------------------------> callNanoGrid <------------------------------------
 
@@ -4887,6 +4846,8 @@ auto callNanoGrid(GridDataT *gridData, ArgsT&&... args)
             return OpT::template known<Vec4d>(gridData, args...);
         case GridType::UInt8:
             return OpT::template known<uint8_t>(gridData, args...);
+        case GridType::Half:
+            return OpT::template known<Half>(gridData, args...);
         default:
             return OpT::unknown(gridData, args...);
     }
@@ -5670,7 +5631,8 @@ class GridMetaData
     GridData  mGridData; // 672B
     TreeData  mTreeData; // 64B
     CoordBBox mIndexBBox; // 24B. AABB of active values in index space.
-    uint32_t  mRootTableSize, mPadding{0}; // 8B
+    uint32_t  mRootTableSize; // 4B
+    [[maybe_unused]] uint32_t mPadding{0}; // 4B
 
 public:
     template<typename T>
@@ -6014,7 +5976,7 @@ namespace io {
 ///
 /// @note NONE is the default, ZIP is slow but compact and BLOSC offers a great balance.
 ///
-/// @throw NanoVDB optionally supports ZIP and BLOSC compression and will throw an exception
+/// @throw NanoVDB optionally supports ZIP and will throw an exception
 ///        if its support is required but missing.
 enum class Codec : uint16_t { NONE = 0,
                               ZIP = 1,
@@ -6095,12 +6057,12 @@ struct FileMetaData
 // is used for tools like nanovdb_print.
 
 ///
-/// @brief This is a standalone alternative to io::writeGrid(...,Codec::NONE) defined in util/IO.h
+/// @brief This is a standalone alternative to io::writeGrid(...,Codec::NONE) defined in io/IO.h
 ///        Unlike the latter this function has no dependencies at all, not even NanoVDB.h, so it also
 ///        works if client code only includes PNanoVDB.h!
 ///
 /// @details Writes a raw NanoVDB buffer, possibly with multiple grids, to a stream WITHOUT compression.
-///          It follows all the conventions in util/IO.h so the stream can be read by all existing client
+///          It follows all the conventions in io/IO.h so the stream can be read by all existing client
 ///          code of NanoVDB.
 ///
 /// @note This method will always write uncompressed grids to the stream, i.e. Blosc or ZIP compression
@@ -6121,7 +6083,7 @@ void writeUncompressedGrid(StreamT& os, const GridData* gridData, bool raw = fal
         FileHeader head{NANOVDB_MAGIC_NUMB, gridData->mVersion, 1u, Codec::NONE};
 #endif
         const char* gridName = gridData->gridName();
-        const uint32_t nameSize = util::strlen(gridName) + 1;// include '\0'
+        const uint32_t nameSize = uint32_t(util::strlen(gridName) + 1);// include '\0'
         const TreeData* treeData = (const TreeData*)(gridData->treePtr());
         NANOVDB_ASSERT(gridData->mBlindMetadataCount <= uint32_t( 1u << 16 ));// due to uint32_t -> uin16_t conversion
         FileMetaData meta{gridData->mGridSize, gridData->mGridSize, 0u, treeData->mVoxelCount,
@@ -6178,7 +6140,7 @@ void writeUncompressedGrid(StreamT& os, const GridData* gridData, const ValueT *
         FileHeader head{NANOVDB_MAGIC_NUMB, gridData->mVersion, 1u/*grid count*/, Codec::NONE};
 #endif
         const char* gridName = gridData->gridName();
-        const uint32_t nameSize = util::strlen(gridName) + 1;// include '\0'
+        const uint32_t nameSize = uint32_t(util::strlen(gridName) + 1);// include '\0'
         const TreeData* treeData = (const TreeData*)(gridData->treePtr());
         FileMetaData meta{gridSize, gridSize, 0u, treeData->mVoxelCount,
                           gridData->mGridType, gridData->mGridClass, gridData->mWorldBBox,
@@ -6527,15 +6489,15 @@ struct GetNodeInfo
     {
         return NodeInfo{3u, NanoUpper<BuildT>::DIM, tile.value, tile.value, static_cast<FloatType>(tile.value), 0, CoordBBox::createCube(tile.origin(), NanoUpper<BuildT>::DIM)};
     }
-    __hostdev__ static Type get(const NanoUpper<BuildT>& node, uint32_t n)
+    __hostdev__ static Type get(const NanoUpper<BuildT>& node, uint32_t)
     {
         return NodeInfo{2u, node.dim(), node.minimum(), node.maximum(), node.average(), node.stdDeviation(), node.bbox()};
     }
-    __hostdev__ static Type get(const NanoLower<BuildT>& node, uint32_t n)
+    __hostdev__ static Type get(const NanoLower<BuildT>& node, uint32_t)
     {
         return NodeInfo{1u, node.dim(), node.minimum(), node.maximum(), node.average(), node.stdDeviation(), node.bbox()};
     }
-    __hostdev__ static Type get(const NanoLeaf<BuildT>& leaf, uint32_t n)
+    __hostdev__ static Type get(const NanoLeaf<BuildT>& leaf, uint32_t)
     {
         return NodeInfo{0u, leaf.dim(), leaf.minimum(), leaf.maximum(), leaf.average(), leaf.stdDeviation(), leaf.bbox()};
     }
