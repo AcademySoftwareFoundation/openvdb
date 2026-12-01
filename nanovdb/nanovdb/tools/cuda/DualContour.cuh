@@ -399,7 +399,9 @@ struct GatherFunctor
                                                      view.jumpMap() + vb * VBM::JumpMapLength,
                                                      1 + localBlock * MaxThreadsPerBlock, int(threadIdx.x),
                                                      leafIndex, voxelOffset);
-        if (leafIndex == VBM::UnusedLeafIndex) return; // unreachable after the voxelCount test
+        // unreachable after the voxelCount test: debug builds trap, release builds skip the voxel
+        NANOVDB_ASSERT(leafIndex != VBM::UnusedLeafIndex);
+        if (leafIndex == VBM::UnusedLeafIndex) return;
         uint64_t stencil[27]; // value indices of the grid, 0 for inactive neighbors
         VBM::template computeBoxStencil<ValueOnIndex>(grid, leafIndex, voxelOffset, stencil);
 
@@ -715,8 +717,9 @@ struct FillFunctor
 // summed into its cluster and one vertex is solved per cluster, clamped to the cluster's box (its block, or
 // its cell); quads whose cells collapsed onto one vertex then degenerate and are dropped. Every grid has its
 // own range of cluster keys, so clusters never span grids. The QEF sums use double atomics, whose order
-// varies from run to run, so the decimated vertex positions can differ in their last bits; the adaptive
-// pass sums its block normals in fixed point, so which blocks collapse does not vary. This is a
+// varies from run to run, so the decimated vertex positions can differ in their last bits (and so can the
+// winding of a near-degenerate triangle oriented from them); the adaptive pass sums its block normals in
+// fixed point, so which blocks collapse, and which triangles are emitted, does not vary. This is a
 // single-level form of the octree simplification of Ju et al. 2002.
 
 /// @brief Per-grid parameters of the cluster keys, one row per grid of the chunk: the grid's key origin
@@ -726,6 +729,9 @@ enum GridKeyParam : int { KeyOriginX = 0, KeyOriginY, KeyOriginZ, KeySpanY, KeyS
 
 /// @brief Per-grid surface-cell bounds: min x, y, z, then max x, y, z
 constexpr int GridBoundCount = 6;
+
+/// @brief Lanes of a CUDA warp, for SurfaceBoundsFunctor's warp reduction
+constexpr int WarpSize = 32;
 
 /// @brief Bound on a grid's key range. With every term of a chunk's unsigned key-range scan below it,
 ///        the first partial sum past INT64_MAX is still below 2^64, so it does not wrap unseen.
@@ -759,12 +765,13 @@ struct CellKeyFrame
 
 /// @brief Per-grid bounds [min x, y, z, max x, y, z] of the surface-cell coordinates (initialised to
 ///        [INT32_MAX, INT32_MIN]). Surface cells are grouped by grid, so almost every warp holds one grid: it then
-///        reduces in registers and issues one atomic per bound rather than 32 contending ones.
+///        reduces in registers and issues one atomic per bound rather than WarpSize contending ones.
 struct SurfaceBoundsFunctor
 {
     static constexpr int MaxThreadsPerBlock = 256;
     static constexpr int MinBlocksPerMultiprocessor = 1;
-    static_assert(MaxThreadsPerBlock % 32 == 0, "the reduction works on whole warps");
+    static_assert(MaxThreadsPerBlock % WarpSize == 0, "the reduction works on whole warps");
+    static_assert(WarpSize == 32, "fullMask covers a 32-lane warp");
 
     __device__ void operator()(uint64_t n, const int32_t* surfaceCells, const int32_t* surfaceGrid, int32_t gridBegin,
                                const int32_t* voxelCoord, int32_t* bounds) const
@@ -779,17 +786,18 @@ struct SurfaceBoundsFunctor
         // every lane of a warp whose last index is in range got past the return above, so the warp
         // can synchronize as a whole
         constexpr unsigned fullMask = 0xffffffffu;
-        const bool fullWarp = (i - (threadIdx.x & 31)) + 32 <= n;
+        const uint32_t lane = threadIdx.x & (WarpSize - 1);
+        const bool fullWarp = (i - lane) + WarpSize <= n;
         if (fullWarp && __all_sync(fullMask, g == __shfl_sync(fullMask, g, 0))) {
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
+            for (int offset = WarpSize / 2; offset > 0; offset >>= 1) {
 #pragma unroll
                 for (int axis = 0; axis < 3; ++axis) {
                     lo[axis] = min(lo[axis], __shfl_xor_sync(fullMask, lo[axis], offset));
                     hi[axis] = max(hi[axis], __shfl_xor_sync(fullMask, hi[axis], offset));
                 }
             }
-            if ((threadIdx.x & 31) != 0) return;
+            if (lane != 0) return;
         }
         int32_t* gridBounds = bounds + int64_t(g - gridBegin) * GridBoundCount;
 #pragma unroll
@@ -957,8 +965,8 @@ struct CellNormalFunctor
 };
 
 /// @brief Fixed-point scale of the block normal sums. Integer atomics give the same sum in any order;
-///        a unit-normal component scales to at most 2^32, so a chunk's fewer than 2^31 cells sum
-///        to less than 2^63.
+///        a unit-normal component, clamped to [-1, 1] (rsqrtf can overshoot by an ulp or two),
+///        scales to at most 2^32, so a chunk's fewer than 2^31 cells sum to less than 2^63.
 constexpr double NormalSumScale = 4294967296.0; // 2^32
 
 /// @brief Sum the cell normals (in fixed point) and count the cells of each coarse block.
@@ -975,7 +983,8 @@ struct BlockNormalSumFunctor
         const int64_t b = blockOfCell[i];
 #pragma unroll
         for (int axis = 0; axis < 3; ++axis) // two's-complement wrap-around adds signed values correctly
-            atomicAdd(&blockNormalSum[b * 3 + axis], (unsigned long long)llrint(double(cellNormals[i][axis]) * NormalSumScale));
+            atomicAdd(&blockNormalSum[b * 3 + axis],
+                      (unsigned long long)llrint(fmin(fmax(double(cellNormals[i][axis]), -1.0), 1.0) * NormalSumScale));
         atomicAdd(&blockCellCount[b], 1u);
     }
 };
@@ -1220,7 +1229,9 @@ public:
     /// @param d_grid   Device ValueOnIndex grid without active tiles that indexes exactly its
     ///                 active voxels (as NanoVDB's CUDA builders produce)
     /// @param d_field  Device sidecar indexed by value index: d_field[v] is the value of the
-    ///                 voxel with value index v >= 1 (d_field[0] is not read)
+    ///                 voxel with value index v >= 1 (d_field[0] is not read). The values must be
+    ///                 finite; they are not checked, and a NaN or infinity can yield NaN vertices
+    ///                 or normals, so leave voxels without data inactive.
     /// @param xform    Vertex transform from index space (default: the grid's map); see
     ///                 DualContourIndexToWorld for the members it needs
     /// @throw std::runtime_error if d_grid or d_field is null, or the grid has active tiles
@@ -1232,7 +1243,8 @@ public:
     ///                      grids, like the single grid's, must have no active tiles
     /// @param hostEntries   The same entry source on the host (or any host entry source giving
     ///                      the same voxelCount(g) and blockBase(g)); used to plan the chunks
-    /// @param d_field       Device array of the grids' values
+    /// @param d_field       Device array of the grids' values, which must be finite as for the
+    ///                      single-grid overload
     /// @param d_fieldOffsets Optional device array of gridCount offsets: the voxel with value index
     ///                      v >= 1 of grid g has value d_field[d_fieldOffsets[g] + v]. If null, the
     ///                      grids' values are packed back to back without background entries:
