@@ -509,6 +509,9 @@ struct SelectionMaskFunctor
 {
     // Intended to be called via nanovdb::util::cuda::lambdaKernel, with one warp (32 threads) per leaf: the thread
     // count is a multiple of 32, so warps past the last leaf exit whole, and the full-mask ballot below is safe
+    // srcGrid is the source grid, before any split. grid is the grid being split: srcGrid itself, or a subset of it
+    // produced by earlier splits, with its own value numbering. srcLabels is indexed by the value indices of srcGrid,
+    // and is never split: every split reads the same labels
     __device__
     void operator()(
         size_t tID,
@@ -521,11 +524,12 @@ struct SelectionMaskFunctor
         const size_t leafID = tID >> 5;   // tID / 32
         const uint32_t lane = tID & 31;   // tID % 32
         const auto& leaf = grid->tree().template getFirstNode<0>()[leafID];
-        // grid is srcGrid or was split off from it, and may number its values differently. A split drops voxels but
-        // never moves them, so voxel n of this leaf is voxel n of the source leaf with the same origin, whose value
-        // indices index the labels
+        // leaf and srcLeaf cover the same region of space but are different nodes: leaf is a node of grid, srcLeaf the
+        // node of srcGrid with the same origin, generally at a different leafID and with more active voxels
         const auto* srcLeaf = srcGrid->tree().root().probeLeaf(leaf.origin());
         NANOVDB_ASSERT(srcLeaf);
+        // Whether voxel n is in grid comes from leaf; its label comes from srcLeaf, since srcLabels is indexed only by
+        // the value indices of srcGrid
         // Compared as uint64_t: pivot may not fit in a narrow LabelT, and a narrow label would otherwise promote to int
         auto selected = [&](uint32_t n) {
             return leaf.isActive(n) && uint64_t(srcLabels[srcLeaf->getValue(n)]) < pivot; };
