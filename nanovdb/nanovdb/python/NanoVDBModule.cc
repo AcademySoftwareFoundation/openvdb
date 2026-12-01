@@ -16,6 +16,7 @@
 
 #include "PyBuildGrid.h"
 #include "PyGridHandle.h"
+#include "PyHalf.h"
 #include "PyIO.h"
 #include "PyMath.h"
 #include "PyTools.h"
@@ -944,7 +945,7 @@ template<typename BuildT> nb::class_<DefaultReadAccessor<BuildT>> defineAccessor
 {
     // Use the decoded value type (nanovdb::BuildToValueMap<BuildT>::Type)
     // rather than DefaultReadAccessor<BuildT>::ValueType. For ordinary types
-    // (float/double/Int*/Vec*) the two are identical, but for Half / Fp* the
+    // (float/double/Int*/Vec*/Half) the two are identical, but for Fp* the
     // accessor decodes to float on read, for ValueIndex/OnIndex it returns
     // uint64, and for ValueMask / bool it returns bool. The probeValue out-
     // parameter and the Python return type both want the decoded form.
@@ -985,31 +986,12 @@ template<typename BuildT> nb::class_<DefaultReadAccessor<BuildT>> defineAccessor
     return accessor;
 }
 
-template<typename BuildT> void defineScalarAccessor(nb::module_& m, const char* name)
+template<typename BuildT> nb::class_<DefaultReadAccessor<BuildT>> defineSettableAccessor(nb::module_& m, const char* name)
 {
     using ValueType = typename DefaultReadAccessor<BuildT>::ValueType;
     using CoordType = typename DefaultReadAccessor<BuildT>::CoordType;
 
-    defineAccessor<BuildT>(m, name)
-        .def("getNodeInfo", &DefaultReadAccessor<BuildT>::getNodeInfo, "ijk"_a,
-             "Return a NodeInfo describing the deepest tree node covering ijk.")
-        .def(
-            "setVoxel",
-            [](DefaultReadAccessor<BuildT>& accessor, const CoordType& ijk, const ValueType& v) {
-                using OpT = SetVoxel<BuildT>;
-                accessor.template set<OpT>(ijk, v);
-            },
-            "ijk"_a,
-            "v"_a,
-            "Set the value at ijk to v and mark the voxel active.");
-}
-
-template<typename BuildT> void defineVectorAccessor(nb::module_& m, const char* name)
-{
-    using ValueType = typename DefaultReadAccessor<BuildT>::ValueType;
-    using CoordType = typename DefaultReadAccessor<BuildT>::CoordType;
-
-    defineAccessor<BuildT>(m, name).def(
+    return defineAccessor<BuildT>(m, name).def(
         "setVoxel",
         [](DefaultReadAccessor<BuildT>& accessor, const CoordType& ijk, const ValueType& v) {
             using OpT = SetVoxel<BuildT>;
@@ -1017,7 +999,14 @@ template<typename BuildT> void defineVectorAccessor(nb::module_& m, const char* 
         },
         "ijk"_a,
         "v"_a,
-        "Set the vector value at ijk to v and mark the voxel active.");
+        "Set the value at ijk to v and mark the voxel active.");
+}
+
+template<typename BuildT> void defineScalarAccessor(nb::module_& m, const char* name)
+{
+    defineSettableAccessor<BuildT>(m, name)
+        .def("getNodeInfo", &DefaultReadAccessor<BuildT>::getNodeInfo, "ijk"_a,
+             "Return a NodeInfo describing the deepest tree node covering ijk.");
 }
 
 template<typename BuildT> void defineNodeInfo(nb::module_& m, const char* name)
@@ -1174,6 +1163,13 @@ NB_MODULE(nanovdb, m)
     defineNanoRoot<T>(m,  #Suffix "Root");                         \
     defineNanoTree<T>(m,  #Suffix "Tree");                         \
     defineNodeManager<T>(m, #Suffix "NodeManager");
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)   \
+    defineNanoLeaf<T>(m,  #Suffix "Leaf");                         \
+    defineNanoLower<T>(m, #Suffix "Lower");                        \
+    defineNanoUpper<T>(m, #Suffix "Upper");                        \
+    defineNanoRoot<T>(m,  #Suffix "Root");                         \
+    defineNanoTree<T>(m,  #Suffix "Tree");                         \
+    defineNodeManager<T>(m, #Suffix "NodeManager");
 #define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum)  \
     defineNanoLeaf<T>(m,  #Suffix "Leaf");                         \
     defineNanoLower<T>(m, #Suffix "Lower");                        \
@@ -1198,7 +1194,10 @@ NB_MODULE(nanovdb, m)
     defineNodeInfo<T>(m, #Suffix "NodeInfo");
 #define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) \
     defineNanoGrid<T>(m, #Suffix "Grid");                      \
-    defineVectorAccessor<T>(m, AccessorName);
+    defineSettableAccessor<T>(m, AccessorName);
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)   \
+    defineNanoGrid<T>(m, #Suffix "Grid");                      \
+    defineSettableAccessor<T>(m, #Suffix "ReadAccessor");
 #define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum) \
     defineNanoGrid<T>(m, #Suffix "Grid");                      \
     defineAccessor<T>(m, #Suffix "ReadAccessor");

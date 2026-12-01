@@ -1,6 +1,7 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 #include "PyGridStats.h"
+#include "PyHalf.h"
 
 #include <nanobind/stl/string.h>
 
@@ -182,12 +183,15 @@ void defineGridStatsModule(nb::module_& toolsModule)
 {
     // Per-BuildT Extrema + Stats. One pair per scalar/vector BuildT — the
     // value types are all distinct so we get N pairs of new Python classes.
+    // Half gets Extrema only, matching the C++ Extrema<Half> specialization.
 #define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum)             \
     defineExtrema<T>(toolsModule, #Suffix "Extrema");                          \
     defineStats<T>(toolsModule,   #Suffix "Stats");
 #define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) \
     defineExtrema<T>(toolsModule, #Suffix "Extrema");                            \
     defineStats<T>(toolsModule,   #Suffix "Stats");
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)               \
+    defineExtrema<T>(toolsModule, #Suffix "Extrema");
 #include "BuildTypes.def"
 
     // Polymorphic updateGridStats. Accepts any bound NanoGrid<BuildT> (via
@@ -223,6 +227,11 @@ void defineGridStatsModule(nb::module_& toolsModule)
     toolsModule.def("getExtrema", &pyGetExtrema<T>,                              \
         "grid"_a, "bbox"_a, nb::call_guard<nb::gil_scoped_release>(),            \
         "Return the Extrema of all values in the grid that intersect "           \
+        "the given bbox.");
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)               \
+    toolsModule.def("getExtrema", &pyGetExtrema<T>,                            \
+        "grid"_a, "bbox"_a, nb::call_guard<nb::gil_scoped_release>(),          \
+        "Return the Extrema of all values in the grid that intersect "         \
         "the given bbox.");
 #include "BuildTypes.def"
 }

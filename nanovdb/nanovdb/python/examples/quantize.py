@@ -7,6 +7,8 @@ counterparts of the regular grid types. Fp4 / Fp8 / Fp16 use a fixed
 bit-width per voxel. FpN picks the bit-width per leaf so each leaf
 hits a user-supplied tolerance (the "oracle"). Smaller bit widths
 give smaller files at the cost of approximation error.
+nanovdb.tools.createNanoGridHalf converts to IEEE 754 half precision
+instead, for comparison.
 
 Run with: python quantize.py
 """
@@ -23,6 +25,14 @@ def main():
     src_grid = src_handle.grid()
     print(f"Source FloatGrid: {gridSize_in_kb(src_handle):.1f} KB, "
           f"active voxels = {src_grid.activeVoxelCount()}")
+
+    # Half precision: 16-bit IEEE 754 floats. Unlike Fp16, which quantizes
+    # each leaf against that leaf's own value range, Half keeps a float
+    # format, stays writable through setVoxel, and leaf_values() views it
+    # as numpy.float16.
+    h_half = nanovdb.tools.createNanoGridHalf(src_grid)
+    print(f"  Half (IEEE 754 16-bit): {gridSize_in_kb(h_half):.1f} KB, "
+          f"active voxels = {h_half.grid().activeVoxelCount()}")
 
     # Fixed-width quantization. Each subsequent format roughly halves
     # the per-voxel storage cost; dithering optional.

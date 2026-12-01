@@ -2098,6 +2098,78 @@ class TestCreateNanoGridQuantized(unittest.TestCase):
         self.assertEqual(h.grid().activeVoxelCount(), 5)
 
 
+class TestHalfGrid(unittest.TestCase):
+    """NanoGrid<Half>: IEEE 754 half precision, converted from float or double grids."""
+
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        self.np = np
+        self.src = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20).grid()
+        self.handle = nanovdb.tools.createNanoGridHalf(self.src)
+        self.grid = self.handle.grid()
+
+    def test_convert(self):
+        self.assertIsInstance(self.grid, nanovdb.HalfGrid)
+        self.assertIsInstance(self.handle[0], nanovdb.HalfGrid)
+        self.assertEqual(self.handle.gridType(0), nanovdb.GridType.Half)
+        self.assertEqual(self.grid.activeVoxelCount(), self.src.activeVoxelCount())
+        double = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Double, 20).grid()
+        self.assertIsInstance(nanovdb.tools.createNanoGridHalf(double).grid(), nanovdb.HalfGrid)
+        self.assertRaises(TypeError, nanovdb.tools.createNanoGridHalf, self.handle)
+
+    def test_values_match_numpy_float16(self):
+        np = self.np
+        values = self.grid.leaf_values()
+        self.assertEqual(values.dtype, np.float16)
+        expected = self.src.leaf_values().astype(np.float16)
+        self.assertTrue(np.array_equal(values.view(np.uint16), expected.view(np.uint16)))
+
+    def test_accessor(self):
+        np = self.np
+        acc = self.grid.getAccessor()
+        ijk = nanovdb.math.Coord(20, 0, 0)
+        self.assertTrue(acc.isActive(ijk))
+        self.assertEqual(acc.probeValue(ijk), (acc.getValue(ijk), True))
+        # setVoxel rounds like numpy.float16: ties to even, subnormals kept,
+        # overflow to infinity.
+        for v in (0.1, -2.5e-3, 1.0e-6, 6.0e-8, 65519.0, 70000.0):
+            acc.setVoxel(ijk, v)
+            with np.errstate(over="ignore"):
+                expected = float(np.float16(v))
+            self.assertEqual(acc(ijk), expected)
+        # leaf_values() views the same memory the accessor writes.
+        values = self.grid.leaf_values()
+        before = values.copy()
+        acc.setVoxel(ijk, 0.5)
+        changed = np.argwhere(values != before)
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(values[tuple(changed[0])], np.float16(0.5))
+
+    def test_extrema(self):
+        np = self.np
+        e = nanovdb.tools.getExtrema(self.grid, self.grid.indexBBox())
+        self.assertIsInstance(e, nanovdb.tools.HalfExtrema)
+        f = nanovdb.tools.getExtrema(self.src, self.src.indexBBox())
+        self.assertEqual(e.min(), float(np.float16(f.min())))
+        self.assertEqual(e.max(), float(np.float16(f.max())))
+        self.assertFalse(hasattr(nanovdb.tools, "HalfStats"))
+
+    def test_checksum_validate_and_io(self):
+        self.assertTrue(nanovdb.tools.validateChecksum(self.grid))
+        self.assertTrue(nanovdb.tools.validateGrids(self.handle, nanovdb.CheckMode.Full, False))
+        ijk = nanovdb.math.Coord(20, 0, 0)
+        expected = self.grid.getAccessor()(ijk)
+        with tempfile.TemporaryDirectory() as tmp:
+            fileName = os.path.join(tmp, "half.nvdb")
+            nanovdb.io.writeGrid(fileName, self.handle)
+            read = nanovdb.io.readGrid(fileName).grid()
+        self.assertIsInstance(read, nanovdb.HalfGrid)
+        self.assertEqual(read.getAccessor()(ijk), expected)
+
+
 class TestCreateNanoGridIndex(unittest.TestCase):
     """Phase 5b/5c: tools.createNanoGridIndex / OnIndex with broad source set."""
 

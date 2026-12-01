@@ -127,6 +127,23 @@ nb::object createNanoGridFpX(nb::handle       py_src,
     throw nb::type_error(msg.c_str());
 }
 
+// ----- Half -----
+//
+// C++ signature: createNanoGrid<SrcGridT, Half, BufferT>(srcGrid, sMode,
+// cMode, verbose, buffer). CreateNanoGrid converts float and double source
+// values to half precision, rounding to nearest, ties to even.
+nb::object createNanoGridHalf(nb::handle py_src, tools::StatsMode sMode, CheckMode cMode, int verbose)
+{
+    auto convert = [&](const auto& src) {
+        using SrcGridT = std::decay_t<decltype(src)>;
+        return tools::createNanoGrid<SrcGridT, Half, HostBuffer>(src, sMode, cMode, verbose);
+    };
+    if (auto r = convertSourceGrid<float>(py_src, convert); r.is_valid()) return r;
+    if (auto r = convertSourceGrid<double>(py_src, convert); r.is_valid()) return r;
+    throw nb::type_error("createNanoGridHalf: source must be a FloatGrid, DoubleGrid, or the matching "
+                         "nanovdb.tools.build.* mutable grid.");
+}
+
 // ----- FpN (variable bit-width) -----
 //
 // C++ signature: createNanoGrid<SrcGridT, FpN, OracleT, BufferT>(srcGrid,
@@ -403,6 +420,14 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "Quantize a NanoGrid<float> or nanovdb.tools.build.FloatGrid into a NanoGrid<Fp16> (16 bits "
         "per voxel). ditherOn adds sub-quantum noise.");
+
+    // ------ Half precision ------
+    toolsModule.def("createNanoGridHalf", &createNanoGridHalf,
+        "src"_a, "sMode"_a = tools::StatsMode::Default,
+        "cMode"_a = CheckMode::Default, "verbose"_a = 0,
+        "Convert a FloatGrid, DoubleGrid or matching nanovdb.tools.build "
+        "grid into a NanoGrid<Half> (IEEE 754 half precision, 16 bits per "
+        "voxel), rounding each value to nearest, ties to even.");
 
     // ------ Variable bit-width: FpN with AbsDiff or RelDiff oracle ------
     //

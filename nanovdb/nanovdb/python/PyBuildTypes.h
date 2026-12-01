@@ -20,6 +20,8 @@ auto callPyBuildT(nanovdb::GridType gridType, ArgsT&&... args)
     case nanovdb::GridType::GridTypeEnum: return OpT::template known<T>(args...);
 #define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) \
     case nanovdb::GridType::GridTypeEnum: return OpT::template known<T>(args...);
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)               \
+    case nanovdb::GridType::GridTypeEnum: return OpT::template known<T>(args...);
 #define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum)              \
     case nanovdb::GridType::GridTypeEnum: return OpT::template known<T>(args...);
 #define NANOVDB_PY_FOR_EACH_READONLY_BUILDT(T, Suffix, GridTypeEnum)           \

@@ -11,11 +11,20 @@
 #include <nanovdb/NodeManager.h>
 #include <nanovdb/HostBuffer.h>
 
+#include "PyHalf.h"
+
 #include <type_traits>  // std::is_arithmetic_v, std::enable_if
 
 namespace nb = nanobind;
 
 namespace pynanovdb {
+
+// True when the leaf carries a plain ValueT mValues[512] that NumPy can view
+// directly: the arithmetic BuildTs, and Half as float16.
+template<typename BuildT>
+inline constexpr bool hasLeafValueArray =
+    (std::is_arithmetic_v<typename nanovdb::NanoLeaf<BuildT>::ValueType> && !nanovdb::BuildTraits<BuildT>::is_special) ||
+    std::is_same_v<BuildT, nanovdb::Half>;
 
 // -------------------- NanoLeaf<BuildT> --------------------
 //
@@ -108,14 +117,14 @@ template<typename BuildT> void defineNanoLeaf(nb::module_& m, const char* name)
 
     // Zero-copy 512-element NumPy view of mValues. Only enabled for
     // BuildTs whose ValueType is a primitive arithmetic type (float,
-    // double, int*). For Fp* / Index / Mask / bool / Point the leaf uses
+    // double, int*) or Half (viewed as float16). For Fp* / Index / Mask /
+    // bool / Point the leaf uses
     // packed / mask / void layouts. For Vec3f / Vec3d / Vec4f / Vec4d /
     // Vec3u8 / Vec3u16 / Rgba8 the leaf carries a struct array that
     // nanobind's ndarray can't represent directly — those would need a
     // flattened (count, dim) component-typed view which a follow-up can
     // add. Users can still walk every leaf via the bound getValue().
-    if constexpr (std::is_arithmetic_v<ValueT>
-                  && !nanovdb::BuildTraits<BuildT>::is_special) {
+    if constexpr (hasLeafValueArray<BuildT>) {
         cls.def("values",
             [](nb::handle py_self) {
                 auto& leaf = nb::cast<LeafT&>(py_self);
@@ -460,8 +469,7 @@ struct PyLeafValuesBinder
 template<typename BuildT>
 struct PyLeafValuesBinder<BuildT,
     typename std::enable_if<
-        std::is_arithmetic_v<typename nanovdb::NanoLeaf<BuildT>::ValueType>
-        && !nanovdb::BuildTraits<BuildT>::is_special>::type>
+        hasLeafValueArray<BuildT>>::type>
 {
     template<typename ClsT>
     static void apply(ClsT& cls)
@@ -509,7 +517,8 @@ struct PyLeafValuesBinder<BuildT,
             "Return a zero-copy (N_leaves, 512) NumPy view of every leaf's "
             "values, in breadth-first leaf order. Available only for "
             "BuildTs whose leaf layout carries T mValues[512] (i.e. not "
-            "Fp*, Index, Mask, bool, or Point) and only on breadth-first "
+            "Fp*, Index, Mask, bool, or Point; Half grids give float16) "
+            "and only on breadth-first "
             "grids. Returns an empty (0, 512) array for grids with no "
             "leaves. The view keeps the grid alive.");
     }
