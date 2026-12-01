@@ -933,7 +933,9 @@ uint64_t MeshToGrid<BuildT, ResourceT>::countTouchedUpperChildren()
     if (mBoxTrianglePairCount == 0) return 0;
     const uint32_t tileCount = static_cast<uint32_t>(mUniqueRootTileCount);
     BufT<Mask<5>> upperMasks(mStream, this->ref(), tileCount, nanovdb::cuda::noInit);
+    if (upperMasks.data() == nullptr) throw std::runtime_error("Failed to allocate upper child count masks");
     BufT<unsigned long long> count(mStream, this->ref(), 1, nanovdb::cuda::noInit);
+    if (count.data() == nullptr) throw std::runtime_error("Failed to allocate upper child count");
     cudaCheck(cudaMemsetAsync(upperMasks.data(), 0, upperMasks.size_bytes(), mStream));
     cudaCheck(cudaMemsetAsync(count.data(), 0, count.size_bytes(), mStream));
     util::cuda::lambdaKernel<<<numBlocks(mBoxTrianglePairCount), mNumThreads, 0, mStream>>>(

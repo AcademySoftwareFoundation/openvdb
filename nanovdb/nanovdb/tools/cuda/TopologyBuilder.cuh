@@ -512,11 +512,15 @@ private:
             throw std::logic_error(std::string("TopologyBuilder::") + caller + " requires buildInternalMasks, allocateLowerMasks or allocateInternalMaskBuffers first");
     }
     /// @brief Sparse lower masks claim rows with compute capability 7.0 features, so the image
-    ///        loaded for the current device must target 7.0 or newer (see LowerMasks.cuh)
+    ///        loaded for the current device must target 7.0 or newer (see LowerMasks.cuh for the
+    ///        requirement this places on every translation unit)
     static void requireClaimCapableImage()
     {
-        cudaFuncAttributes attr;
-        cudaCheck(cudaFuncGetAttributes(&attr, util::morphology::cuda::lowerMasksProbeKernel<>));
+        cudaFuncAttributes attr{};
+        if (const cudaError_t err = cudaFuncGetAttributes(&attr, util::morphology::cuda::lowerMasksProbeKernel<>); err != cudaSuccess) {
+            (void)cudaGetLastError();
+            throw std::runtime_error(std::string("TopologyBuilder::buildInternalMasks found no kernel image for the current device: ") + cudaGetErrorString(err));
+        }
         if (attr.ptxVersion < util::morphology::cuda::SparseLowerMasksMinMajor * 10)
             throw std::runtime_error("TopologyBuilder::buildInternalMasks, and so the CUDA topology tools, require kernels compiled for compute capability 7.0 or newer");
     }
