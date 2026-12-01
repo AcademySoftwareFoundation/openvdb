@@ -26,8 +26,10 @@
     newer. For older targets the claim compiles to a trap, so builds that also target them still
     compile, and TopologyBuilder::allocateLowerMasks throws unless the image the driver loads for
     the current device targets 7.0 or newer. That image decides, not the device: PTX for an older
-    target that the driver JIT-compiles for a newer device still traps. DenseLowerMasks, and so
-    the deprecated dense path, has no such requirement.
+    target that the driver JIT-compiles for a newer device still traps. The check probes one
+    translation unit's image, so every translation unit that includes this header must be compiled
+    for the same CUDA architectures. DenseLowerMasks, and so the deprecated dense path, has no such
+    requirement.
 
     \warning The header file contains cuda device code so be sure
              to only include it in .cu files (or other .cuh files)
@@ -56,7 +58,7 @@ namespace nanovdb::util::morphology::cuda {
 static constexpr int SparseLowerMasksMinMajor = 7;
 
 /// @brief Empty kernel whose cudaFuncAttributes::ptxVersion is the virtual architecture of the
-///        image the driver loads for this translation unit on the current device
+///        image the driver loads on the current device for a translation unit that includes this header
 template <int = 0>
 __global__ void lowerMasksProbeKernel() {}
 
