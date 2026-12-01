@@ -238,6 +238,35 @@ class TestVec4(unittest.TestCase):
         self.assertEqual(c * 5.0, nanovdb.math.Vec4d(10.0, 15.0, 20.0, 25.0))
         self.assertEqual(c.lengthSqr(), 54.0)
 
+    def test_int(self):
+        a = nanovdb.math.Vec4i(7, -7, 9, 0)
+        self.assertEqual(a[1], -7)
+        self.assertEqual(a + nanovdb.math.Vec4i(1), nanovdb.math.Vec4i(8, -6, 10, 1))
+        self.assertEqual(a.lengthSqr(), 179)
+        # Integer division truncates toward zero, per component.
+        self.assertEqual(a / 2, nanovdb.math.Vec4i(3, -3, 4, 0))
+        self.assertEqual(a.min(), -7)
+        self.assertEqual(a.max(), 9)
+        self.assertFalse(hasattr(a, "normalize"))
+        self.assertFalse(hasattr(a, "round"))
+
+    def test_min_max(self):
+        for Vec4 in (nanovdb.math.Vec4f, nanovdb.math.Vec4d):
+            v = Vec4(2.0, -3.5, 7.25, 0.0)
+            self.assertEqual(v.min(), -3.5)
+            self.assertEqual(v.max(), 7.25)
+
+    def test_floor_ceil_round(self):
+        for Vec4 in (nanovdb.math.Vec4f, nanovdb.math.Vec4d):
+            v = Vec4(1.5, -1.5, 2.25, -2.75)
+            self.assertIsInstance(v.floor(), nanovdb.math.Vec4i)
+            self.assertEqual(v.floor(), nanovdb.math.Vec4i(1, -2, 2, -3))
+            self.assertEqual(v.ceil(), nanovdb.math.Vec4i(2, -1, 3, -2))
+            # Halfway cases round toward +inf, matching Vec3.round().
+            self.assertEqual(v.round(), nanovdb.math.Vec4i(2, -1, 2, -3))
+            v3 = nanovdb.math.Vec3d(v[0], v[1], v[2])
+            self.assertEqual([v3.round()[i] for i in range(3)], [v.round()[i] for i in range(3)])
+
 
 class TestRgba8(unittest.TestCase):
     def test(self):

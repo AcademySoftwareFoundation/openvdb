@@ -3,6 +3,7 @@
 #include "PyMath.h"
 
 #include <sstream>
+#include <type_traits>
 
 #include <nanovdb/math/Math.h>
 #include <nanovdb/io/IO.h> // for __repr__
@@ -242,8 +243,8 @@ template<typename T> void defineVec3(nb::module_& m, const char* name, const cha
 
 template<typename T> void defineVec4(nb::module_& m, const char* name, const char* doc)
 {
-    nb::class_<math::Vec4<T>>(m, name, doc)
-        .def(nb::init<>(),
+    nb::class_<math::Vec4<T>> cls(m, name, doc);
+    cls.def(nb::init<>(),
              "Construct a zero-initialized vector.")
         .def(nb::init<T>(), "x"_a,
              "Construct (x, x, x, x).")
@@ -279,9 +280,7 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
         .def("dot", &math::Vec4<T>::template dot<math::Vec4<T>>, "v"_a,
              "Dot product with another vector.")
         .def("lengthSqr", &math::Vec4<T>::lengthSqr,
-             "Squared Euclidean length (cheaper than length()).")
-        .def("length", &math::Vec4<T>::length,
-             "Euclidean length of this vector.")
+             "Squared Euclidean length.")
         .def(-nb::self,
              "Negate every component.")
         .def(nb::self * nb::self, "v"_a,
@@ -304,8 +303,10 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
              "In-place scalar multiply.")
         .def(nb::self /= T(), "s"_a,
              "In-place scalar divide.")
-        .def("normalize", &math::Vec4<T>::normalize,
-             "Scale this vector to unit length in place.")
+        .def("min", &math::Vec4<T>::min,
+             "Smallest single component of this vector.")
+        .def("max", &math::Vec4<T>::max,
+             "Largest single component of this vector.")
         .def("minComponent", &math::Vec4<T>::minComponent, "other"_a,
              "Component-wise minimum with other.")
         .def("maxComponent", &math::Vec4<T>::maxComponent, "other"_a,
@@ -321,6 +322,20 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
             ostr << v;
             return ostr.str();
         });
+
+    // Length, normalization and rounding only apply to floating-point components.
+    if constexpr (std::is_floating_point_v<T>) {
+        cls.def("length", &math::Vec4<T>::length,
+                "Euclidean length of this vector.")
+            .def("normalize", &math::Vec4<T>::normalize,
+                 "Scale this vector to unit length in place.")
+            .def("floor", &math::Vec4<T>::floor,
+                 "Component-wise floor, as a Vec4i.")
+            .def("ceil", &math::Vec4<T>::ceil,
+                 "Component-wise ceiling, as a Vec4i.")
+            .def("round", &math::Vec4<T>::round,
+                 "Component-wise round to the nearest integer, halfway cases toward +inf, as a Vec4i.");
+    }
 }
 
 void defineRgba8(nb::module_& m)
@@ -522,8 +537,10 @@ void defineMathModule(nb::module_& m)
     defineVec3<float>(m, "Vec3f", "Vector class with three float components, similar to openvdb::math::Vec3f");
     defineVec3<double>(m, "Vec3d", "Vector class with three double components, similar to openvdb::math::Vec3d");
 
+    defineVec4<int32_t>(m, "Vec4i", "Vector class with four int32 components, similar to openvdb::math::Vec4i. "
+                                    "Integer division truncates toward zero, as in C++.");
     defineVec4<float>(m, "Vec4f", "Vector class with four float components, similar to openvdb::math::Vec4f");
-    defineVec4<double>(m, "Vec4d", "Vector class with four double components, similar to openvdb::math::Vec4f");
+    defineVec4<double>(m, "Vec4d", "Vector class with four double components, similar to openvdb::math::Vec4d");
 
     defineRgba8(m);
 
