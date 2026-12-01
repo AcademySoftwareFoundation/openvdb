@@ -17,6 +17,7 @@
 #include <openvdb/Grid.h>
 #include <openvdb/math/Math.h>
 #include <openvdb/util/Assert.h>
+#include <openvdb/tree/LeafManager.h>
 
 #include <openvdb/tools/Composite.h> // for csgUnion
 #include <openvdb/tools/GridTransformer.h> // for GridTransformer
@@ -25,6 +26,9 @@
 #include <openvdb/tools/LevelSetFilter.h>// for Filter
 #include <openvdb/tools/LevelSetTracker.h>// for LevelSetTracker
 #include <openvdb/tools/LevelSetUtil.h>// for distanceFieldToSDF and active-voxel segmentation
+
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
 
 #include <algorithm>
 #include <cmath>
@@ -96,6 +100,8 @@ shrinkWrap(PolySoup &&poly,
 ///         and does not require a closed surface.
 ///
 /// @note   This function takes ownership of the contents of vtx, tri, and quad.
+///         Invalid closingThreshold or maxErodeIterations values throw ValueError
+///         before ownership is taken; later failures leave the vectors moved-from.
 ///
 /// @param vtx                   Vector of world-space vertex positions.
 /// @param tri                   Vector of triangle indices.
@@ -143,6 +149,7 @@ public:
 
     /// @brief Start from an offset selected by the closing threshold, then shrink wrap
     ///        to the finest voxel size with one erosion-union step at each finer grid.
+    /// @note Replaces the previous hierarchy on success; preserves it on failure.
     /// @param closingThreshold      Target gap closing size in world units.
     /// @param useConservativeOffset Use radius sqrt(3)*dx instead of dx for each offset.
     /// @param progress              Optional pointer to a progress bar.
@@ -155,6 +162,7 @@ public:
     ///        voxel size. At each finer grid, repeat erosion-union steps until changes
     ///        become small or that grid's iteration limit is reached.
     /// @tparam ProgressT Template parameter of the optional progress bar.
+    /// @note Replaces the previous hierarchy on success; preserves it on failure.
     /// @param closingThreshold      Target gap closing size in world units.
     /// @param maxErodeIterations    Maximum erosion steps per voxel size.
     /// @param useConservativeOffset Use an offset radius of sqrt(3) voxel widths for
@@ -165,6 +173,17 @@ public:
                  int maxErodeIterations,
                  bool useConservativeOffset = false,
                  ProgressT *progress = nullptr);
+
+    /// @brief Throws ValueError unless the parameters of the threshold-seeded
+    ///        process() overload are valid.
+    /// @param closingThreshold Must be finite and nonnegative.
+    static void validateParameters(float closingThreshold);
+
+    /// @brief Throws ValueError unless the parameters of the iterative process()
+    ///        overload are valid.
+    /// @param closingThreshold   Must be finite and nonnegative.
+    /// @param maxErodeIterations Must be at least one.
+    static void validateParameters(float closingThreshold, int maxErodeIterations);
 
     /// @brief Number of shrink wrap grids generated, i.e. depth of the LOD hierarchy.
     size_t gridCount() const {return mGrids.size();}
@@ -216,6 +235,8 @@ private:
     PolySoup mPoly;
     float mMinVoxelSize, mMaxVoxelSize, mHalfWidth;
     std::vector<typename GridType::Ptr> mGrids;// fine(0) -> coarse grids(size-1)
+    // Refinement state for the working grid in process(), not a property of mGrids:
+    // set by process() and upsample(), read and cleared by constrainedErode().
     bool mIsGridSDF;
 
     /// @brief Offset radius for the chosen voxel size and containment setting.
@@ -263,14 +284,35 @@ ShrinkWrap<GridType>::ShrinkWrap(PolySoup &&poly, float minVoxelSize, float widt
 //////////////////////////////////////////////////////////////////////////
 
 template<typename GridType>
+void ShrinkWrap<GridType>::validateParameters(float closingThreshold)
+{
+    if (!math::isFinite(closingThreshold) || closingThreshold < 0.0f) {
+        OPENVDB_THROW(ValueError, "ShrinkWrap::process: closingThreshold must be finite and nonnegative");
+    }
+}
+
+template<typename GridType>
+void ShrinkWrap<GridType>::validateParameters(float closingThreshold, int maxErodeIterations)
+{
+    validateParameters(closingThreshold);
+    if (maxErodeIterations < 1) {
+        OPENVDB_THROW(ValueError, "ShrinkWrap::process: maxErodeIterations must be at least one");
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+
+template<typename GridType>
 template<class ProgressT>
 void ShrinkWrap<GridType>::process(float closingThreshold,
                                    bool useConservativeOffset,
                                    ProgressT *progress)
 {
-    if (!math::isFinite(closingThreshold) || closingThreshold < 0.0f) {
-        OPENVDB_THROW(ValueError, "ShrinkWrap::process: closingThreshold must be finite and nonnegative");
-    }
+    validateParameters(closingThreshold);
+
+    // Commit the new hierarchy only after processing succeeds. Previous results
+    // remain valid if offset generation, refinement, or a progress callback throws.
+    std::vector<typename GridType::Ptr> grids;
 
     auto myProgress = [&](const std::string &s){
         if constexpr(!std::is_same<ProgressT,void>::value) {
@@ -296,20 +338,23 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
     for (float dx: voxelSizes) {
         myProgress("Offset: dx=" + std::to_string(dx) + ", range: " +
             std::to_string(mMinVoxelSize) + " -> " + std::to_string(seedDx));
-        mGrids.push_back(this->offset(dx, useConservativeOffset));
+        grids.push_back(this->offset(dx, useConservativeOffset));
     }
 
     mIsGridSDF = true;
-    if (mGrids.size() == 1) return; // The finest offset is already the requested output.
+    if (grids.size() == 1) { // The finest offset is already the requested output.
+        mGrids.swap(grids);
+        return;
+    }
 
     // Use the coarsest offset to seed coarse-to-fine shrink wrapping.
-    auto grid = mGrids.back();
-    mGrids.pop_back();
+    auto grid = grids.back();
+    grids.pop_back();
 
     // Refine from coarse to fine with one erosion-union step per voxel size.
     // Upsample by the ratio of voxel sizes and erode by the difference in offset radii.
     // Each union preserves the volume enclosed by the finer offset.
-    for (auto iter = mGrids.rbegin(); iter != mGrids.rend(); ++iter) {
+    for (auto iter = grids.rbegin(); iter != grids.rend(); ++iter) {
         const GridType &fineOffset = **iter;
         const double coarseDx = grid->voxelSize()[0];
         const double fineDx = fineOffset.voxelSize()[0];
@@ -322,6 +367,7 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
         grid = this->constrainedErode(*grid, fineOffset, erosionDistance);
         *iter = grid;
     }
+    mGrids.swap(grids);
 }// vdb_tool::ShrinkWrap::process()
 
 /////////////////////////////////////////////////////////////////////////////////////
@@ -448,12 +494,11 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
                                    bool useConservativeOffset,
                                    ProgressT *progress)
 {
-    if (!math::isFinite(closingThreshold) || closingThreshold < 0.0f) {
-        OPENVDB_THROW(ValueError, "ShrinkWrap::process: closingThreshold must be finite and nonnegative");
-    }
-    if (maxErodeIterations < 1) {
-        OPENVDB_THROW(ValueError, "ShrinkWrap::process: maxErodeIterations must be at least one");
-    }
+    validateParameters(closingThreshold, maxErodeIterations);
+
+    // Commit the new hierarchy only after processing succeeds. Previous results
+    // remain valid if offset generation, refinement, or a progress callback throws.
+    std::vector<typename GridType::Ptr> grids;
 
     auto myProgress = [&](const std::string &s){
         if constexpr(!std::is_same<ProgressT,void>::value) {
@@ -466,15 +511,18 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
     for (float dx = mMinVoxelSize; dx <= maxDx; dx *= 2.0f) {
         myProgress("Offset: dx=" + std::to_string(dx) + ", range: " +
             std::to_string(mMinVoxelSize)+" -> " + std::to_string(maxDx));
-        mGrids.push_back(this->offset(dx, useConservativeOffset));
+        grids.push_back(this->offset(dx, useConservativeOffset));
     }
 
     mIsGridSDF = true;
-    if (mGrids.size() == 1) return; // The finest offset is already the requested output.
+    if (grids.size() == 1) { // The finest offset is already the requested output.
+        mGrids.swap(grids);
+        return;
+    }
 
     // Use the coarsest offset to seed coarse-to-fine shrink wrapping.
-    auto grid = mGrids.back();
-    mGrids.pop_back();
+    auto grid = grids.back();
+    grids.pop_back();
 
     // Maximum absolute field change, measured in voxel widths.
     constexpr double RESIDUAL_TOLERANCE = 1e-3;
@@ -486,7 +534,7 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
         return dx > 0.25f*closingThreshold/scale ? maxErodeIterations : 1; // TODO: subject to change
     };
 
-    for (auto iter = mGrids.rbegin(); iter != mGrids.rend(); ++iter) {
+    for (auto iter = grids.rbegin(); iter != grids.rend(); ++iter) {
         const GridType &fineOffset = **iter;
 
         // Upsample the grid to the next finer voxel size.
@@ -517,6 +565,7 @@ void ShrinkWrap<GridType>::process(float closingThreshold,
         }
         *iter = grid;
     }// loop from coarse to fine voxel sizes
+    mGrids.swap(grids);
 }// vdb_tool::ShrinkWrap::process()
 
 //////////////////////////////////////////////////////////////////////////
@@ -529,7 +578,7 @@ math::BBox<Vec3f> ShrinkWrap<GridType>::getBBox(const std::vector<Vec3s> &vtx)
     struct BBoxOp {
         math::BBox<Vec3f> bbox;
         BBoxOp() : bbox() {}
-        BBoxOp(BBoxOp& s, tbb::split) : bbox(s.bbox) {}
+        BBoxOp(BBoxOp&, tbb::split) : bbox() {}
         void operator()(const RangeT& r) {for (auto p=r.begin(); p!=r.end(); ++p) bbox.expand(*p);}
         void join(BBoxOp& rhs) {bbox.expand(rhs.bbox);}
     } tmp;
@@ -563,6 +612,7 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     using ValueT = typename GridType::ValueType;
     using TreeT = typename GridType::TreeType;
     using BoolTreeT = typename TreeT::template ValueConverter<bool>::Type;
+    using MaskTreeT = typename TreeT::template ValueConverter<ValueMask>::Type;
 
     if (!math::isFinite(dx) || !(dx > 0.0f)) {
         OPENVDB_THROW(ValueError, "ShrinkWrap::offset: voxel size must be finite and positive");
@@ -595,24 +645,40 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     tools::segmentActiveVoxels(*udf, components);
     udf.reset(); // The components own copies of their samples; release the original grid.
 
+    // Retain exterior topology for a conservative cleanup after normalization.
+    std::vector<typename BoolTreeT::Ptr> exteriorMasks;
+    exteriorMasks.reserve(components.size());
     std::vector<Coord> exteriorSeeds;
     exteriorSeeds.reserve(components.size());
     for (auto& component : components) {
+        // The leaf passes below require voxelized active topology.
+        OPENVDB_ASSERT(!component->tree().hasActiveTiles());
+
         // Collect voxels on or outside the requested offset: UDF >= radius.
         // Mask membership uses active flags, not the stored Boolean values.
-        BoolTreeT nonBarrierMask(false);
-        Coord minNonBarrierCoord = Coord::max();
+        // Copy topology so each worker can update its leaf mask independently.
+        BoolTreeT nonBarrierMask(component->tree(), false, TopologyCopy());
+        Coord minNonBarrierCoord;
         {
-            auto nonBarrierAcc = tree::ValueAccessor<BoolTreeT>(nonBarrierMask);
-            for (auto it = component->beginValueOn(); it; ++it) {
-                const ValueT value = *it - radius;
-                it.setValue(value);
-                if (value >= ValueT(0)) {
-                    const Coord ijk = it.getCoord();
-                    nonBarrierAcc.setValueOn(ijk);
-                    if (ijk < minNonBarrierCoord) minNonBarrierCoord = ijk;
-                }
-            }
+            tree::LeafManager<TreeT> leafs(component->tree());
+            minNonBarrierCoord = tbb::parallel_reduce(leafs.leafRange(), Coord::max(),
+                [&](const auto& range, Coord minimum) {
+                    for (auto leaf = range.begin(); leaf; ++leaf) {
+                        auto* mask = nonBarrierMask.probeLeaf(leaf->origin());
+                        OPENVDB_ASSERT(mask); // TopologyCopy creates every leaf.
+                        for (auto it = leaf->beginValueOn(); it; ++it) {
+                            const ValueT value = *it - radius;
+                            it.setValue(value);
+                            if (value >= ValueT(0)) {
+                                const Coord ijk = it.getCoord();
+                                if (ijk < minimum) minimum = ijk;
+                            } else {
+                                mask->setValueOff(it.pos());
+                            }
+                        }
+                    }
+                    return minimum;
+                }, [](const Coord& a, const Coord& b) { return a < b ? a : b; });
         }
 
         // Retain only the region containing the smallest non-barrier coordinate.
@@ -635,21 +701,20 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
         // Use UDF - radius for exterior and barrier voxels so interpolated
         // zero crossings occur where the sampled UDF reaches the target offset.
         {
-            auto exteriorAcc = tree::ValueAccessor<const BoolTreeT>(*exteriorMask);
-            for (auto it = component->beginValueOn(); it; ++it) {
-                // The stored value already contains UDF - radius.
-                const ValueT shifted = *it;
-                if (shifted < ValueT(0) || exteriorAcc.isValueOn(it.getCoord())) {
-                    // Exterior values are nonnegative; barrier values are negative.
-                    it.setValue(shifted);
-
-                } else {
-                    // Fill enclosed regions with strictly negative values.
-                    it.setValue(-std::max(shifted, interiorFillMagnitude));
+            tree::LeafManager<TreeT> leafs(component->tree());
+            tbb::parallel_for(leafs.leafRange(), [&](const auto& range) {
+                for (auto leaf = range.begin(); leaf; ++leaf) {
+                    const auto* mask = exteriorMask->probeConstLeaf(leaf->origin());
+                    for (auto it = leaf->beginValueOn(); it; ++it) {
+                        const ValueT shifted = *it;
+                        if (shifted >= ValueT(0) && (!mask || !mask->isValueOn(it.pos()))) {
+                            it.setValue(-std::max(shifted, interiorFillMagnitude));
+                        }
+                    }
                 }
-            }
+            });
         }
-        exteriorMask.reset();
+        exteriorMasks.push_back(std::move(exteriorMask));
 
         // Set the background magnitude, then propagate the active signs into
         // inactive voxels and tiles: -bandWidth inside, +bandWidth outside.
@@ -674,9 +739,14 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
         }
     }
 
+    MaskTreeT exteriorMask;
     // Merge retained components and release each component after use.
     for (size_t i = 0; i < count; ++i) {
-        if (!nested[i]) tools::csgUnion(*result, *components[i]);
+        if (!nested[i]) {
+            tools::csgUnion(*result, *components[i]);
+            exteriorMask.topologyUnion(*exteriorMasks[i]);
+        }
+        exteriorMasks[i].reset();
         components[i].reset();
     }
 
@@ -696,7 +766,23 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     tracker.setNormCount(math::Ceil(mHalfWidth));
     tracker.normalize();
 
-    // Prune the grid.
+    // Preserve all original reconstruction samples and only remove deep
+    // interior remnants after normalization has completed. The 26-neighbor
+    // dilation conservatively covers the requested band, with one extra voxel
+    // for the subvoxel surface position. Samples in this region are unchanged.
+    tools::dilateActiveValues(exteriorMask, math::Ceil(mHalfWidth) + 1,
+                              tools::NN_FACE_EDGE_VERTEX, tools::EXPAND_TILES);
+    tracker.leafs().foreach([&](auto& leaf, size_t) {
+        auto interior = leaf.getValueMask();
+        if (const auto* mask = exteriorMask.probeConstLeaf(leaf.origin())) {
+            interior -= mask->getValueMask();
+        }
+        for (auto it = interior.beginOn(); it; ++it) {
+            if (leaf.getValue(it.pos()) < ValueT(0)) {
+                leaf.setValueOff(it.pos(), -bandWidth);
+            }
+        }
+    });
     tracker.prune();
 
     return result;
@@ -795,6 +881,12 @@ shrinkWrap(PolySoup &&poly,
 {
     static_assert(std::is_floating_point<typename GridType::ValueType>::value,
         "shrinkWrap requires an SDF grid with floating-point values");
+    // Validate before the constructor takes ownership of the input.
+    if (useThresholdSeed) {
+        ShrinkWrap<GridType>::validateParameters(closingThreshold);
+    } else {
+        ShrinkWrap<GridType>::validateParameters(closingThreshold, maxErodeIterations);
+    }
     ShrinkWrap<GridType> tmp(std::move(poly), minVoxelSize, halfWidth);
     if (useThresholdSeed) {
         tmp.process(closingThreshold, useConservativeOffset, progress);
@@ -822,6 +914,12 @@ shrinkWrap(std::vector<Vec3s>& vtx,
 {
     static_assert(std::is_floating_point<typename GridType::ValueType>::value,
         "shrinkWrap requires an SDF grid with floating-point values");
+    // Validate before taking ownership of the input vectors.
+    if (useThresholdSeed) {
+        ShrinkWrap<GridType>::validateParameters(closingThreshold);
+    } else {
+        ShrinkWrap<GridType>::validateParameters(closingThreshold, maxErodeIterations);
+    }
     PolySoup poly{std::move(vtx), std::move(tri), std::move(quad), bbox};
     ShrinkWrap<GridType> tmp(std::move(poly), minVoxelSize, halfWidth);
     if (useThresholdSeed) {

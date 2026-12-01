@@ -25,6 +25,18 @@ vdb_tool:
     ValueError.
 
   Bug Fixes:
+  - Removed spurious active distance samples left by enclosed geometry deep
+    inside shrink-wrap offsets, while preserving the existing normalization
+    near the outer surface.
+  - Fixed geomCount reporting the number of grids instead of geometries.
+  - Invalid shrink-wrap thresholds and erosion iteration limits are rejected
+    before consuming the input geometry, both by the shrinkWrap free functions
+    and by the -shrinkwrap action. Later -shrinkwrap failures with keep=false
+    no longer leave an emptied mesh on the geometry stack.
+  - Repeated ShrinkWrap::process calls replace the previous hierarchy, preserving
+    the last successful result if processing fails.
+  - Fixed a data race in ShrinkWrap's parallel bounding-box reduction by starting
+    split accumulators with empty bounds.
   - Fractional narrow-band half-widths are now rounded up when setting the
     renormalization count, so the whole band is renormalized.
   - Tool::ax() is now inline, like the other out-of-line definitions in Tool.h.

@@ -1363,7 +1363,7 @@ inline void Tool::init()
             proc.set((*it)->polyCount());});
 
   proc.add("geomCount", "push the number of loaded geometries onto the stack, e.g. {geomCount} -> {1}",
-      [&](){proc.push(mGrid.size());});
+      [&](){proc.push(mGeom.size());});
 
   proc.add("geomName", "name of a specified geometry, e.g. {0:geomName} -> {bunny}",
       [&](){auto it = this->getGeom(strToInt(proc.get()));
@@ -2838,10 +2838,26 @@ inline void Tool::shrinkWrap()
 
   Spinner spin, *progress = mParser.verbose ? &spin : nullptr;
 
+  // Reject invalid parameters while the input geometry is still intact. Once
+  // shrinkWrap is called, the mesh has been consumed when keep=false, so remove
+  // it even if a later step throws.
+  if (useThresholdSeed) {
+    ShrinkWrap<GridT>::validateParameters(closingThreshold);
+  } else {
+    ShrinkWrap<GridT>::validateParameters(closingThreshold, maxErodeIterations);
+  }
   // The vector overload returns the hierarchy finest first, matching "levels".
-  const auto grids = vdb_tool::shrinkWrap<GridT>(mesh->vtx(), mesh->tri(), mesh->quad(),
-      mesh->bbox(), voxel, closingThreshold, maxErodeIterations,
-      useConservativeOffset, useThresholdSeed, width, progress);
+  auto consumeMesh = [&](){ if (!keep) mGeom.erase(std::next(it).base()); };
+  std::vector<GridT::Ptr> grids;
+  try {
+    grids = vdb_tool::shrinkWrap<GridT>(mesh->vtx(), mesh->tri(), mesh->quad(),
+        mesh->bbox(), voxel, closingThreshold, maxErodeIterations,
+        useConservativeOffset, useThresholdSeed, width, progress);
+  } catch (...) {
+    consumeMesh();
+    throw;
+  }
+  consumeMesh();
 
   if (mParser.verbose) mTimer.stop();
 
@@ -2875,7 +2891,6 @@ inline void Tool::shrinkWrap()
     g->setName(multi ? grid_name + "_" + std::to_string(lvl) : grid_name);
     mGrid.push_back(g);
   }
-  if (!keep) mGeom.erase(std::next(it).base());
 }// Tool::shrinkWrap
 
 // ==============================================================================================================

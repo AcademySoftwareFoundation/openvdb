@@ -4168,6 +4168,95 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
         EXPECT_EQ(bbox.max(), openvdb::Vec3f(2, 2, 2));
     }
 
+    // Exercise bounding-box reduction across multiple TBB ranges and empty input.
+    {
+        std::vector<openvdb::Vec3s> points;
+        openvdb::math::BBox<openvdb::Vec3s> expected;
+        for (int i = 0; i < 8193; ++i) {
+            points.emplace_back(float(i), float(i % 137) - 68.0f, -float(i));
+            expected.expand(points.back());
+        }
+        for (int repeat = 0; repeat < 4; ++repeat) {
+            EXPECT_EQ(ShrinkWrap<GridT>::getBBox(points), expected);
+        }
+        EXPECT_FALSE(ShrinkWrap<GridT>::getBBox({}));
+    }
+
+    // Reusing an instance must produce the same hierarchy as a fresh instance,
+    // including switching between the seeded and iterative overloads.
+    {
+        // The coarsest voxel size that still yields multi-level hierarchies keeps this fast.
+        constexpr float dx = 0.25f;
+        ShrinkWrap<GridT> reused(makeCubeSoup(), dx);
+        for (bool conservative : {false, true}) {
+            for (int mode : {1, 0, 2, 1, 2, 0}) {
+                SCOPED_TRACE(::testing::Message() << "mode=" << mode
+                             << ", conservative=" << conservative);
+                auto process = [mode, conservative](auto& sw) {
+                    if (mode == 0) sw.process(0.0f, conservative);
+                    else if (mode == 1) sw.process(1.5f, conservative);
+                    else sw.process(0.0f, 2, conservative);
+                };
+                ShrinkWrap<GridT> fresh(makeCubeSoup(), dx);
+                process(fresh);
+                process(reused);
+                ASSERT_EQ(reused.gridCount(), fresh.gridCount());
+                for (size_t level = 0; level < fresh.gridCount(); ++level) {
+                    const auto actual = reused.grid(int(level));
+                    const auto expected = fresh.grid(int(level));
+                    EXPECT_EQ(actual->transform(), expected->transform());
+                    EXPECT_EQ(actual->activeVoxelCount(), expected->activeVoxelCount());
+                    EXPECT_DOUBLE_EQ(maxFieldResidual(*actual, *expected), 0.0);
+                }
+            }
+        }
+
+        // Both validation errors and failures after offset generation preserve
+        // the last successful hierarchy, with no partially rebuilt output.
+        const auto previous = reused.grids();
+        EXPECT_THROW(reused.process(-1.0f), openvdb::ValueError);
+        EXPECT_THROW(reused.process(0.0f, 0), openvdb::ValueError);
+        EXPECT_EQ(reused.grids(), previous);
+        auto failDuringRefinement = [](const std::string& message) {
+            if (message.find("Shrink wrap iteration=") == 0) {
+                throw std::runtime_error("test progress callback failure");
+            }
+        };
+        EXPECT_THROW(reused.process(1.5f, false, &failDuringRefinement), std::runtime_error);
+        EXPECT_EQ(reused.grids(), previous);
+        EXPECT_THROW(reused.process(0.0f, 2, false, &failDuringRefinement), std::runtime_error);
+        EXPECT_EQ(reused.grids(), previous);
+        reused.process();
+        ShrinkWrap<GridT> fresh(makeCubeSoup(), dx);
+        fresh.process();
+        EXPECT_DOUBLE_EQ(maxFieldResidual(*reused.grid(), *fresh.grid()), 0.0);
+    }
+
+    // The free functions reject invalid parameters before taking ownership of the input.
+    {
+        auto expectRejected = [&](float threshold, int erode, bool thresholdSeed) {
+            SCOPED_TRACE(::testing::Message() << "threshold=" << threshold << ", erode="
+                         << erode << ", thresholdSeed=" << thresholdSeed);
+            PolySoup poly = makeCubeSoup();
+            EXPECT_THROW(shrinkWrap<GridT>(std::move(poly), 0.25f, threshold, erode,
+                                           false, thresholdSeed), openvdb::ValueError);
+            EXPECT_EQ(poly.vtx.size(), size_t(8));
+            EXPECT_EQ(poly.quad.size(), size_t(6));
+            PolySoup soup = makeCubeSoup();
+            EXPECT_THROW(shrinkWrap<GridT>(soup.vtx, soup.tri, soup.quad, soup.bbox, 0.25f,
+                                           threshold, erode, false, thresholdSeed),
+                         openvdb::ValueError);
+            EXPECT_EQ(soup.vtx.size(), size_t(8));
+            EXPECT_EQ(soup.quad.size(), size_t(6));
+        };
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        for (bool thresholdSeed : {false, true}) {
+            expectRejected(-1.0f, 2, thresholdSeed);
+            expectRejected(nan, 2, thresholdSeed);
+        }
+        expectRejected(0.0f, 0, false);
+    }
+
     // Constructor + process() + LOD accessors (grid/grids/gridCount/mesh).
     {
         ShrinkWrap<GridT> sw(makeCubeSoup(), /*minVoxelSize*/0.125f);
@@ -4304,6 +4393,75 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
         EXPECT_DOUBLE_EQ(maxFieldResidual(*seeded.grid(), *grid), 0.0);
     }
 }// ShrinkWrapClassAPI
+
+// Enclosed geometry must not leave active distance samples deep inside the offset.
+TEST_F(Test_vdb_tool, ShrinkWrapNestedShellInterior)
+{
+    using namespace openvdb;
+    using namespace openvdb::vdb_tool;
+    auto addCube = [](PolySoup& poly, float radius) {
+        const int first = static_cast<int>(poly.vtx.size());
+        for (const Vec3s& p : {Vec3s(-1, -1, -1), Vec3s(1, -1, -1),
+                              Vec3s(1, 1, -1), Vec3s(-1, 1, -1),
+                              Vec3s(-1, -1, 1), Vec3s(1, -1, 1),
+                              Vec3s(1, 1, 1), Vec3s(-1, 1, 1)}) {
+            poly.vtx.push_back(radius * p);
+        }
+        for (const Vec4I& q : {Vec4I(0, 3, 2, 1), Vec4I(4, 5, 6, 7),
+                              Vec4I(0, 1, 5, 4), Vec4I(1, 2, 6, 5),
+                              Vec4I(2, 3, 7, 6), Vec4I(3, 0, 4, 7)}) {
+            poly.quad.push_back(q + Vec4I(first));
+        }
+    };
+
+    for (float halfWidth : {3.0f, 3.5f}) {
+        for (bool conservative : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "halfWidth=" << halfWidth
+                         << ", conservative=" << conservative);
+            PolySoup outer;
+            addCube(outer, 10.0f);
+            ShrinkWrap<FloatGrid> reference(std::move(outer), 1.0f, halfWidth);
+            const auto expected = reference.offset(1.0f, conservative);
+            ASSERT_FALSE(expected->empty());
+            const auto surface = tools::extractIsosurfaceMask(expected->tree(), 0.0f);
+
+            // The radius-four inner shell shares a UDF component with the outer
+            // shell. The smaller shell also exercises separate UDF components
+            // at halfWidth=3 without the conservative offset. Both must be
+            // filled by the enclosing outer shell.
+            for (float innerRadius : {0.5f, 4.0f}) {
+                SCOPED_TRACE(::testing::Message() << "innerRadius=" << innerRadius);
+                PolySoup nested;
+                addCube(nested, 10.0f);
+                addCube(nested, innerRadius);
+                ShrinkWrap<FloatGrid> sw(std::move(nested), 1.0f, halfWidth);
+                const auto actual = sw.offset(1.0f, conservative);
+                ASSERT_FALSE(actual->empty());
+                EXPECT_EQ(actual->getGridClass(), GRID_LEVEL_SET);
+                EXPECT_FLOAT_EQ(actual->background(), halfWidth);
+
+                // Filling the buried shell must preserve the samples defining
+                // the outer zero surface, including rounded edges and corners.
+                for (auto it = surface->cbeginValueOn(); it; ++it) {
+                    const Coord ijk = it.getCoord();
+                    EXPECT_EQ(actual->tree().getValue(ijk), expected->tree().getValue(ijk))
+                        << "surface sample=" << ijk;
+                }
+
+                // The nearest outer face is at least six voxels away, even
+                // before adding the offset radius. These samples must therefore
+                // be inactive and clamped to the negative background value.
+                for (const Coord& ijk : {Coord(0), Coord(4, 0, 0), Coord(-4, 0, 0)}) {
+                    SCOPED_TRACE(::testing::Message() << "sample=" << ijk);
+                    ASSERT_FLOAT_EQ(expected->tree().getValue(ijk), -halfWidth);
+                    ASSERT_FALSE(expected->tree().isValueOn(ijk));
+                    EXPECT_FLOAT_EQ(actual->tree().getValue(ijk), -halfWidth);
+                    EXPECT_FALSE(actual->tree().isValueOn(ijk));
+                }
+            }
+        }
+    }
+}// ShrinkWrapNestedShellInterior
 
 // Exercises the vdb_tool "-shrinkwrap" action end-to-end: the deprecated
 // "-soup2ls"/"-soup2sdf" aliases (with their one-line deprecation warning),
@@ -4442,6 +4600,68 @@ TEST_F(Test_vdb_tool, ActionFailureStatus)
         EXPECT_THROW(runCapturingClog("vdb_tool -quiet " + scope + " -eval body -end"),
                      std::invalid_argument) << scope;
     }
+}
+
+TEST_F(Test_vdb_tool, ShrinkWrapInvalidParametersPreserveMesh)
+{
+    using namespace openvdb::vdb_tool;
+    const std::string input = "vdb_tool -quiet -sphere dim=16 -ls2mesh";
+    bool success = false;
+    runCapturingClog(input + " -write data/shrinkwrap_input.geo", &success);
+    ASSERT_TRUE(success);
+    Geometry expected;
+    expected.read("data/shrinkwrap_input.geo");
+    ASSERT_GT(expected.vtxCount(), size_t(0));
+
+    for (const std::string keep : {"false", "true"}) {
+        for (const std::string options : {"thres=-1", "thres=nan", "thres=inf",
+                                         "thresSeed=false erode=0", "thresSeed=false erode=-1"}) {
+            SCOPED_TRACE(options + ", keep=" + keep);
+            std::remove("data/shrinkwrap_recovered.geo");
+            const auto output = runCapturingClog(input +
+                " -shrinkwrap voxel=0.2 keep=" + keep + " " + options +
+                " -eval str=grids:{gridCount},meshes:{geomCount}"
+                " -write data/shrinkwrap_recovered.geo", &success);
+            EXPECT_FALSE(success);
+            EXPECT_NE(output.find("grids:0,meshes:1"), std::string::npos) << output;
+            Geometry actual;
+            ASSERT_NO_THROW(actual.read("data/shrinkwrap_recovered.geo"));
+            EXPECT_EQ(actual.vtx(), expected.vtx());
+            EXPECT_EQ(actual.tri(), expected.tri());
+            EXPECT_EQ(actual.quad(), expected.quad());
+            EXPECT_EQ(actual.bbox(), expected.bbox());
+        }
+
+        // Failures after the mesh is handed over (an invalid voxel size or output
+        // level) consume it when keep=false, leaving no emptied mesh on the stack,
+        // and leave it intact when keep=true.
+        for (const std::string options : {"voxel=-0.2", "voxel=0.2 levels=9"}) {
+            SCOPED_TRACE(options + ", keep=" + keep);
+            std::remove("data/shrinkwrap_recovered.geo");
+            const auto output = runCapturingClog(input + " -shrinkwrap keep=" + keep + " " +
+                options + " -eval str=grids:{gridCount},meshes:{geomCount}" +
+                (keep == "true" ? " -write data/shrinkwrap_recovered.geo" : ""), &success);
+            EXPECT_FALSE(success);
+            EXPECT_NE(output.find(keep == "true" ? "grids:0,meshes:1" : "grids:0,meshes:0"),
+                      std::string::npos) << output;
+            if (keep == "true") {
+                Geometry actual;
+                ASSERT_NO_THROW(actual.read("data/shrinkwrap_recovered.geo"));
+                EXPECT_EQ(actual.vtx(), expected.vtx());
+                EXPECT_EQ(actual.quad(), expected.quad());
+            }
+        }
+
+        // The erosion budget remains ignored when threshold seeding is enabled.
+        const auto output = runCapturingClog(input +
+            " -shrinkwrap voxel=0.2 erode=0 keep=" + keep +
+            " -eval str=grids:{gridCount},meshes:{geomCount}", &success);
+        EXPECT_TRUE(success);
+        EXPECT_NE(output.find(keep == "true" ? "grids:1,meshes:1" : "grids:1,meshes:0"),
+                  std::string::npos) << output;
+    }
+    std::remove("data/shrinkwrap_input.geo");
+    std::remove("data/shrinkwrap_recovered.geo");
 }
 
 TEST_F(Test_vdb_tool, FailedActionsPreserveStack)
