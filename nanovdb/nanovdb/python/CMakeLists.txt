@@ -32,6 +32,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     PyVoxelBlockManager.cc
     cuda/PyDeviceGridChecks.cu
     cuda/PyDeviceGridHandle.cu
+    cuda/PyDeviceGridOps.cu
     cuda/PyInjectData.cu
     cuda/PyPointsToGrid.cu
     cuda/PySampleFromVoxels.cu
