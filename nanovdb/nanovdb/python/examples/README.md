@@ -38,6 +38,59 @@ PYTHONPATH=. python /path/to/<example>.py
 | [`tree_stats.py`](tree_stats.py) | Real top-down tree walk via `Upper.getChild(n)` / `Lower.getChild(n)` and `isChild(n)` — pretty-prints per-upper lower-child counts and per-lower leaf-child counts, unlike `node_manager.py`'s flat per-level lists. |
 | [`openvdb_interop.py`](openvdb_interop.py) | `tools.openToNanoVDB` / `nanoToOpenVDB` round-trip with accessor comparison on both sides. Self-skips unless built with `NANOVDB_USE_OPENVDB` and `openvdb` is importable. Port of `ex_openvdb_to_nanovdb_accessor`. |
 
+### GPU examples
+
+These require a CUDA build of `nanovdb` and a CUDA-capable GPU; each
+skips with a printed message when the build, the GPU, or the GPU
+library it uses is unavailable.
+
+| Script | What it shows |
+| --- | --- |
+| [`gpu_load_inspect.py`](gpu_load_inspect.py) | `nanovdb.io.deviceReadGrid` → `handle.deviceUpload()` → zero-copy `cupy.asarray(handle)` view of the device buffer; the host `grid(n)` (a `FloatGrid`) vs the device `deviceGrid(n)` (a `FloatDeviceGrid`), and a host tool rejecting the device grid. Requires CuPy. |
+| [`cupy_rawkernel.py`](cupy_rawkernel.py) | A `cupy.RawKernel` that `#include <nanovdb/NanoVDB.h>` (compiled against `nanovdb.get_include()`) and reads a `const nanovdb::NanoGrid<float>*` straight from `deviceGrid.data()`. Documents the device-pointer ABI. Requires CuPy + NanoVDB headers. |
+| [`numba_cuda.py`](numba_cuda.py) | Adopting a NanoVDB device buffer as a zero-copy `numba.cuda` array through `__cuda_array_interface__` (Numba can't parse the C++ ABI, so it operates on the raw buffer). Requires Numba. |
+| [`triton_kernel.py`](triton_kernel.py) | Handing a NanoVDB device buffer to a Triton kernel via a zero-copy `torch.from_dlpack` tensor. Requires Triton + PyTorch. |
+| [`voxels_to_grid_cuda.py`](voxels_to_grid_cuda.py) | Build a grid on the GPU from a CuPy coordinate array with `tools.cuda.voxelsToOnIndexGrid` and `tools.cuda.pointsToGrid` — construction entirely on the device (no host tree). GPU counterpart to `build_grid.py`; port of `ex_voxels_to_grid_cuda`. Requires CuPy. |
+| [`device_topology_ops.py`](device_topology_ops.py) | `tools.cuda.dilateGrid` / `coarsenGrid` / `refineGrid` / `mergeGrids` / `pruneGrid` on a device OnIndex grid. Ports the device path of `ex_{dilate,coarsen,refine,merge}_nanovdb_cuda` (OpenVDB-free: the source grid is built on the device). Requires CuPy. |
+| [`sample_from_voxels_cuda.py`](sample_from_voxels_cuda.py) | `tools.cuda.sampleFromVoxels` — batched trilinear samples plus analytic gradients at device query points; the device analog of `createTrilinearSampler`, cross-checked against the host sampler. Requires CuPy. |
+| [`index_to_grid_cuda.py`](index_to_grid_cuda.py) | `tools.cuda.indexToGrid` bakes a CuPy-computed value array onto an index grid on the device, with `tools.cuda.activeVoxelCoords` recovering each value slot's coordinate. Device half of `ex_index_grid_cuda`. Requires CuPy. |
+| [`signed_flood_fill_cuda.py`](signed_flood_fill_cuda.py) | `tools.cuda.signedFloodFill` propagates interior/exterior sign of a level set in place on the device; verified with `tools.cuda.sampleFromVoxels`. Requires CuPy. |
+| [`validate_cuda.py`](validate_cuda.py) | Device quality control: `tools.cuda.isValid`, `evalChecksum` / `updateChecksum` / `validateChecksum`, and `updateGridStats`, all in place on a device grid. GPU counterpart to `validate.py`. Requires CuPy. |
+| [`collide_level_set_cuda.py`](collide_level_set_cuda.py) | GPU counterpart to `collide_level_set.py`: a whole particle set collided against a level set via one `tools.cuda.sampleFromVoxels` call (distances + gradients), with the reflection response as vectorized CuPy. Port of the device path of `ex_collide_level_set`. Requires CuPy. |
+| [`raytrace_level_set_cuda.py`](raytrace_level_set_cuda.py) | GPU counterpart to `raytrace_level_set.py`: one CUDA thread per pixel in a `cupy.RawKernel`, using `nanovdb::math::Ray` and the HDDA `zeroCrossing` surface search (C++ only). Port of the device path of `ex_raytrace_level_set`. Requires CuPy + NanoVDB headers. |
+| [`raytrace_fog_volume_cuda.py`](raytrace_fog_volume_cuda.py) | GPU counterpart to `raytrace_fog_volume.py`: per-pixel transmittance ray-march in a `cupy.RawKernel` over the device grid accessor. Port of the device path of `ex_raytrace_fog_volume`. Requires CuPy + NanoVDB headers. |
+| [`mesh_to_grid_cuda.py`](mesh_to_grid_cuda.py) | `tools.cuda.meshToGrid` rasterizes a triangle mesh into a narrow band of unsigned distances on the device (an OnIndex grid plus a `DeviceArray` of world-space distances), then `indexToGrid` bakes it into a Float distance grid. Port of `ex_mesh_to_grid_cuda` (OpenVDB-free: the mesh is generated in CuPy). Requires CuPy. |
+
+The examples that compile kernels against the NanoVDB headers find them
+through `nanovdb.get_include()`, which an installed wheel provides. From
+a source tree, set `NANOVDB_INCLUDE` to the directory that contains
+`nanovdb/NanoVDB.h`.
+
+#### One level-set filter, three compute backends
+
+[`levelset_filter.py`](levelset_filter.py) is the runnable driver for one GPU
+level-set filter — a Laplacian deform, a first-order Godunov reinit and a
+narrow-band retrack, driven by the device VoxelBlockManager — with the
+per-voxel stencil math supplied by one of three backends:
+
+```bash
+python levelset_filter.py {rawkernel|cupy|cutile}  in.nvdb out.nvdb [outer_iters]
+python levelset_filter.py {rawkernel|cupy|cutile}                  # self-test
+```
+
+Everything that is not backend-specific (reading a FloatGrid or an
+OnIndex grid with an SDF channel, the retrack through `dilateGrid` →
+`inject` → `injectPredicateToMask` → `pruneGrid`, writing the output in the
+input's style) is shared; the backends differ only in how the dense
+per-voxel math is computed. Each backend file also runs standalone
+(`python levelset_filter_<backend>.py`) as a stencil-only smoke test.
+
+| Backend | How the stencils are computed |
+| --- | --- |
+| [`levelset_filter_rawkernel.py`](levelset_filter_rawkernel.py) | A hand-written CUDA kernel: `decodeInverseMaps` / `computeBoxStencil` fused with the update in a `cupy.RawModule` (nvcc backend), using the VoxelBlockManager's `firstLeafID().data()` / `jumpMap().data()` pointers. Requires CuPy + nvcc + NanoVDB headers. |
+| [`levelset_filter_cupy.py`](levelset_filter_cupy.py) | Kernel-free: `gatherBoxStencil` → dense `(N, 6)` face values, then all per-voxel math as plain CuPy array ops. Requires only CuPy. |
+| [`levelset_filter_cutile.py`](levelset_filter_cutile.py) | The same dense arrays, with the per-voxel stencils as NVIDIA cuTile (`cuda.tile`) tile kernels. Requires CuPy + `cuda-tile`. |
+
 Scripts that produce files write them to a fresh temporary directory
 and print its path, so the source tree stays clean. The whole set is
 smoke-tested by [`../test/TestExamples.py`](../test/TestExamples.py)

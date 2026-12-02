@@ -10,7 +10,10 @@ a real breakage — typically the bindings drifting under the examples.
 
 The script list is deliberately explicit rather than a glob so that a
 missing listed example fails loudly and unrelated files placed under
-examples/ are not executed.
+examples/ are not executed. The GPU examples skip themselves without a
+CUDA build, a GPU or their GPU library (CuPy, Numba, Triton, cuda.tile),
+and the ones that compile kernels against the NanoVDB headers skip
+without them (an in-tree build has none; set NANOVDB_INCLUDE).
 """
 
 import os
@@ -38,6 +41,24 @@ EXAMPLE_SCRIPTS = [
     "raytrace_level_set.py",
     "tree_stats.py",
     "validate.py",
+    # GPU examples
+    "collide_level_set_cuda.py",
+    "cupy_rawkernel.py",
+    "device_topology_ops.py",
+    "gpu_load_inspect.py",
+    "index_to_grid_cuda.py",
+    ("levelset_filter.py", "cupy"),
+    ("levelset_filter.py", "rawkernel"),
+    ("levelset_filter.py", "cutile"),
+    "mesh_to_grid_cuda.py",
+    "numba_cuda.py",
+    "raytrace_fog_volume_cuda.py",
+    "raytrace_level_set_cuda.py",
+    "sample_from_voxels_cuda.py",
+    "signed_flood_fill_cuda.py",
+    "triton_kernel.py",
+    "validate_cuda.py",
+    "voxels_to_grid_cuda.py",
 ]
 
 
@@ -45,12 +66,12 @@ class TestExamples(unittest.TestCase):
     pass
 
 
-def _make_test(script_name):
+def _make_test(script_name, args):
     def test(self):
         script = os.path.join(EXAMPLES_DIR, script_name)
         self.assertTrue(os.path.isfile(script),
                         f"example script is missing: {script}")
-        command = [sys.executable, script]
+        command = [sys.executable, script, *args]
         env = os.environ.copy()
         # Preserve output up to a native crash and ask Python to report the
         # active frame for fatal signals and Windows exceptions.
@@ -97,9 +118,11 @@ def _make_test(script_name):
     return test
 
 
-for _name in EXAMPLE_SCRIPTS:
-    _test_name = "test_" + _name.replace(".py", "")
-    setattr(TestExamples, _test_name, _make_test(_name))
+# An entry is a script name, or a (script name, argument, ...) tuple.
+for _entry in EXAMPLE_SCRIPTS:
+    _name, *_args = (_entry,) if isinstance(_entry, str) else _entry
+    _test_name = "_".join(["test_" + _name.replace(".py", ""), *_args])
+    setattr(TestExamples, _test_name, _make_test(_name, _args))
 
 
 if __name__ == "__main__":
