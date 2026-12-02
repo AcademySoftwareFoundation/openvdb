@@ -585,14 +585,6 @@ struct CheckDivergence
         }
     }
 
-    CheckDivergence(const CheckDivergence& other)
-        : acc(other.acc.tree())
-        , invdx(other.invdx)
-        , minVal(other.minVal)
-        , maxVal(other.maxVal)
-    {
-    }
-
     /// Return true if the value is smaller than min or larger than max.
     inline bool operator()(const ElementType& v) const { return v<minVal || v>maxVal; }
 
