@@ -76,7 +76,7 @@ DeviceGridHandle build(int device, uintptr_t stream, const char* caller, MakeT&&
 {
     DeviceGuard            guard(device, caller);
     nb::gil_scoped_release release;
-    const cudaStream_t     s = toStream(stream);
+    const cudaStream_t     s = toStream(stream, device, caller);
     auto                   handle = make(s);
     finish(s, caller);
     return DeviceGridHandle(std::move(handle));
@@ -135,7 +135,8 @@ template<typename BuildT> void definePointsToGrid(nb::module_& m, const char* na
             });
         },
         "tensor"_a,
-        "Rasterize the given (N, 3) int32 device tensor of points into a fresh GridHandle.");
+        "Rasterize the index-space coordinates in an (N, 3) int32 CUDA array into a "
+        "new DeviceGridHandle with only a device side, once the work is done.");
 }
 
 template void definePointsToGrid<nanovdb::math::Rgba8>(nb::module_&, const char*);

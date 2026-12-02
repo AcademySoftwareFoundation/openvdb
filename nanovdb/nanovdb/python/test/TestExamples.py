@@ -11,7 +11,8 @@ a real breakage — typically the bindings drifting under the examples.
 The script list is deliberately explicit rather than a glob so that a
 missing listed example fails loudly and unrelated files placed under
 examples/ are not executed. The GPU examples skip themselves without a
-CUDA build, a GPU or their GPU library (CuPy, Numba, Triton, cuda.tile),
+CUDA build, a GPU or their GPU library (CuPy, Numba, Triton with PyTorch,
+cuda.tile),
 and the ones that compile kernels against the NanoVDB headers skip
 without them (an in-tree build has none; set NANOVDB_INCLUDE).
 """
@@ -122,6 +123,7 @@ def _make_test(script_name, args):
 for _entry in EXAMPLE_SCRIPTS:
     _name, *_args = (_entry,) if isinstance(_entry, str) else _entry
     _test_name = "_".join(["test_" + _name.replace(".py", ""), *_args])
+    assert not hasattr(TestExamples, _test_name), f"two example entries map to {_test_name}"
     setattr(TestExamples, _test_name, _make_test(_name, _args))
 
 

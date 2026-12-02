@@ -127,11 +127,12 @@ if(NANOVDB_BUILD_PYTHON_UNITTESTS)
     WORKING_DIRECTORY "${NANOVDB_PYTHON_WORKING_DIR}")
 
   # Smoke-run every example script (they self-skip when optional
-  # dependencies such as NumPy or OpenVDB are unavailable).
+  # dependencies such as NumPy or OpenVDB are unavailable). The GPU examples
+  # JIT-compile kernels (NVRTC, Triton, Numba), which can take a while.
   add_test(NAME pytest_nanovdb_examples
     COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/TestExamples.py -v
     WORKING_DIRECTORY "${NANOVDB_PYTHON_WORKING_DIR}")
-  set_tests_properties(pytest_nanovdb_examples PROPERTIES TIMEOUT 300)
+  set_tests_properties(pytest_nanovdb_examples PROPERTIES TIMEOUT 1200)
 
   if(WIN32)
     set(PYTHONPATH "$ENV{PYTHONPATH};${NANOVDB_PYTHON_WORKING_DIR}")
