@@ -1,0 +1,8 @@
+NanoVDB:
+  Bug Fixes:
+  - tools::cuda::indexToGrid copied the source index grid's header into its
+    output unchanged apart from the grid type, so the output kept the source's
+    grid size, its IndexGrid class and its blind-data count and offset. The
+    output's size was wrong, it failed isValid, and a source with blind data
+    left the output pointing at blind data it does not contain. The output
+    now records its own size, GridClass::Unknown and no blind data.
