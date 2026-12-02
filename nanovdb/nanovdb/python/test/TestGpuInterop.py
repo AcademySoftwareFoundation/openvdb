@@ -1,0 +1,373 @@
+#!/usr/bin/env python
+# Copyright Contributors to the OpenVDB Project
+# SPDX-License-Identifier: Apache-2.0
+
+"""GPU interop unit tests for the NanoVDB Python bindings.
+
+These exercise how GPU array libraries meet the device bindings: the CUDA
+array interface (version 3) and DLPack exports of DeviceGridHandle and
+DeviceArray, the raw device pointers from deviceData() and
+DeviceGridBase.data(), raw CUDA stream arguments, and the value types the
+nanovdb.tools.cuda functions accept. TestNanoVDB.py covers the device API
+itself through PyTorch; these tests use CuPy.
+
+The module skips when the extension was built without CUDA or no
+CUDA-capable GPU is present, and each test skips without CuPy.
+
+Run directly with: python TestGpuInterop.py -v
+"""
+
+import os
+import tempfile
+import unittest
+
+# If on Windows, add required dll directories from our binary build tree
+# (mirrors the bootstrap in TestNanoVDB.py).
+if 'add_dll_directory' in dir(os):
+    for p in os.environ.get('PATH', '').split(os.pathsep):
+        if os.path.isdir(p):
+            try:
+                os.add_dll_directory(p)
+            except OSError:
+                pass
+
+import nanovdb
+
+
+def _require_cupy(test):
+    """Skip ``test`` unless CuPy is importable; return the cupy module."""
+    try:
+        import cupy as cp
+    except ImportError:
+        test.skipTest("CuPy not installed")
+    return cp
+
+
+def _on_device(host_handle, sync=True):
+    """A DeviceGridHandle holding host_handle's grids on both sides."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
+    tmp.close()
+    try:
+        nanovdb.io.writeGrid(tmp.name, host_handle)
+        handle = nanovdb.io.deviceReadGrid(tmp.name)
+    finally:
+        os.unlink(tmp.name)
+    handle.deviceUpload(sync=sync)
+    return handle
+
+
+def _sphere_on_device(radius=20.0):
+    return _on_device(nanovdb.tools.createLevelSetSphere(radius=radius, voxelSize=1.0))
+
+
+def _onindex_from_coords(cp, coords):
+    """An OnIndex device grid with one value index per voxel of coords.
+
+    Returns (handle, grid, n, coordsByIndex): n is the active voxel count and
+    coordsByIndex an (n + 1, 3) int32 CuPy array of the coordinate at each
+    value index (row 0 unused).
+    """
+    import numpy as np
+    handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(np.ascontiguousarray(coords, dtype=np.int32)))
+    grid = handle.deviceGrid(0)
+    n = int(nanovdb.tools.cuda.buildVoxelBlockManager(grid).lastOffset())
+    byIndex = cp.zeros((n + 1, 3), dtype=cp.int32)
+    nanovdb.tools.cuda.activeVoxelCoords(grid, byIndex)
+    return handle, grid, n, byIndex
+
+
+def _block(n, origin=0):
+    return [(origin + i, origin + j, origin + k) for i in range(n) for j in range(n) for k in range(n)]
+
+
+CUDA_REQUIRED = unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support")
+GPU_REQUIRED = unittest.skipIf(not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available")
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestDeviceGridHandleExports(unittest.TestCase):
+    """DeviceGridHandle's device side through the CUDA array interface and DLPack."""
+
+    def test_cuda_array_interface(self):
+        cp = _require_cupy(self)
+        handle = _sphere_on_device()
+        cai = handle.__cuda_array_interface__
+        self.assertEqual((cai["version"], cai["typestr"], cai["shape"]), (3, "|u1", (handle.size(),)))
+        self.assertEqual(cai["data"][0], handle.deviceData())
+        array = cp.asarray(handle)
+        self.assertEqual(array.nbytes, handle.size())
+        self.assertEqual(int(array.data.ptr), handle.deviceData())
+        self.assertEqual(handle.deviceGrid(0).data(), handle.deviceData())
+
+    def test_dlpack(self):
+        cp = _require_cupy(self)
+        handle = _sphere_on_device()
+        array = cp.from_dlpack(handle)
+        self.assertEqual(array.nbytes, handle.size())
+        self.assertEqual(int(array.data.ptr), handle.deviceData())
+        self.assertEqual(bytes(cp.asnumpy(array[: handle.gridSize(0)])), handle.gridData(0))
+
+    def test_dlpack_accepts_protocol_stream_values(self):
+        cp = _require_cupy(self)
+        handle = _sphere_on_device(10.0)
+        stream = cp.cuda.Stream(non_blocking=True)
+        # None, the legacy default, per-thread default, no synchronization and a raw handle.
+        for value in (None, 1, 2, -1, stream.ptr):
+            self.assertIsNotNone(handle.__dlpack__(stream=value))
+        self.assertEqual(cp.from_dlpack(handle).nbytes, handle.size())
+
+    def test_export_waits_for_an_async_upload(self):
+        cp = _require_cupy(self)
+        host = nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0)
+        expected = bytes(host.gridData(0))
+        handle = _on_device(host, sync=False)
+        # Read back on a stream not ordered after the copy, so only the export's
+        # own wait for the pending transfer orders the read.
+        with cp.cuda.Stream(non_blocking=True):
+            got = bytes(cp.asnumpy(cp.asarray(handle)[: len(expected)]))
+        self.assertEqual(got, expected)
+
+    def test_device_grid_pointer_reads_the_grid_header(self):
+        cp = _require_cupy(self)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        # The first 16 bytes of a grid are its magic number and checksum.
+        memory = cp.cuda.UnownedMemory(grid.data(), grid.gridSize(), handle)
+        header = cp.ndarray((16,), dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(memory, 0))
+        self.assertEqual(bytes(cp.asnumpy(header)), handle.gridData(0)[:16])
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestDeviceArrayExports(unittest.TestCase):
+    """DeviceArray (meshToGrid distances, VoxelBlockManager views) through CuPy."""
+
+    def test_mesh_to_grid_distances(self):
+        cp = _require_cupy(self)
+        points = cp.asarray([[-8, -8, 0], [8, -8, 0], [8, 8, 0], [-8, 8, 0]], dtype=cp.float32)
+        triangles = cp.asarray([[0, 1, 2], [0, 2, 3]], dtype=cp.int32)
+        handle, distances = nanovdb.tools.cuda.meshToGrid(points, triangles, voxelSize=0.5)
+        viewed = cp.asarray(distances)  # CUDA array interface
+        imported = cp.from_dlpack(distances)
+        self.assertEqual(viewed.dtype, cp.float32)
+        self.assertEqual(viewed.shape, distances.shape)
+        self.assertEqual(int(viewed.data.ptr), distances.data())
+        self.assertEqual(int(imported.data.ptr), distances.data())
+        self.assertEqual(float(viewed[0]), 1.5)  # background, halfWidth * voxelSize
+
+    def test_voxel_block_manager_views(self):
+        cp = _require_cupy(self)
+        _, grid, _, _ = _onindex_from_coords(cp, _block(20))
+        vbm = nanovdb.tools.cuda.buildVoxelBlockManager(grid, log2BlockWidth=7)
+        firstLeafID = cp.from_dlpack(vbm.firstLeafID())
+        jumpMap = cp.asarray(vbm.jumpMap())
+        self.assertEqual((firstLeafID.dtype, firstLeafID.shape), (cp.uint32, (vbm.blockCount(),)))
+        self.assertEqual((jumpMap.dtype, jumpMap.shape), (cp.uint64, (vbm.blockCount(), vbm.jumpMapLength)))
+        self.assertEqual(int(firstLeafID.data.ptr), vbm.firstLeafID().data())
+        self.assertEqual(int(jumpMap.data.ptr), vbm.jumpMap().data())
+        self.assertEqual(int(firstLeafID[0]), 0)
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestValueTypes(unittest.TestCase):
+    """The value types the tools.cuda functions take besides float32."""
+
+    SRC = _block(4)
+    DST = _block(6)  # a superset of SRC, so the intersection is SRC
+    SENTINEL = 255  # differs from every encoded value, exact in each dtype
+
+    @staticmethod
+    def _encode(coords):
+        return (coords[..., 0] * 6 + coords[..., 1]) * 6 + coords[..., 2]
+
+    def test_gather_box_stencil(self):
+        cp = _require_cupy(self)
+        _, grid, n, _ = _onindex_from_coords(cp, _block(5))
+        reference = None
+        for dtype in (cp.float32, cp.float64, cp.int32, cp.uint32):
+            with self.subTest(dtype=cp.dtype(dtype).name):
+                values = cp.arange(n + 1, dtype=dtype)
+                table = cp.empty((n + 1, 27), dtype=dtype)
+                nanovdb.tools.cuda.gatherBoxStencil(grid, values, table)
+                self.assertTrue(bool((table[1:, 13] == values[1:]).all()))  # the voxel itself
+                self.assertTrue(bool((table[1:] == 0).any()))  # inactive neighbors read values[0]
+                written = table[1:].astype(cp.int64)  # row 0 is never written
+                if reference is None:
+                    reference = written
+                self.assertTrue(bool((written == reference).all()))
+
+    def test_inject(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        _, srcGrid, ns, srcCoords = _onindex_from_coords(cp, self.SRC)
+        _, dstGrid, nd, dstCoords = _onindex_from_coords(cp, self.DST)
+        src = cp.asnumpy(srcCoords[1:]).astype(np.int64)
+        dst = cp.asnumpy(dstCoords[1:]).astype(np.int64)
+        expected = np.where((dst < 4).all(axis=1), self._encode(dst), self.SENTINEL)
+        for dtype in (cp.float32, cp.float64, cp.int32, cp.uint32):
+            with self.subTest(dtype=cp.dtype(dtype).name):
+                srcValues = cp.zeros(ns + 1, dtype=dtype)
+                srcValues[1:] = cp.asarray(self._encode(src), dtype=dtype)
+                dstValues = cp.full(nd + 1, self.SENTINEL, dtype=dtype)
+                nanovdb.tools.cuda.inject(srcGrid, dstGrid, srcValues, dstValues)
+                self.assertTrue(bool((cp.asnumpy(dstValues[1:]).astype(np.int64) == expected).all()))
+
+    def test_inject_features(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        _, srcGrid, ns, srcCoords = _onindex_from_coords(cp, self.SRC)
+        _, dstGrid, nd, dstCoords = _onindex_from_coords(cp, self.DST)
+        src = self._encode(cp.asnumpy(srcCoords[1:]).astype(np.int64))
+        dst = self._encode(cp.asnumpy(dstCoords[1:]).astype(np.int64))
+        inSrc = (cp.asnumpy(dstCoords[1:]) < 4).all(axis=1)
+        for dtype in (cp.float32, cp.float64, cp.int32, cp.uint32):
+            with self.subTest(dtype=cp.dtype(dtype).name):
+                srcValues = cp.zeros((ns + 1, 2), dtype=dtype)
+                srcValues[1:, 0] = cp.asarray(src, dtype=dtype)
+                srcValues[1:, 1] = cp.asarray(src + 1000, dtype=dtype)
+                dstValues = cp.full((nd + 1, 2), self.SENTINEL, dtype=dtype)
+                nanovdb.tools.cuda.inject(srcGrid, dstGrid, srcValues, dstValues)
+                got = cp.asnumpy(dstValues[1:]).astype(np.int64)
+                self.assertTrue(bool((got[:, 0] == np.where(inSrc, dst, self.SENTINEL)).all()))
+                self.assertTrue(bool((got[:, 1] == np.where(inSrc, dst + 1000, self.SENTINEL)).all()))
+
+    def test_add_blind_data(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        _, grid, n, _ = _onindex_from_coords(cp, self.SRC)
+        for dtype in (cp.float32, cp.float64, cp.int32, cp.int64, cp.uint32):
+            with self.subTest(dtype=cp.dtype(dtype).name):
+                data = cp.arange(n + 1, dtype=dtype) * 3
+                out = nanovdb.tools.cuda.addBlindData(grid, data, nanovdb.GridBlindDataClass.ChannelArray,
+                                                      nanovdb.GridBlindDataSemantic.Unknown, "labels")
+                out.deviceDownload()
+                stored = np.asarray(out.grid(0).getBlindData(0))
+                self.assertEqual(stored.dtype, np.dtype(dtype))
+                self.assertTrue(bool((stored == cp.asnumpy(data)).all()))
+
+    def test_index_to_grid_int32(self):
+        cp = _require_cupy(self)
+        _, grid, n, _ = _onindex_from_coords(cp, self.SRC)
+        out = nanovdb.tools.cuda.indexToGrid(grid, cp.arange(n + 1, dtype=cp.int32) * 7)
+        self.assertIsInstance(out.deviceGrid(0), nanovdb.Int32DeviceGrid)
+        out.deviceDownload()
+        self.assertEqual(out.grid(0).activeVoxelCount(), n)
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestStreams(unittest.TestCase):
+    """Tools take a raw CUDA stream handle and return once their work is done."""
+
+    def test_tools_on_a_non_blocking_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        # The inputs are made on the same stream, so only the tools order the work.
+        with stream:
+            points = cp.asarray([[0, 0, 0], [2, 2, 2]], dtype=cp.float32)
+            coords = cp.asarray(_block(4), dtype=cp.int32)
+        pointGrid = nanovdb.tools.cuda.pointsToGrid(points, 1.0, stream.ptr)
+        self.assertEqual(pointGrid.gridType(0), nanovdb.GridType.PointIndex)
+        handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords, 1.0, stream.ptr)
+        grid = handle.deviceGrid(0)
+        handle.deviceDownload()
+        n = handle.grid(0).activeVoxelCount()
+        with stream:
+            values = cp.arange(n + 1, dtype=cp.float32)
+            table = cp.empty((n + 1, 27), dtype=cp.float32)
+        nanovdb.tools.cuda.gatherBoxStencil(grid, values, table, stream=stream.ptr)
+        # No synchronization of stream: the gather has finished when it returns.
+        self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
+
+    def test_level_set_tools_on_a_non_blocking_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        nanovdb.tools.cuda.signedFloodFill(grid, stream=stream.ptr)
+        with stream:
+            points = cp.asarray([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0]], dtype=cp.float32)
+            values = cp.zeros(3, dtype=cp.float32)
+        nanovdb.tools.cuda.sampleFromVoxels(points, grid, values, stream=stream.ptr)
+        inside, surface, outside = cp.asnumpy(values).tolist()
+        self.assertLess(inside, 0.0)
+        self.assertAlmostEqual(surface, 0.0, places=4)
+        self.assertGreater(outside, 0.0)
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestArgumentChecks(unittest.TestCase):
+    """Sizes and layouts the tools reject instead of reading out of bounds."""
+
+    def test_short_arrays(self):
+        cp = _require_cupy(self)
+        _, grid, n, _ = _onindex_from_coords(cp, _block(6))
+        masks = cp.zeros((n + 1) * nanovdb.LeafMask.wordCount(), dtype=cp.uint64)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.injectPredicateToMask,
+                          grid, cp.zeros(n, dtype=cp.bool_), masks)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.activeVoxelCoords, grid, cp.zeros((n, 3), dtype=cp.int32))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.gatherBoxStencil, grid,
+                          cp.zeros(n + 1, dtype=cp.float32), cp.zeros((n, 27), dtype=cp.float32))
+
+    def test_grid_with_stats_values(self):
+        cp = _require_cupy(self)
+        # Per-node stats take value indices, so active voxels are not 1..n.
+        sphere = nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0)
+        handle = _on_device(nanovdb.tools.createNanoGridOnIndex(sphere.grid(0)))
+        grid = handle.deviceGrid(0)
+        handle.deviceDownload()
+        rows = handle.grid(0).valueCount()
+        self.assertRaises(ValueError, nanovdb.tools.cuda.gatherBoxStencil, grid,
+                          cp.arange(rows, dtype=cp.int32), cp.empty((rows, 27), dtype=cp.int32))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.activeVoxelCoords, grid, cp.empty((rows, 3), dtype=cp.int32))
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestMergeGrids(unittest.TestCase):
+    """tools.cuda.mergeGrids: the union of the active voxels of any number of OnIndex device grids."""
+
+    def _grid(self, cp, coords):
+        return nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(coords, dtype=cp.int32))
+
+    def _stats(self, handle):
+        """(active voxels, (leaf, lower, upper) node counts, grid bytes)."""
+        handle.deviceDownload()
+        tree = handle.grid(0).tree()
+        return (int(tree.activeVoxelCount()), (tree.nodeCount(0), tree.nodeCount(1), tree.nodeCount(2)),
+                int(handle.gridSize(0)))
+
+    def test_disjoint_union_is_the_sum(self):
+        cp = _require_cupy(self)
+        sets = [[[0, 0, 0], [1, 0, 0]], [[5, 0, 0]], [[0, 9, 0], [0, 10, 0]], [[4096, 0, 0]]]  # the last needs a new upper node
+        handles = [self._grid(cp, s) for s in sets]
+        merged = nanovdb.tools.cuda.mergeGrids([h.deviceGrid(0) for h in handles])
+        self.assertEqual(self._stats(merged)[0], sum(len(s) for s in sets))
+
+    def test_overlap_matches_merging_in_pairs(self):
+        cp = _require_cupy(self)
+        a = [[0, 0, 0], [1, 0, 0], [2, 0, 0]]
+        b = [[2, 0, 0], [3, 0, 0]]  # shares (2, 0, 0) with a
+        c = [[0, 9, 0], [4096, 0, 0]]
+        handles = [self._grid(cp, s) for s in (a, b, c)]
+        unique = len({tuple(p) for p in a + b + c})
+        together = nanovdb.tools.cuda.mergeGrids([h.deviceGrid(0) for h in handles])
+        ab = nanovdb.tools.cuda.mergeGrids([handles[0].deviceGrid(0), handles[1].deviceGrid(0)])
+        inPairs = nanovdb.tools.cuda.mergeGrids([ab.deviceGrid(0), handles[2].deviceGrid(0)])
+        self.assertEqual(self._stats(together)[0], unique)
+        self.assertEqual(self._stats(together), self._stats(inPairs))
+
+    def test_single_grid_is_a_copy(self):
+        cp = _require_cupy(self)
+        handle = self._grid(cp, [[0, 0, 0], [0, 1, 0], [0, 2, 0]])
+        merged = nanovdb.tools.cuda.mergeGrids([handle.deviceGrid(0)])
+        self.assertNotEqual(merged.deviceData(), handle.deviceData())
+        self.assertEqual(self._stats(merged), self._stats(handle))
+
+
+if __name__ == "__main__":
+    unittest.main()

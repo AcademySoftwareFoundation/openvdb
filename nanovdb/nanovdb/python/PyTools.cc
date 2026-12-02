@@ -13,7 +13,13 @@
 #include "PyNanoToOpenVDB.h"
 #ifdef NANOVDB_USE_CUDA
 #include "cuda/PyPointsToGrid.h"
+#include "cuda/PySampleFromVoxels.h"
 #include "cuda/PySignedFloodFill.h"
+#include "cuda/PyDeviceGridChecks.h"
+#include "cuda/PyInjectData.h"
+#include "cuda/PyDeviceGridOps.h"
+#include "cuda/PyMeshToGrid.h"
+#include "cuda/PyDeviceVoxelBlockManager.h"
 #endif
 
 namespace nb = nanobind;
@@ -28,12 +34,17 @@ void defineToolsModule(nb::module_& m)
 
     defineStatsMode(m);
 
+    defineGridStatsModule(m);
+    defineGridValidatorModule(m);
+    defineEvalChecksumModule(m);
+
+    defineCreateNanoGridConversions(m);
+
     definePrimitives(m);
 
-    defineCreateNanoGrid<float>(m, "createFloatGrid");
-    defineCreateNanoGrid<double>(m, "createDoubleGrid");
-    defineCreateNanoGrid<int32_t>(m, "createInt32Grid");
-    defineCreateNanoGrid<Vec3f>(m, "createVec3fGrid");
+#define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) \
+    defineCreateNanoGrid<T>(m, "create" #Suffix "Grid");
+#include "BuildTypes.def"
 
 #ifdef NANOVDB_USE_OPENVDB
     defineOpenToNanoVDB<HostBuffer>(m);
@@ -52,6 +63,19 @@ void defineToolsModule(nb::module_& m)
     defineSignedFloodFill<double>(cudaModule, "signedFloodFill");
 
     definePointsToGrid<math::Rgba8>(cudaModule, "pointsToRGBA8Grid");
+    defineVoxelsToGrid<ValueOnIndex>(cudaModule, "voxelsToOnIndexGrid");
+    defineVoxelsToGrid<ValueIndex>(cudaModule, "voxelsToIndexGrid");
+    defineWorldPointsToGrid<float>(cudaModule, "pointsToGrid");
+    defineWorldPointsToGrid<double>(cudaModule, "pointsToGrid");
+
+    defineSampleFromVoxels<float>(cudaModule, "sampleFromVoxels");
+    defineSampleFromVoxels<double>(cudaModule, "sampleFromVoxels");
+
+    defineDeviceGridChecks(cudaModule);
+    defineInjectData(cudaModule);
+    defineDeviceGridOps(cudaModule);
+    defineMeshToGrid(cudaModule);
+    defineDeviceVoxelBlockManager(cudaModule);
 #endif
 }
 

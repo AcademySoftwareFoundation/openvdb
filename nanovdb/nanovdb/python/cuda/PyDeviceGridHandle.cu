@@ -3,12 +3,16 @@
 #ifdef NANOVDB_USE_CUDA
 
 #include "PyDeviceGridHandle.h"
+#include "PyDeviceArray.h"
+#include "../PyDeviceGrid.h"
 #include "../PyGridHandle.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
-#include <stdexcept> // for std::invalid_argument
+#include <cstdint> // for uintptr_t, uint8_t
+#include <memory> // for std::shared_ptr
+#include <stdexcept> // for std::invalid_argument, std::runtime_error
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -16,14 +20,76 @@ using namespace nanovdb;
 
 namespace pynanovdb {
 
+namespace {
+
+// One Python class per BuildT, e.g. FloatDeviceGrid, all derived from
+// DeviceGridBase. They bind nothing that reads grid memory.
+void defineDeviceGrids(nb::module_& m)
+{
+    nb::class_<DeviceGridBase>(m, "DeviceGridBase",
+        "A grid on a CUDA device, as returned by DeviceGridHandle.deviceGrid(n). "
+        "It exposes only what is known without reading device memory, and only "
+        "nanovdb.tools.cuda functions accept it; host methods and tools take "
+        "the host grid from DeviceGridHandle.grid(n) instead. It shares its "
+        "handle's device memory, so it stays valid after the handle is reset or "
+        "replaced, and tools wait for a transfer of it left running by "
+        "sync=False.")
+        .def("data", [](const DeviceGridBase& g) { return reinterpret_cast<uintptr_t>(g.data); },
+             "Device address of the grid, as an int, e.g. to pass to a CuPy or Numba kernel.")
+        .def("device", [](const DeviceGridBase& g) { return g.device; },
+             "CUDA device that holds the grid.")
+        .def("gridType", [](const DeviceGridBase& g) { return g.type; },
+             "GridType enumerator of the grid.")
+        .def("gridSize", [](const DeviceGridBase& g) { return g.size; },
+             "Byte size of the grid (without padding).")
+        .def("__repr__", [](nb::handle self) {
+            const auto& g = nb::cast<const DeviceGridBase&>(self);
+            return nb::str("{}(device={}, gridSize={}, data={})")
+                .format(self.type().attr("__name__"), g.device, g.size, nb::int_(reinterpret_cast<uintptr_t>(g.data)));
+        });
+
+#define NANOVDB_PY_DEVICE_GRID(T, Suffix) \
+    nb::class_<DeviceGrid<T>, DeviceGridBase>(m, #Suffix "DeviceGrid", "A " #Suffix " grid on a CUDA device; see DeviceGridBase.");
+#define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_READONLY_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#include "../BuildTypes.def"
+#undef NANOVDB_PY_DEVICE_GRID
+}
+
+// Start of the device side, which the exports present as a 1-D uint8 array.
+// @throw std::runtime_error if the handle has no device copy
+void* exportedData(DeviceGridHandle& handle, const char* caller)
+{
+    void* data = handle.deviceData();
+    if (data == nullptr) {
+        throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
+                                 ": the handle has no device copy of its grids; call deviceUpload() first");
+    }
+    return data;
+}
+
+} // namespace
+
 void defineDeviceGridHandle(nb::module_& m)
 {
+    defineDeviceGrids(m);
+    defineDeviceArray(m);
+
     using HandleT = DeviceGridHandle;
-    nb::class_<HandleT>(m, "DeviceGridHandle")
-        .def(nb::init<>())
+    nb::class_<HandleT> cls(m, "DeviceGridHandle",
+        "Holds one or more NanoVDB grids on a host side and a device side, "
+        "either of which may be empty. deviceUpload() and deviceDownload() "
+        "copy between them. grid(n), handle[i] and iteration return the "
+        "host-side grids; deviceGrid(n) returns the device-side ones.");
+    cls.def(nb::init<>(),
+            "Construct an empty handle. Use the nanovdb.tools.cuda.create* "
+            "factories or nanovdb.io.deviceReadGrid(s) instead in normal use.")
         .def(
             "__init__",
-            [](HandleT&                                             handle,
+            [](HandleT&                                                           handle,
                nb::ndarray<uint32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>  cpu_t,
                nb::ndarray<uint32_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> cuda_t) {
                 if (cpu_t.size() != cuda_t.size())
@@ -34,41 +100,48 @@ void defineDeviceGridHandle(nb::module_& m)
             "cuda_t"_a.noconvert(),
             nb::keep_alive<1, 2>(),
             nb::keep_alive<1, 3>(),
-            "Construct a DeviceGridHandle that views an existing pair of contiguous host and device arrays of the same size, "
-            "aligned to 32 bytes, the host one holding valid grids. The handle keeps both arrays alive.")
-        .def("reset", &HandleT::reset)
-        .def("size", &HandleT::bufferSize)
-        .def("isEmpty", &HandleT::empty)
-        .def("empty", &HandleT::empty)
-        .def(
-            "__bool__", [](const HandleT& handle) { return !handle.empty(); }, nb::is_operator())
-        .def("floatGrid", &HandleT::grid<float>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("doubleGrid", &HandleT::grid<double>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("int32Grid", &HandleT::grid<int32_t>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("vec3fGrid", &HandleT::grid<Vec3f>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("rgba8Grid", &HandleT::grid<math::Rgba8>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("isPadded", &HandleT::isPadded)
-        .def("gridCount", &HandleT::gridCount)
-        .def("gridSize", &HandleT::gridSize, "n"_a = 0)
-        .def("gridType", &HandleT::gridType, "n"_a = 0)
+            "Construct a DeviceGridHandle that views an existing pair of "
+            "contiguous 1-D uint32 host and device arrays of the same size, "
+            "each aligned to NANOVDB_DATA_ALIGNMENT; the host "
+            "array must hold valid grids. The handle copies neither array "
+            "and keeps both alive. Raises ValueError for arrays that are "
+            "empty, misaligned or of different sizes, or a host array that "
+            "does not hold valid grids.");
+    defineGridHandleCommon(cls);
+    cls.def(
+           "copy",
+           [](const HandleT& handle) {
+               return handle.withHost("copy", [](const auto& h) { return HandleT(h.template copy<HostBuffer>()); });
+           },
+           "Return a new DeviceGridHandle holding a deep copy of this "
+           "handle's host-side grids; the copy has no device side until "
+           "deviceUpload(). Raises RuntimeError if this handle has no host "
+           "copy.")
         .def(
             "gridData",
             [](const HandleT& handle, uint32_t n) {
-                handle.checkIndex(n);
+                if (n >= handle.gridCount())
+                    throw nb::index_error("gridData: grid index out of range [0, gridCount()).");
                 return handle.withHost("gridData", [n](const auto& h) { return nb::bytes(h.gridData(n), h.gridSize(n)); });
             },
-            "n"_a = 0)
+            "n"_a = 0,
+            "Raw byte contents of the n-th host-side grid as a Python bytes "
+            "object. Raises RuntimeError if the handle has no host copy.")
         .def(
             "write",
             [](const HandleT& handle, const std::string& fileName) { handle.withHost("write", [&](const auto& h) { h.write(fileName); }); },
-            "fileName"_a)
+            "fileName"_a,
+            "Write every host-side grid to the given .nvdb file. Raises "
+            "RuntimeError if the handle has no host copy.")
         .def(
             "write",
             [](const HandleT& handle, const std::string& fileName, uint32_t n) {
                 handle.withHost("write", [&](const auto& h) { h.write(fileName, n); });
             },
             "fileName"_a,
-            "n"_a)
+            "n"_a,
+            "Write just the n-th host-side grid to the given .nvdb file. "
+            "Raises RuntimeError if the handle has no host copy.")
         .def(
             "read",
             [](HandleT& handle, const std::string& fileName) {
@@ -76,7 +149,9 @@ void defineDeviceGridHandle(nb::module_& m)
                 host.read(fileName);
                 handle = HandleT(std::move(host));
             },
-            "fileName"_a)
+            "fileName"_a,
+            "Replace this handle's contents with every grid read from the "
+            "given .nvdb file, held on the host side.")
         .def(
             "read",
             [](HandleT& handle, const std::string& fileName, uint32_t n) {
@@ -85,7 +160,9 @@ void defineDeviceGridHandle(nb::module_& m)
                 handle = HandleT(std::move(host));
             },
             "fileName"_a,
-            "n"_a)
+            "n"_a,
+            "Replace this handle's contents with the n-th grid read from the "
+            "given .nvdb file, held on the host side.")
         .def(
             "read",
             [](HandleT& handle, const std::string& fileName, const std::string& gridName) {
@@ -94,14 +171,89 @@ void defineDeviceGridHandle(nb::module_& m)
                 handle = HandleT(std::move(host));
             },
             "fileName"_a,
-            "gridName"_a)
-        .def("deviceFloatGrid", &HandleT::deviceGrid<float>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("deviceDoubleGrid", &HandleT::deviceGrid<double>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("deviceInt32Grid", &HandleT::deviceGrid<int32_t>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("deviceVec3fGrid", &HandleT::deviceGrid<Vec3f>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("deviceRGBA8Grid", &HandleT::deviceGrid<math::Rgba8>, "n"_a = 0, nb::rv_policy::reference_internal)
-        .def("deviceUpload", &HandleT::upload, "sync"_a = true)
-        .def("deviceDownload", &HandleT::download, "sync"_a = true);
+            "gridName"_a,
+            "Replace this handle's contents with the grid of the given name "
+            "read from the .nvdb file, held on the host side.")
+        .def("deviceGrid", &pyGrid<HandleT, true>, "n"_a = 0,
+             nb::keep_alive<0, 1>(),
+             "Return the n-th device-side grid as the DeviceGridBase subclass "
+             "selected by gridType(n), e.g. FloatDeviceGrid, for the "
+             "nanovdb.tools.cuda functions. Returns None if n is out of range, "
+             "the BuildT is not bound in Python, or the handle has no device "
+             "copy yet. The returned grid keeps this handle alive.")
+        .def(
+            "deviceData",
+            [](const HandleT& handle) -> nb::object {
+                const void* data = handle.deviceData();
+                return data ? nb::int_(reinterpret_cast<uintptr_t>(data)) : nb::none();
+            },
+            "Device address of the device side, as an int, or None before it "
+            "exists. The device side is bufferSize() bytes holding gridCount() "
+            "grids back to back.")
+        .def_prop_ro(
+            "__cuda_array_interface__",
+            [](HandleT& handle) {
+                void* data = exportedData(handle, "__cuda_array_interface__");
+                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>(), false);
+            },
+            "CUDA array interface (version 3) for the device side as a 1-D "
+            "uint8 array, e.g. for cupy.asarray(handle) or "
+            "numba.cuda.as_cuda_array(handle). A consumer of this interface "
+            "keeps only the handle alive, so do not reset() or read() the "
+            "handle while it is in use; the DLPack export has no such limit. "
+            "Raises RuntimeError if the handle has no device copy.")
+        .def(
+            "__dlpack__",
+            [](nb::handle self, nb::args, nb::kwargs kwargs) {
+                auto& handle = nb::cast<HandleT&>(self);
+                void* data = exportedData(handle, "__dlpack__");
+                // The export shares the device storage, so it outlives reset() and
+                // read(); it also keeps the handle, which keeps viewed arrays alive.
+                auto* storage = new std::shared_ptr<DeviceStorage>(handle.deviceStorage());
+                nb::capsule shared(storage, [](void* p) noexcept { delete static_cast<std::shared_ptr<DeviceStorage>*>(p); });
+                return dlpackCapsule(nb::make_tuple(shared, self), data, {size_t(handle.bufferSize())},
+                                     nb::dtype<uint8_t>(), handle.deviceId(), kwargs, "DeviceGridHandle.__dlpack__");
+            },
+            "DLPack export of the device side as a 1-D uint8 array, e.g. for "
+            "torch.from_dlpack(handle). The data is ready on any stream: "
+            "transfers and tools finish before they return. The array shares "
+            "the handle's device memory, so it stays valid after the handle is "
+            "reset or replaced. Raises RuntimeError if the handle has no device "
+            "copy, and BufferError for copy=True or another dl_device.")
+        .def(
+            "__dlpack_device__",
+            [](const HandleT& handle) {
+                if (handle.deviceId() < 0) {
+                    throw std::runtime_error(
+                        "DeviceGridHandle.__dlpack_device__: the handle has no device copy of its grids; "
+                        "call deviceUpload() first");
+                }
+                return nb::make_tuple(kDLCUDA, handle.deviceId());
+            },
+            "DLPack device (kDLCUDA, device id) of the device side.")
+        .def("deviceUpload", &HandleT::upload, "sync"_a = true,
+             "Copy the host-side grids to the device, allocating the device "
+             "side on the current device the first time. Later transfers "
+             "reuse the existing storage, so grids already returned stay "
+             "valid. If sync is True the call blocks until the copy "
+             "completes. If sync is False the copy overlaps other host work, "
+             "and the next access to the handle (grid(n), deviceGrid(n), "
+             "copy(), write(), ...) waits for it; until then, do not modify "
+             "host-side grids obtained earlier. Raises RuntimeError if there "
+             "is no host copy.")
+        .def("deviceDownload", &HandleT::download, "sync"_a = true,
+             "Copy the device-side grids back to the host side. If sync is "
+             "True the call blocks until the copy completes. If sync is False "
+             "the copy overlaps other host work, and the next access to the "
+             "handle (grid(n), deviceGrid(n), copy(), write(), ...) waits for "
+             "it; until then, do not read host-side grids obtained earlier. "
+             "Raises RuntimeError if there is no device copy.");
+    // splitGrids / mergeGrids are host-only: defineGridHandleUtilities is
+    // registered for HostBuffer alone. A DeviceGridHandle overload cannot
+    // share the module-level name because both would take a Python sequence
+    // and nanobind cannot pick an overload by element type. The host
+    // mergeGrids raises a TypeError naming this limitation when it is handed
+    // a DeviceGridHandle.
 }
 
 } // namespace pynanovdb

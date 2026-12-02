@@ -1,0 +1,37 @@
+NanoVDB:
+
+  New Features:
+  - The NanoVDB Python bindings gain the CUDA tools in nanovdb.tools.cuda:
+    isValid, evalChecksum, validateChecksum, updateChecksum, setGridClass and
+    updateGridStats;
+    inject, injectPredicateToMask and injectGridMask; dilateGrid, coarsenGrid,
+    refineGrid, pruneGrid and mergeGrids; addBlindData and indexToGrid;
+    voxelsToOnIndexGrid, voxelsToIndexGrid and pointsToGrid; meshToGrid; and
+    buildVoxelBlockManager with gatherBoxStencil, gatherBoxStencilColumns and
+    activeVoxelCoords. Each runs on the device of its grid or input arrays,
+    takes an optional stream, and returns once its work is done; CUDA errors in
+    the bindings raise.
+  - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through
+    __cuda_array_interface__ and __dlpack__, and deviceData() gives its device
+    address. Device grids expose data(), their device address, for raw kernels.
+  - nanovdb.DeviceArray is the device array that tools return, e.g. meshToGrid's
+    distances and the device VoxelBlockManager's read-only firstLeafID() and
+    jumpMap(), with the same exports.
+
+  API Changes:
+  - DeviceGridHandle.deviceGrid(n) returns a device grid type, e.g.
+    FloatDeviceGrid (all derived from DeviceGridBase), instead of the host grid
+    type. Device grids bind no method that reads grid memory, only
+    nanovdb.tools.cuda functions accept them, and host functions reject them.
+  - Device grids and DLPack exports share their handle's device memory, so they
+    stay valid after the handle is reset or replaced.
+  - tools.cuda.signedFloodFill and sampleFromVoxels take the device grid as
+    grid instead of d_grid, and take an optional stream.
+
+  Bug Fixes:
+  - Reading a DeviceGridHandle while a deviceUpload or deviceDownload with
+    sync=False was still running could return partly copied data; every access
+    to the handle, and every tools.cuda function given one of its device grids,
+    now waits for a pending transfer.
+  - Passing a device grid to a host method or tool, or a host grid to a
+    tools.cuda function, crashed the interpreter; it now raises TypeError.

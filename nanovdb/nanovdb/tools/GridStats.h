@@ -144,9 +144,11 @@ class Extrema<VecT, 1>
 {
 protected:
     using Real = typename VecT::ValueType; // this works with both nanovdb and openvdb vectors
+    // The squared length can be wider than a component, e.g. float for Rgba8's uint8_t channels.
+    using LengthSqrT = decltype(util::declval<const VecT&>().lengthSqr());
     struct Pair
     {
-        Real scalar;
+        LengthSqrT scalar;
         VecT vector;
 
         __hostdev__ Pair(Real s)// is only used by Extrema() default c-tor
