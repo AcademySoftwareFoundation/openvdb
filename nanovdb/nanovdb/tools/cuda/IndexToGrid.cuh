@@ -182,7 +182,11 @@ __global__ void processGridTreeRootKernel(IndexToGridNodeAccessor<SrcBuildT> *no
     // process Grid
     *dstGrid.data() = *srcGrid.data();
     dstGrid.mGridType = toGridType<DstBuildT>();
+    dstGrid.mGridClass = GridClass::Unknown;// the source's IndexGrid class is invalid for a value grid
     dstGrid.mData1 = 0u;
+    dstGrid.mGridSize = nodeAcc->size;// the output's own size and no blind data, unlike the source
+    dstGrid.mBlindMetadataOffset = int64_t(nodeAcc->meta);
+    dstGrid.mBlindMetadataCount = 0u;
     dstGrid.mGridIndex = 0u; // Possibly overwriting input; returned grid has batch size 1
     dstGrid.mGridCount = 1u;
     // we will recompute GridData::mChecksum later
