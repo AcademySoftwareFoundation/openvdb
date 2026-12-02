@@ -3,6 +3,7 @@
 #ifdef NANOVDB_USE_CUDA
 
 #include "PyDeviceGridHandle.h"
+#include "PyDeviceArray.h"
 #include "../PyDeviceGrid.h"
 #include "../PyGridHandle.h"
 
@@ -55,23 +56,16 @@ void defineDeviceGrids(nb::module_& m)
 #undef NANOVDB_PY_DEVICE_GRID
 }
 
-// DLPack's device type for CUDA memory (kDLCUDA).
-constexpr int kDLCUDA = 2;
-
-// The device side as a 1-D uint8 array that keeps the handle alive, for the
-// DLPack and CUDA array interface exports.
+// Start of the device side, which the exports present as a 1-D uint8 array.
 // @throw std::runtime_error if the handle has no device copy
-nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> deviceArray(nb::handle self, const char* caller)
+void* exportedData(const DeviceGridHandle& handle, const char* caller)
 {
-    const auto& handle = nb::cast<const DeviceGridHandle&>(self);
-    void*       data = handle.deviceData();
+    void* data = handle.deviceData();
     if (data == nullptr) {
         throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
                                  ": the handle has no device copy of its grids; call deviceUpload() first");
     }
-    const size_t shape[1] = {size_t(handle.bufferSize())};
-    return nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda>(
-        data, 1, shape, self, nullptr, nb::dtype<uint8_t>(), kDLCUDA, handle.deviceId());
+    return data;
 }
 
 } // namespace
@@ -79,6 +73,7 @@ nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> deviceArray(nb::handle self,
 void defineDeviceGridHandle(nb::module_& m)
 {
     defineDeviceGrids(m);
+    defineDeviceArray(m);
 
     using HandleT = DeviceGridHandle;
     nb::class_<HandleT> cls(m, "DeviceGridHandle",
@@ -194,16 +189,9 @@ void defineDeviceGridHandle(nb::module_& m)
             "grids back to back.")
         .def_prop_ro(
             "__cuda_array_interface__",
-            [](nb::handle self) {
-                const auto array = deviceArray(self, "__cuda_array_interface__");
-                nb::dict cai;
-                cai["shape"] = nb::make_tuple(array.shape(0));
-                cai["typestr"] = "|u1";
-                cai["data"] = nb::make_tuple(reinterpret_cast<uintptr_t>(array.data()), false);
-                cai["version"] = 3;
-                cai["strides"] = nb::none();
-                cai["stream"] = 1; // the legacy default stream, which all transfers use
-                return cai;
+            [](const HandleT& handle) {
+                void* data = exportedData(handle, "__cuda_array_interface__");
+                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>());
             },
             "CUDA array interface (version 3) for the device side as a 1-D "
             "uint8 array, e.g. for cupy.asarray(handle) or "
@@ -211,10 +199,12 @@ void defineDeviceGridHandle(nb::module_& m)
             "handle has no device copy.")
         .def(
             "__dlpack__",
-            // A framework-less ndarray casts to an unversioned "dltensor"
-            // capsule, a valid answer to any DLPack request. The data is ready
-            // on every stream, so stream and max_version need no handling.
-            [](nb::handle self, nb::args, nb::kwargs) { return nb::cast(deviceArray(self, "__dlpack__")); },
+            // The data is ready on every stream, so stream and max_version need no handling.
+            [](nb::handle self, nb::args, nb::kwargs) {
+                const auto& handle = nb::cast<const HandleT&>(self);
+                void*       data = exportedData(handle, "__dlpack__");
+                return dlpackCapsule(self, data, {size_t(handle.bufferSize())}, nb::dtype<uint8_t>(), handle.deviceId());
+            },
             "DLPack export of the device side as a 1-D uint8 array, e.g. for "
             "torch.from_dlpack(handle). The data is ready on any stream: "
             "transfers and tools finish before they return. The array keeps "
