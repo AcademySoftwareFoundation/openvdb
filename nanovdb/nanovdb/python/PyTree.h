@@ -450,12 +450,12 @@ template<typename BuildT> void defineNodeManager(nb::module_& m, const char* nam
 
 void defineCreateNodeManager(nb::module_& m);
 
-// -------------------- grid.leaf_values() bulk extractor --------------------
+// -------------------- grid.leafValues() bulk extractor --------------------
 //
 // For non-special BuildTs with breadth-first, fixed-size leaves, the leaf
 // values can be reached as a contiguous (N_leaves, 512) array — every leaf
 // occupies sizeof(NanoLeaf<T>) bytes and mValues starts at a known offset
-// inside each leaf. We bind this on NanoGrid<T> as leaf_values() for
+// inside each leaf. We bind this on NanoGrid<T> as leafValues() for
 // efficient bulk analytics from Python.
 template<typename BuildT, typename = void>
 struct PyLeafValuesBinder
@@ -475,17 +475,17 @@ struct PyLeafValuesBinder<BuildT,
         using LeafT = nanovdb::NanoLeaf<BuildT>;
         using ValueT = typename LeafT::ValueType;
         static_assert(sizeof(LeafT) % sizeof(ValueT) == 0,
-                      "leaf_values() expresses the per-leaf stride in ValueT "
+                      "leafValues() expresses the per-leaf stride in ValueT "
                       "units, so sizeof(NanoLeaf<BuildT>) must be a multiple "
                       "of sizeof(ValueT)");
-        cls.def("leaf_values",
+        cls.def("leafValues",
             [](nb::handle py_self) -> nb::object {
                 auto& grid = nb::cast<GridT&>(py_self);
                 const auto& tree = grid.tree();
                 const uint32_t nLeaves = tree.template nodeCount<LeafT>();
                 if (!grid.isBreadthFirst()) {
                     throw nb::value_error(
-                        "leaf_values() requires a breadth-first grid "
+                        "leafValues() requires a breadth-first grid "
                         "layout; rebuild via "
                         "nanovdb.tools.createNanoGrid(...).");
                 }
@@ -521,12 +521,12 @@ struct PyLeafValuesBinder<BuildT,
     }
 };
 
-// -------------------- grid.leaf_active_masks() bulk extractor --------------------
+// -------------------- grid.leafActiveMasks() bulk extractor --------------------
 //
 // Every LeafData<BuildT, ...> specialization carries a fixed-size
 // Mask<3> mValueMask (512 bits / 8 uint64 words) at a fixed offset,
 // regardless of how (or whether) values are stored. Unlike
-// leaf_values(), this needs no is_special / is_arithmetic gate — it
+// leafValues(), this needs no is_special / is_arithmetic gate — it
 // binds unconditionally for every BuildT.
 template<typename BuildT>
 struct PyLeafActiveMasksBinder
@@ -538,21 +538,21 @@ struct PyLeafActiveMasksBinder
         using LeafT = nanovdb::NanoLeaf<BuildT>;
         using MaskT = nanovdb::Mask<3>;
         static_assert(sizeof(LeafT) % sizeof(uint64_t) == 0,
-                      "leaf_active_masks() expresses the per-leaf stride in "
+                      "leafActiveMasks() expresses the per-leaf stride in "
                       "uint64 words, so sizeof(NanoLeaf<BuildT>) must be a "
                       "multiple of sizeof(uint64_t)");
-        cls.def("leaf_active_masks",
+        cls.def("leafActiveMasks",
             [](nb::handle py_self) -> nb::object {
                 auto& grid = nb::cast<GridT&>(py_self);
                 const auto& tree = grid.tree();
                 const uint32_t nLeaves = tree.template nodeCount<LeafT>();
                 if (!grid.isBreadthFirst()) {
                     throw nb::value_error(
-                        "leaf_active_masks() requires a breadth-first grid "
+                        "leafActiveMasks() requires a breadth-first grid "
                         "layout; rebuild via "
                         "nanovdb.tools.createNanoGrid(...).");
                 }
-                // Same empty-grid convention as leaf_values(): shape
+                // Same empty-grid convention as leafValues(): shape
                 // (0, WORD_COUNT) backed by a dummy non-null pointer.
                 LeafT* first = const_cast<LeafT*>(tree.getFirstLeaf());
                 size_t  shape[2]   = {nLeaves, MaskT::WORD_COUNT};

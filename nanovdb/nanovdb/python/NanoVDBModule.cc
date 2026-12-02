@@ -478,9 +478,9 @@ template<typename BuildT> void defineNanoGrid(nb::module_& m, const char* name)
                 [](const NanoGrid<BuildT>& grid) { return grid.pointCount(); },
                 "Total number of points indexed by this PointGrid.");
     }
-    // Add leaf_values() only for BuildTs whose LeafData carries T mValues[512].
+    // Add leafValues() only for BuildTs whose LeafData carries T mValues[512].
     PyLeafValuesBinder<BuildT>::apply(cls);
-    // leaf_active_masks() has no such restriction — every LeafData carries
+    // leafActiveMasks() has no such restriction — every LeafData carries
     // a fixed-size value mask regardless of BuildT.
     PyLeafActiveMasksBinder<BuildT>::apply(cls);
 }

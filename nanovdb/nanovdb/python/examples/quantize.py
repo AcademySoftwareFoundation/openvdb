@@ -28,7 +28,7 @@ def main():
 
     # Half precision: 16-bit IEEE 754 floats. Unlike Fp16, which quantizes
     # each leaf against that leaf's own value range, Half keeps a float
-    # format, stays writable through setVoxel, and leaf_values() views it
+    # format, stays writable through setVoxel, and leafValues() views it
     # as numpy.float16.
     h_half = nanovdb.tools.createNanoGridHalf(src_grid)
     print(f"  Half (IEEE 754 16-bit): {gridSize_in_kb(h_half):.1f} KB, "

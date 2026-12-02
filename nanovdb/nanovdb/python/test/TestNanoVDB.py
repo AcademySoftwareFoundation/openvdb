@@ -791,7 +791,7 @@ class TestBuildTRegistrations(unittest.TestCase):
 class TestTreeNodeWalking(unittest.TestCase):
     """Walk a grid's tree from Python: Grid.tree(), Root/Upper/Lower/Leaf
     node access and metadata, per-leaf zero-copy values() and bulk
-    grid.leaf_values() NumPy views, NodeManager + createNodeManager."""
+    grid.leafValues() NumPy views, NodeManager + createNodeManager."""
 
     @classmethod
     def setUpClass(cls):
@@ -858,7 +858,7 @@ class TestTreeNodeWalking(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
-        bulk = self.g.leaf_values()
+        bulk = self.g.leafValues()
         self.assertEqual(bulk.shape, (self.tree.nodeCount(0), 512))
         self.assertEqual(bulk.dtype, np.float32)
         # First row should match per-leaf values().
@@ -877,7 +877,7 @@ class TestTreeNodeWalking(unittest.TestCase):
         empty_h = nanovdb.tools.createFloatGrid(
             0.0, "empty", nanovdb.GridClass.Unknown,
             lambda ijk: 0.0, empty_bbox)
-        bulk = empty_h.grid().leaf_values()
+        bulk = empty_h.grid().leafValues()
         self.assertEqual(bulk.shape, (0, 512))
         self.assertEqual(bulk.dtype, np.float32)
 
@@ -995,7 +995,7 @@ class TestZeroCopyViewLifetimes(unittest.TestCase):
             import numpy  # noqa: F401
         except ImportError:
             self.skipTest("numpy not installed")
-        bulk = nanovdb.tools.createFogVolumeSphere().grid().leaf_values()
+        bulk = nanovdb.tools.createFogVolumeSphere().grid().leafValues()
         self._force_gc()
         self.assertEqual(bulk.shape[1], 512)
         _ = float(bulk[0, 0])
@@ -1066,7 +1066,7 @@ class TestVoxelBlockManager(unittest.TestCase):
     def test_build_voxel_block_manager_handle(self):
         h = self._make_on_index_grid()
         g = h.grid()
-        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
+        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=6)
         self.assertGreater(vbm.blockCount(), 0)
         self.assertEqual(vbm.firstOffset(), 1)
         self.assertEqual(vbm.lastOffset(), g.activeVoxelCount())
@@ -1078,21 +1078,21 @@ class TestVoxelBlockManager(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy not installed")
         h = self._make_on_index_grid()
-        # log2_block_width=6 -> JumpMapLength=1.
-        vbm6 = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2_block_width=6)
-        self.assertEqual(vbm6.log2_block_width, 6)
-        self.assertEqual(vbm6.block_width, 64)
-        self.assertEqual(vbm6.jump_map_length, 1)
+        # log2BlockWidth=6 -> JumpMapLength=1.
+        vbm6 = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2BlockWidth=6)
+        self.assertEqual(vbm6.log2BlockWidth, 6)
+        self.assertEqual(vbm6.blockWidth, 64)
+        self.assertEqual(vbm6.jumpMapLength, 1)
         fl = vbm6.firstLeafID()
         self.assertEqual(fl.shape, (vbm6.blockCount(),))
         self.assertEqual(fl.dtype, np.uint32)
         jm = vbm6.jumpMap()
         self.assertEqual(jm.shape, (vbm6.blockCount(), 1))
         self.assertEqual(jm.dtype, np.uint64)
-        # log2_block_width=7 -> JumpMapLength=2 (independent build, separate
+        # log2BlockWidth=7 -> JumpMapLength=2 (independent build, separate
         # allocation; the jumpMap shape comes from the handle, not the caller).
-        vbm7 = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2_block_width=7)
-        self.assertEqual(vbm7.jump_map_length, 2)
+        vbm7 = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2BlockWidth=7)
+        self.assertEqual(vbm7.jumpMapLength, 2)
         self.assertEqual(vbm7.jumpMap().shape, (vbm7.blockCount(), 2))
 
     def test_decode_block_zero(self):
@@ -1102,7 +1102,7 @@ class TestVoxelBlockManager(unittest.TestCase):
             self.skipTest("numpy not installed")
         h = self._make_on_index_grid()
         g = h.grid()
-        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
+        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=6)
         leaf_index, voxel_offset = vbm.decodeBlock(g, 0)
         self.assertEqual(leaf_index.shape, (64,))
         self.assertEqual(leaf_index.dtype, np.uint32)
@@ -1112,7 +1112,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         fl = np.asarray(vbm.firstLeafID())
         jm = np.asarray(vbm.jumpMap())
         li_free, vo_free = nanovdb.tools.decodeInverseMaps(
-            g, int(fl[0]), jm[0], vbm.firstOffset(), log2_block_width=6)
+            g, int(fl[0]), jm[0], vbm.firstOffset(), log2BlockWidth=6)
         self.assertTrue(np.array_equal(leaf_index, li_free))
         self.assertTrue(np.array_equal(voxel_offset, vo_free))
 
@@ -1127,24 +1127,24 @@ class TestVoxelBlockManager(unittest.TestCase):
         h = self._make_on_index_grid()
         g = h.grid()
         with self.assertRaises(ValueError):
-            nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=5)
+            nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=5)
         with self.assertRaises(ValueError):
-            nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=10)
+            nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=10)
 
     def test_build_voxel_block_manager_rejects_misaligned_first_offset(self):
-        # first_offset must satisfy first_offset == 1 (mod BlockWidth).
-        # For log2_block_width=6, BlockWidth=64, so 1, 65, 129, ... are valid
+        # firstOffset must satisfy firstOffset == 1 (mod BlockWidth).
+        # For log2BlockWidth=6, BlockWidth=64, so 1, 65, 129, ... are valid
         # but 2 is not.
         h = self._make_on_index_grid()
         g = h.grid()
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(
-                g, log2_block_width=6, first_offset=2)
-        # And the wider-block case: log2_block_width=7 -> BlockWidth=128,
-        # first_offset=65 is valid for width=6 but misaligned for width=7.
+                g, log2BlockWidth=6, firstOffset=2)
+        # And the wider-block case: log2BlockWidth=7 -> BlockWidth=128,
+        # firstOffset=65 is valid for width=6 but misaligned for width=7.
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(
-                g, log2_block_width=7, first_offset=65)
+                g, log2BlockWidth=7, firstOffset=65)
 
     def test_decode_inverse_maps_rejects_bad_first_leaf_id(self):
         try:
@@ -1153,12 +1153,12 @@ class TestVoxelBlockManager(unittest.TestCase):
             self.skipTest("numpy not installed")
         h = self._make_on_index_grid()
         g = h.grid()
-        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
+        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=6)
         jm0 = np.asarray(vbm.jumpMap())[0]
         n_leaves = g.tree().nodeCount(0)
         with self.assertRaises(IndexError):
             nanovdb.tools.decodeInverseMaps(
-                g, n_leaves, jm0, vbm.firstOffset(), log2_block_width=6)
+                g, n_leaves, jm0, vbm.firstOffset(), log2BlockWidth=6)
 
     def test_decode_inverse_maps_rejects_offset_outside_leaf_range(self):
         # A block window that starts past the selected leaf's active range
@@ -1170,20 +1170,20 @@ class TestVoxelBlockManager(unittest.TestCase):
         g = nanovdb.tools.createNanoGridOnIndex(src.grid()).grid()
         with self.assertRaises(ValueError):
             nanovdb.tools.decodeInverseMaps(
-                g, 0, np.zeros(1, dtype=np.uint64), 65, log2_block_width=6)
+                g, 0, np.zeros(1, dtype=np.uint64), 65, log2BlockWidth=6)
 
     def test_build_voxel_block_manager_rejects_undersized_n_blocks(self):
-        # Caller-supplied n_blocks must hold at least
-        # ceil((last_offset - first_offset + 1) / BlockWidth) blocks;
+        # Caller-supplied nBlocks must hold at least
+        # ceil((lastOffset - firstOffset + 1) / BlockWidth) blocks;
         # smaller values would silently truncate coverage.
         h = self._make_on_index_grid()
         g = h.grid()
         # The fixture has tens of thousands of active voxels, so at
-        # log2_block_width=6 (BlockWidth=64) it needs hundreds of blocks.
+        # log2BlockWidth=6 (BlockWidth=64) it needs hundreds of blocks.
         # Passing 1 must be rejected.
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(
-                g, log2_block_width=6, n_blocks=1)
+                g, log2BlockWidth=6, nBlocks=1)
 
     def test_build_voxel_block_manager_rejects_non_on_index_grid(self):
         # FloatGrid is not an OnIndexGrid.
@@ -1199,7 +1199,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy not installed")
         g = self._make_on_index_grid().grid()
-        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
+        vbm = nanovdb.tools.buildVoxelBlockManager(g, log2BlockWidth=6)
         n_leaves = g.tree().nodeCount(0)
         fl = vbm.firstLeafID()
         for b in range(vbm.blockCount()):
@@ -1223,7 +1223,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         self.assertEqual(fl.shape, (0,))
         self.assertEqual(fl.dtype, np.uint32)
         jm = np.asarray(vbm.jumpMap())
-        # Default-constructed handle uses log2_block_width=6 -> JumpMapLength=1.
+        # Default-constructed handle uses log2BlockWidth=6 -> JumpMapLength=1.
         self.assertEqual(jm.shape, (0, 1))
         self.assertEqual(jm.dtype, np.uint64)
 
@@ -1234,7 +1234,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy not installed")
         h = self._make_on_index_grid()
-        vbm = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2_block_width=6)
+        vbm = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2BlockWidth=6)
         self.assertGreater(vbm.blockCount(), 0)
         vbm.reset()
         self.assertEqual(vbm.blockCount(), 0)
@@ -2169,9 +2169,9 @@ class TestHalfGrid(unittest.TestCase):
 
     def test_values_match_numpy_float16(self):
         np = self.np
-        values = self.grid.leaf_values()
+        values = self.grid.leafValues()
         self.assertEqual(values.dtype, np.float16)
-        expected = self.src.leaf_values().astype(np.float16)
+        expected = self.src.leafValues().astype(np.float16)
         self.assertTrue(np.array_equal(values.view(np.uint16), expected.view(np.uint16)))
 
     def test_accessor(self):
@@ -2189,8 +2189,8 @@ class TestHalfGrid(unittest.TestCase):
             with np.errstate(over="ignore"):
                 expected = float(np.float16(v))
             self.assertEqual(acc(ijk), expected)
-        # leaf_values() views the same memory the accessor writes.
-        values = self.grid.leaf_values()
+        # leafValues() views the same memory the accessor writes.
+        values = self.grid.leafValues()
         before = values.copy()
         acc.setVoxel(ijk, 0.5)
         changed = np.argwhere(values != before)
@@ -2471,7 +2471,7 @@ class TestGridChecksum(unittest.TestCase):
             self.skipTest("numpy not installed")
         ng = nanovdb.tools.createLevelSetSphere(radius=10.0, voxelSize=1.0).grid()
         self.assertTrue(ng.checksum().isHalf())
-        vals = ng.leaf_values()
+        vals = ng.leafValues()
         vals[0, 0] += 1.0
         self.assertTrue(nanovdb.tools.validateChecksum(ng, nanovdb.CheckMode.Full))
         self.assertTrue(nanovdb.tools.isValid(ng, nanovdb.CheckMode.Full))
