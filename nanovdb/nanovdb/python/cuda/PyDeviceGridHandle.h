@@ -11,6 +11,8 @@
 #include <nanovdb/cuda/DeviceResource.h>
 #include <nanovdb/cuda/HandleStorage.h> // for cuda::copyTo
 
+#include "PyCudaUtil.h"
+
 #include <cuda_runtime_api.h>
 
 #include <cstddef> // for std::byte, size_t
@@ -113,7 +115,7 @@ public:
     {
         if (!mInFlight) return;
         mInFlight = false;
-        DeviceGuard guard(mDeviceId, caller);
+        DeviceGuard guard(mDeviceId, where(caller));
         check(cudaStreamSynchronize(0), caller);
     }
 
@@ -197,7 +199,7 @@ public:
         if (!mExternal && mHost.empty()) throw std::runtime_error("DeviceGridHandle.deviceUpload: the handle has no host grids to upload");
         int device = mDeviceId;
         if (device < 0) check(cudaGetDevice(&device), "deviceUpload");
-        DeviceGuard guard(device, "deviceUpload");
+        DeviceGuard guard(device, where("deviceUpload"));
         if (mExternal) {
             check(cudaMemcpyAsync(mExternalDevice.data(), mExternalHost.data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
         } else {
@@ -220,7 +222,7 @@ public:
         if (!mExternal && mDevice.empty()) {
             throw std::runtime_error("DeviceGridHandle.deviceDownload: the handle has no device grids to download; call deviceUpload() first");
         }
-        DeviceGuard guard(mDeviceId, "deviceDownload");
+        DeviceGuard guard(mDeviceId, where("deviceDownload"));
         if (mExternal) {
             check(cudaMemcpyAsync(mExternalHost.data(), mExternalDevice.data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceDownload");
         } else if (mHost.empty()) {
@@ -233,32 +235,9 @@ public:
     }
 
 private:
-    /// @brief Makes @a device current for its lifetime, restoring the previous one.
-    class DeviceGuard
-    {
-        int mPrevious = -1;
+    static std::string where(const char* caller) { return std::string("DeviceGridHandle.") + caller; }
 
-    public:
-        DeviceGuard(int device, const char* caller)
-        {
-            if (device < 0) return;
-            check(cudaGetDevice(&mPrevious), caller);
-            if (mPrevious != device) check(cudaSetDevice(device), caller);
-        }
-        ~DeviceGuard()
-        {
-            if (mPrevious >= 0) cudaSetDevice(mPrevious);
-        }
-        DeviceGuard(const DeviceGuard&) = delete;
-        DeviceGuard& operator=(const DeviceGuard&) = delete;
-    };
-
-    static void check(cudaError_t err, const char* caller)
-    {
-        if (err == cudaSuccess) return;
-        cudaGetLastError(); // clear a non-sticky error so later calls are not blamed for it
-        throw std::runtime_error(std::string("DeviceGridHandle.") + caller + ": " + cudaGetErrorString(err));
-    }
+    static void check(cudaError_t err, const char* caller) { checkCuda(err, where(caller)); }
 
     static cudaPointerAttributes attributesOf(const void* ptr)
     {
@@ -337,7 +316,7 @@ private:
     {
         std::optional<DeviceGuard> guard;
         try {
-            guard.emplace(mDeviceId, "release");
+            guard.emplace(mDeviceId, where("release"));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());
         }
