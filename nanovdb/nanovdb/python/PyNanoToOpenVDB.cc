@@ -15,7 +15,7 @@ using namespace nanovdb;
 
 namespace pynanovdb {
 
-template<typename BufferT> void defineNanoToOpenVDB(nb::module_& m)
+template<typename BufferT> void defineNanoToOpenVDB([[maybe_unused]] nb::module_& m)
 {
 #ifdef NANOVDB_USE_OPENVDB
     // Wrap nanoToOpenVDB into a lambda to workaround an MSVC compiler bug
