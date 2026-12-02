@@ -17,16 +17,18 @@
 #define NANOVDB_GRID_HANDLE_H_HAS_BEEN_INCLUDED
 
 #include <fstream> // for std::ifstream
+#include <ios> // for std::ios_base, std::streampos, std::streamsize
 #include <iostream> // for std::cerr/cout
+#include <istream> // for std::istream
+#include <ostream> // for std::ostream
 #include <cstring> // for std::memcpy, std::memchr
-#include <type_traits> // for std::is_unsigned, std::is_trivially_copyable
+#include <type_traits> // for std::is_unsigned, std::is_trivially_copyable, std::void_t
 #include <limits> // for std::numeric_limits
 #include <stdexcept> // for std::runtime_error, std::invalid_argument
 #include <string> // for std::to_string
 #include <vector>
 #include <initializer_list>
 #include <cstddef> // for std::byte
-#include <type_traits> // for std::void_t
 #include <utility> // for std::move
 
 #include <nanovdb/NanoVDB.h>// for toGridType
@@ -835,7 +837,9 @@ splitGrids(const GridHandle<BufferT> &handle, const BufferT* other = nullptr)
 /// @return single GridHandle containing all input grids, or an empty handle
 ///         when the inputs hold no grids
 /// @throw std::invalid_argument if @a handles or one of its first @a count entries is null
-/// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata
+/// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata, a
+///        grid other than the last has a size that is not a multiple of NANOVDB_DATA_ALIGNMENT,
+///        or the merged handle would hold more than UINT32_MAX grids
 /// @note This overload borrows the input handles, so it can be used when the
 ///       handles are owned elsewhere (e.g. by a language binding) and can be
 ///       neither moved from nor cheaply copied.
@@ -849,18 +853,24 @@ mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const Buffer
     static_assert(!BufferHasDeviceSingle<BufferT>::value,
                   "mergeGrids copies grids on the host: use cuda::mergeGridHandles for device handles");
     if (count > 0u && handles == nullptr) throw std::invalid_argument("mergeGrids: null handle array");
-    uint64_t size = 0u;
-    uint32_t counter = 0u, gridCount = 0u;
+    uint64_t size = 0u, total = 0u;
     for (size_t i = 0; i < count; ++i) {
         if (handles[i] == nullptr) throw std::invalid_argument("mergeGrids: null handle pointer");
         const GridHandle<BufferT> &h = *handles[i];
-        gridCount += h.gridCount();
+        total += h.gridCount();
         for (uint32_t n=0; n<h.gridCount(); ++n) {
             if (h.gridData(n)->mGridSize != h.gridSize(n))
                 throw std::runtime_error("mergeGrids: grid header size disagrees with its handle's metadata (grid " + std::to_string(n) + ")");
+            if (size % NANOVDB_DATA_ALIGNMENT != 0)
+                throw std::runtime_error("mergeGrids: every grid but the last must have a size "
+                                         "that is a multiple of NANOVDB_DATA_ALIGNMENT");
             size += h.gridSize(n);
         }
     }
+    if (total > std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("mergeGrids: the merged handle would exceed the maximum grid count");
+    const uint32_t gridCount = static_cast<uint32_t>(total);
+    uint32_t counter = 0u;
     // A zero-byte HostBuffer can still be non-null, and the GridHandle constructor
     // would then read a GridData header from it. A cuda::Buffer, which need not be
     // default-constructible, has null data at zero bytes and falls through to an
@@ -889,7 +899,7 @@ mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const Buffer
 /// @param pool optional pool used for allocation of output GridHandle
 /// @return single GridHandle containing all input grids, or an empty handle
 ///         when the inputs hold no grids
-/// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata
+/// @throw std::runtime_error as the borrowing overload above does
 template<typename BufferT, template <class, class...> class VectorT>
 inline GridHandle<BufferT>
 mergeGrids(const VectorT<GridHandle<BufferT>> &handles, const BufferT* pool = nullptr)
