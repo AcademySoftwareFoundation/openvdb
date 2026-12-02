@@ -153,7 +153,8 @@ void defineHostReadWriteGrid(nb::module_& m)
           "fileName"_a,
           "n"_a = 0,
           "verbose"_a = 0,
-          "Read the n-th grid from the .nvdb file at fileName into a fresh GridHandle.");
+          "Read the n-th grid from the .nvdb file at fileName into a fresh GridHandle. "
+          "A negative n reads every grid into one handle.");
     m.def("readGrid",
           [](const std::string& fileName, const std::string& gridName, int verbose) {
               return io::template readGrid<BufferT>(fileName, gridName, verbose);
@@ -193,7 +194,8 @@ void defineDeviceReadWriteGrid(nb::module_& m)
         "fileName"_a,
         "n"_a = 0,
         "verbose"_a = 0,
-        "Read the n-th grid from the .nvdb file at fileName into the host side of a fresh DeviceGridHandle.");
+        "Read the n-th grid from the .nvdb file at fileName into the host side of a fresh DeviceGridHandle. "
+        "A negative n reads every grid into one handle.");
     m.def(
         "deviceReadGrid",
         [](const std::string& fileName, const std::string& gridName, int verbose) {

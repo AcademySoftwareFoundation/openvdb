@@ -21,7 +21,7 @@
 #include <cstring> // for std::memcpy, std::memchr
 #include <type_traits> // for std::is_unsigned, std::is_trivially_copyable
 #include <limits> // for std::numeric_limits
-#include <stdexcept> // for std::runtime_error
+#include <stdexcept> // for std::runtime_error, std::invalid_argument
 #include <string> // for std::to_string
 #include <vector>
 #include <initializer_list>
@@ -834,6 +834,7 @@ splitGrids(const GridHandle<BufferT> &handle, const BufferT* other = nullptr)
 /// @param pool optional pool used for allocation of output GridHandle
 /// @return single GridHandle containing all input grids, or an empty handle
 ///         when the inputs hold no grids
+/// @throw std::invalid_argument if @a handles or one of its first @a count entries is null
 /// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata
 /// @note This overload borrows the input handles, so it can be used when the
 ///       handles are owned elsewhere (e.g. by a language binding) and can be
@@ -847,9 +848,11 @@ mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const Buffer
 {
     static_assert(!BufferHasDeviceSingle<BufferT>::value,
                   "mergeGrids copies grids on the host: use cuda::mergeGridHandles for device handles");
+    if (count > 0u && handles == nullptr) throw std::invalid_argument("mergeGrids: null handle array");
     uint64_t size = 0u;
     uint32_t counter = 0u, gridCount = 0u;
     for (size_t i = 0; i < count; ++i) {
+        if (handles[i] == nullptr) throw std::invalid_argument("mergeGrids: null handle pointer");
         const GridHandle<BufferT> &h = *handles[i];
         gridCount += h.gridCount();
         for (uint32_t n=0; n<h.gridCount(); ++n) {
@@ -886,6 +889,7 @@ mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const Buffer
 /// @param pool optional pool used for allocation of output GridHandle
 /// @return single GridHandle containing all input grids, or an empty handle
 ///         when the inputs hold no grids
+/// @throw std::runtime_error if a grid header's size disagrees with its handle's metadata
 template<typename BufferT, template <class, class...> class VectorT>
 inline GridHandle<BufferT>
 mergeGrids(const VectorT<GridHandle<BufferT>> &handles, const BufferT* pool = nullptr)

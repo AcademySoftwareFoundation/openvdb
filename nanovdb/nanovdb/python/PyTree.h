@@ -13,7 +13,8 @@
 
 #include "PyHalf.h"
 
-#include <type_traits>  // std::is_arithmetic_v, std::enable_if
+#include <tuple>        // std::make_tuple
+#include <type_traits>  // std::is_arithmetic_v, std::is_same_v, std::enable_if
 
 namespace nb = nanobind;
 

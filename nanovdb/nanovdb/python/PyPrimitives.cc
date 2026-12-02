@@ -312,6 +312,8 @@ auto returning(GridHandle<HostBuffer> (*fn)(Args...))
     if constexpr (std::is_same_v<OutT, GridHandle<HostBuffer>>) {
         return fn;
     } else {
+        static_assert(std::is_constructible_v<OutT, GridHandle<HostBuffer>&&>,
+                      "OutT must be constructible from a host GridHandle");
         return [fn](Args... args) { return OutT(fn(std::forward<Args>(args)...)); };
     }
 }
@@ -320,9 +322,8 @@ auto returning(GridHandle<HostBuffer> (*fn)(Args...))
 
 template<typename OutT> static void definePrimitivesAs(nb::module_& m)
 {
-    using BufferT = HostBuffer;
     m.def("createLevelSetSphere",
-          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createLevelSetSphere<BufferT>)),
+          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createLevelSetSphere<HostBuffer>)),
           "gridType"_a = GridType::Float,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -344,7 +345,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
                             const Vec3d&,
                             const std::string&,
                             tools::StatsMode,
-                            CheckMode>(&createLevelSetTorus<BufferT>)),
+                            CheckMode>(&createLevelSetTorus<HostBuffer>)),
           "gridType"_a = GridType::Float,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -358,7 +359,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "Narrow-band level set of a torus with the given major and minor radii.");
 
     m.def("createFogVolumeSphere",
-          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createFogVolumeSphere<BufferT>)),
+          returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createFogVolumeSphere<HostBuffer>)),
           "gridType"_a = GridType::Float,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -380,7 +381,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
                             const Vec3d&,
                             const std::string&,
                             tools::StatsMode,
-                            CheckMode>(&createFogVolumeTorus<BufferT>)),
+                            CheckMode>(&createFogVolumeTorus<HostBuffer>)),
           "gridType"_a = GridType::Float,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -394,7 +395,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "Sparse fog volume of a torus with the given major and minor radii.");
 
     // ---------- Level-set / fog-volume box / bbox / octahedron primitives ----
-    m.def("createLevelSetBox", returning<OutT>(&createLevelSetBox<BufferT>),
+    m.def("createLevelSetBox", returning<OutT>(&createLevelSetBox<HostBuffer>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -408,7 +409,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "cMode"_a = CheckMode::Default,
           "Narrow-band level set of an axis-aligned box.");
 
-    m.def("createLevelSetBBox", returning<OutT>(&createLevelSetBBox<BufferT>),
+    m.def("createLevelSetBBox", returning<OutT>(&createLevelSetBBox<HostBuffer>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -424,7 +425,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "Narrow-band level set of a hollow box wireframe (BBox = bounding "
           "box edges with the given thickness).");
 
-    m.def("createLevelSetOctahedron", returning<OutT>(&createLevelSetOctahedron<BufferT>),
+    m.def("createLevelSetOctahedron", returning<OutT>(&createLevelSetOctahedron<HostBuffer>),
           "gridType"_a = GridType::Float,
           "scale"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -439,7 +440,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "cMode"_a = CheckMode::Default,
           "Narrow-band level set of an octahedron.");
 
-    m.def("createFogVolumeBox", returning<OutT>(&createFogVolumeBox<BufferT>),
+    m.def("createFogVolumeBox", returning<OutT>(&createFogVolumeBox<HostBuffer>),
           "gridType"_a = GridType::Float,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -454,7 +455,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "Sparse fog volume of a box (exterior 0/inactive, interior active "
           "with values smoothly varying from 0 at the surface to 1 inside).");
 
-    m.def("createFogVolumeOctahedron", returning<OutT>(&createFogVolumeOctahedron<BufferT>),
+    m.def("createFogVolumeOctahedron", returning<OutT>(&createFogVolumeOctahedron<HostBuffer>),
           "gridType"_a = GridType::Float,
           "scale"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -467,7 +468,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "Sparse fog volume of an octahedron.");
 
     // ---------- Point primitives ----------
-    m.def("createPointSphere", returning<OutT>(&createPointSphere<BufferT>),
+    m.def("createPointSphere", returning<OutT>(&createPointSphere<HostBuffer>),
           "pointsPerVoxel"_a = 1,
           "radius"_a = 100.0,
           "center"_a = Vec3d(0.0),
@@ -479,7 +480,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "The output grid is always a UInt32 PointDataGrid; the "
           "intermediate level-set's value type is hard-coded to float.");
 
-    m.def("createPointTorus", returning<OutT>(&createPointTorus<BufferT>),
+    m.def("createPointTorus", returning<OutT>(&createPointTorus<HostBuffer>),
           "pointsPerVoxel"_a = 1,
           "majorRadius"_a = 100.0,
           "minorRadius"_a = 50.0,
@@ -491,7 +492,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "PointDataGrid of points scattered on the surface of a torus. "
           "Always returns a UInt32 PointDataGrid.");
 
-    m.def("createPointBox", returning<OutT>(&createPointBox<BufferT>),
+    m.def("createPointBox", returning<OutT>(&createPointBox<HostBuffer>),
           "pointsPerVoxel"_a = 1,
           "width"_a = 40.0,
           "height"_a = 60.0,
@@ -504,16 +505,20 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "PointDataGrid of points scattered on the surface of a box. "
           "Always returns a UInt32 PointDataGrid.");
 
-    m.def("createPointScatter", returning<OutT>(&createPointScatter<BufferT>),
-          "srcGrid"_a,
-          "pointsPerVoxel"_a = 1,
-          "name"_a = "point_scatter",
-          "cMode"_a = CheckMode::Default,
-          "Scatter a PointDataGrid into the active voxels of a "
-          "NanoGrid<float> level set. The source grid must satisfy "
-          "srcGrid.isLevelSet() and have an active bounding box; "
-          "non-level-set sources (e.g. fog volumes) raise RuntimeError. "
-          "Point coordinates are stored as blind data in world space.");
+    // Host only: srcGrid is read on the host, and a deviceGrid() would pass
+    // the NanoGrid<float> type check.
+    if constexpr (std::is_same_v<OutT, GridHandle<HostBuffer>>) {
+        m.def("createPointScatter", &createPointScatter<HostBuffer>,
+              "srcGrid"_a,
+              "pointsPerVoxel"_a = 1,
+              "name"_a = "point_scatter",
+              "cMode"_a = CheckMode::Default,
+              "Scatter a PointDataGrid into the active voxels of a "
+              "NanoGrid<float> level set. The source grid must satisfy "
+              "srcGrid.isLevelSet() and have an active bounding box; "
+              "non-level-set sources (e.g. fog volumes) raise RuntimeError. "
+              "Point coordinates are stored as blind data in world space.");
+    }
 }
 
 void definePrimitives(nb::module_& m)

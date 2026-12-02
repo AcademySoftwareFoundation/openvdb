@@ -128,8 +128,9 @@ static void defineStats(nb::module_& m, const char* name)
 //
 // Match the IsNanoGridValid/callNanoGrid pattern: an Op struct with `known<T>`
 // (called for every BuildT that's in scope) and `unknown` (fallback). Only
-// scalar + vector BuildTs have a meaningful Stats specialization, so the
-// other arms raise.
+// scalar, vector and Half BuildTs have Extrema and Stats specializations; the
+// special BuildTs other than bool support StatsMode.Disable and StatsMode.BBox
+// only.
 struct UpdateGridStatsOp
 {
     template<typename BuildT>
@@ -181,9 +182,8 @@ pyGetExtrema(const NanoGrid<BuildT>& grid, const CoordBBox& bbox)
 
 void defineGridStatsModule(nb::module_& toolsModule)
 {
-    // Per-BuildT Extrema + Stats. One pair per scalar/vector BuildT — the
-    // value types are all distinct so we get N pairs of new Python classes.
-    // Half gets Extrema only, matching the C++ Extrema<Half> specialization.
+    // Per-BuildT Extrema + Stats, one pair per scalar, vector and Half BuildT.
+    // The value types are all distinct, so each pair is two new Python classes.
 #define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum)             \
     defineExtrema<T>(toolsModule, #Suffix "Extrema");                          \
     defineStats<T>(toolsModule,   #Suffix "Stats");
@@ -191,7 +191,8 @@ void defineGridStatsModule(nb::module_& toolsModule)
     defineExtrema<T>(toolsModule, #Suffix "Extrema");                            \
     defineStats<T>(toolsModule,   #Suffix "Stats");
 #define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)               \
-    defineExtrema<T>(toolsModule, #Suffix "Extrema");
+    defineExtrema<T>(toolsModule, #Suffix "Extrema");                          \
+    defineStats<T>(toolsModule,   #Suffix "Stats");
 #include "BuildTypes.def"
 
     // Polymorphic updateGridStats. Accepts any bound NanoGrid<BuildT> (via

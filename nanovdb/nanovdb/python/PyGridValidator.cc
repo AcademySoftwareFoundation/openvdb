@@ -127,6 +127,7 @@ void defineGridValidatorModule(nb::module_& toolsModule)
 #ifdef NANOVDB_USE_CUDA
     toolsModule.def("validateGrid",
         [](const DeviceGridHandle& handle, uint32_t gridID, CheckMode mode, bool verbose) {
+            if (mode == CheckMode::Disable) return true;
             return handle.withHost("validateGrid", [&](const auto& h) { return tools::validateGrid(h, gridID, mode, verbose); });
         },
         "handle"_a, "gridID"_a,
@@ -134,7 +135,8 @@ void defineGridValidatorModule(nb::module_& toolsModule)
         nb::call_guard<nb::gil_scoped_release>(),
         "Validate the gridID'th grid in the host copy of a "
         "DeviceGridHandle. Same semantics as the host-handle overload; "
-        "raises RuntimeError if the handle has no host copy.");
+        "raises RuntimeError if the check needs a host copy and the handle "
+        "has none.");
 #endif
 
     // Polymorphic checkGrid — returns (ok, error_message). Mirrors the C++

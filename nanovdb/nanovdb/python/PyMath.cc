@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "PyMath.h"
 
+#include <cmath>
+#include <cstdint>
+#include <functional>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include <nanovdb/math/Math.h>
@@ -20,6 +25,22 @@ using namespace nanovdb;
 namespace pynanovdb {
 
 namespace {
+
+// math::Floor/Ceil/Round convert to int32_t unchecked, which is undefined for NaN,
+// inf and out-of-range values. A component in [INT32_MIN, INT32_MAX] floors, ceils
+// and rounds to an int32_t that fits. NaN raises ValueError and infinity
+// OverflowError, as in math.floor; finite values outside int32 raise OverflowError.
+template<typename VecT> void checkRoundable(const VecT& v, const char* op)
+{
+    static_assert(std::is_floating_point_v<typename VecT::ValueType>);
+    for (int i = 0; i < VecT::SIZE; ++i) {
+        const double x = static_cast<double>(v[i]);
+        if (std::isnan(x))
+            throw nb::value_error((std::string(op) + ": cannot convert NaN to an integer").c_str());
+        if (!(x >= double(INT32_MIN) && x <= double(INT32_MAX)))
+            throw std::overflow_error(std::string(op) + ": component is outside the int32 range");
+    }
+}
 
 void defineCoord(nb::module_& m)
 {
@@ -115,10 +136,14 @@ void defineCoord(nb::module_& m)
              "Return a new Coord offset by n in every component.")
         .def_static("lessThan", &math::Coord::lessThan, "a"_a, "b"_a,
                     "Component-wise a < b returning a Coord of 0 / 1 flags.")
-        .def_static("Floor", &math::Coord::template Floor<math::Vec3<float>>, "xyz"_a,
-                    "Floor each component of a Vec3f to produce an integer Coord.")
-        .def_static("Floor", &math::Coord::template Floor<math::Vec3<double>>, "xyz"_a,
-                    "Floor each component of a Vec3d to produce an integer Coord.")
+        .def_static("Floor",
+                    [](const Vec3f& xyz) { checkRoundable(xyz, "Floor"); return math::Coord::Floor(xyz); }, "xyz"_a,
+                    "Floor each component of a Vec3f to produce an integer Coord. Raises ValueError for NaN "
+                    "and OverflowError for components outside the int32 range.")
+        .def_static("Floor",
+                    [](const Vec3d& xyz) { checkRoundable(xyz, "Floor"); return math::Coord::Floor(xyz); }, "xyz"_a,
+                    "Floor each component of a Vec3d to produce an integer Coord. Raises ValueError for NaN "
+                    "and OverflowError for components outside the int32 range.")
         .def("hash", &math::Coord::template hash<12>,
              "Spatial hash of this coordinate suited for hashed root-table lookups.")
         .def("octant", &math::Coord::octant,
@@ -136,10 +161,22 @@ void defineCoord(nb::module_& m)
         });
 }
 
+template<typename VecT> void defineRounding(nb::class_<VecT>& cls, const char* resultName)
+{
+    const std::string as = std::string(", as a ") + resultName + ". Raises ValueError for NaN "
+                           "and OverflowError for components outside the int32 range.";
+    cls.def("floor", [](const VecT& v) { checkRoundable(v, "floor"); return v.floor(); },
+            ("Component-wise floor" + as).c_str())
+        .def("ceil", [](const VecT& v) { checkRoundable(v, "ceil"); return v.ceil(); },
+             ("Component-wise ceiling" + as).c_str())
+        .def("round", [](const VecT& v) { checkRoundable(v, "round"); return v.round(); },
+             ("Component-wise round to the nearest integer, halfway cases toward +inf" + as).c_str());
+}
+
 template<typename T> void defineVec3(nb::module_& m, const char* name, const char* doc)
 {
-    nb::class_<math::Vec3<T>>(m, name, doc)
-        .def(nb::init<>(),
+    nb::class_<math::Vec3<T>> cls(m, name, doc);
+    cls.def(nb::init<>(),
              "Construct a zero-initialized vector.")
         .def(nb::init<T>(), "x"_a,
              "Construct (x, x, x).")
@@ -222,23 +259,118 @@ template<typename T> void defineVec3(nb::module_& m, const char* name, const cha
              "Smallest single component of this vector.")
         .def("max", &math::Vec3<T>::max,
              "Largest single component of this vector.")
-        .def("floor", &math::Vec3<T>::floor,
-             "Component-wise floor.")
-        .def("ceil", &math::Vec3<T>::ceil,
-             "Component-wise ceiling.")
-        .def("round", &math::Vec3<T>::round,
-             "Component-wise round.")
         .def(
-            "__mul__", [](const T& a, math::Vec3<T> b) { return a * b; }, nb::is_operator(), "b"_a,
-            "Right-multiply: scalar * Vec3.")
+            "__rmul__", [](const math::Vec3<T>& v, T s) { return s * v; }, nb::is_operator(), "s"_a,
+            "Scalar on the left: s * v.")
         .def(
-            "__truediv__", [](const T& a, math::Vec3<T> b) { return a / b; }, nb::is_operator(), "b"_a,
-            "Right-divide: scalar / Vec3, component-wise.")
+            "__rtruediv__", [](const math::Vec3<T>& v, T s) { return s / v; }, nb::is_operator(), "s"_a,
+            "Scalar on the left: s / v, component-wise.")
         .def("__repr__", [](const math::Vec3<T>& v) {
             std::stringstream ostr;
             ostr << v;
             return ostr.str();
         });
+    defineRounding(cls, "Coord");
+}
+
+// Vec4i arithmetic runs in int64_t and narrows with a range check. Overflow raises
+// OverflowError and a zero divisor ZeroDivisionError, where the int32_t C++
+// operators are undefined.
+using Vec4i = math::Vec4<int32_t>;
+
+int32_t narrowToInt32(int64_t x)
+{
+    if (x < INT32_MIN || x > INT32_MAX)
+        throw std::overflow_error("Vec4i: result is outside the int32 range");
+    return static_cast<int32_t>(x);
+}
+
+// One operand is always an int32_t component, so a nonzero product with a factor
+// of magnitude 2^32 or more cannot fit int32, and stopping there keeps int64_t
+// from overflowing.
+int64_t checkedMultiply(int64_t x, int64_t y)
+{
+    constexpr int64_t limit = int64_t(1) << 32;
+    const bool bigX = x >= limit || x <= -limit;
+    const bool bigY = y >= limit || y <= -limit;
+    if ((x != 0 && bigY) || (y != 0 && bigX))
+        throw std::overflow_error("Vec4i: result is outside the int32 range");
+    return x * y;
+}
+
+int64_t truncatingDivide(int64_t x, int64_t y)
+{
+    if (y == 0) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "Vec4i: division by zero");
+        throw nb::python_error();
+    }
+    if (x == INT64_MIN && y == -1)
+        throw std::overflow_error("Vec4i: result is outside the int32 range");
+    return x / y;
+}
+
+template<typename OpT> Vec4i zipVec4i(const Vec4i& a, const Vec4i& b, OpT op)
+{
+    Vec4i r;
+    for (int i = 0; i < Vec4i::SIZE; ++i)
+        r[i] = narrowToInt32(op(int64_t(a[i]), int64_t(b[i])));
+    return r;
+}
+
+// Scalar operands are int64_t, so a large scalar reaches the range check rather
+// than failing the int32_t caster with a TypeError.
+template<typename OpT> Vec4i scaleVec4i(const Vec4i& v, int64_t s, OpT op, bool scalarOnLeft = false)
+{
+    Vec4i r;
+    for (int i = 0; i < Vec4i::SIZE; ++i)
+        r[i] = narrowToInt32(scalarOnLeft ? op(s, int64_t(v[i])) : op(int64_t(v[i]), s));
+    return r;
+}
+
+// Exact sum of the component products, as an unbounded Python int.
+nb::int_ dotVec4i(const Vec4i& a, const Vec4i& b)
+{
+    nb::object sum = nb::int_(0);
+    for (int i = 0; i < Vec4i::SIZE; ++i)
+        sum = sum + nb::int_(int64_t(a[i]) * int64_t(b[i]));
+    return nb::borrow<nb::int_>(sum);
+}
+
+void defineVec4iArithmetic(nb::class_<Vec4i>& cls)
+{
+    using Add = std::plus<int64_t>;
+    using Sub = std::minus<int64_t>;
+
+    cls.def("dot", &dotVec4i, "v"_a,
+            "Exact dot product with another vector, as a Python int.")
+        .def("lengthSqr", [](const Vec4i& v) { return dotVec4i(v, v); },
+             "Exact squared Euclidean length, as a Python int.")
+        .def("__neg__", [](const Vec4i& v) { return zipVec4i(Vec4i(0), v, Sub()); },
+             "Negate every component.")
+        .def("__mul__", [](const Vec4i& a, const Vec4i& b) { return zipVec4i(a, b, &checkedMultiply); },
+             nb::is_operator(), "v"_a, "Component-wise multiplication.")
+        .def("__truediv__", [](const Vec4i& a, const Vec4i& b) { return zipVec4i(a, b, &truncatingDivide); },
+             nb::is_operator(), "v"_a, "Component-wise division, truncating toward zero.")
+        .def("__add__", [](const Vec4i& a, const Vec4i& b) { return zipVec4i(a, b, Add()); },
+             nb::is_operator(), "v"_a, "Component-wise addition.")
+        .def("__sub__", [](const Vec4i& a, const Vec4i& b) { return zipVec4i(a, b, Sub()); },
+             nb::is_operator(), "v"_a, "Component-wise subtraction.")
+        .def("__mul__", [](const Vec4i& a, int64_t s) { return scaleVec4i(a, s, &checkedMultiply); },
+             nb::is_operator(), "s"_a, "Multiply every component by the scalar s.")
+        .def("__truediv__", [](const Vec4i& a, int64_t s) { return scaleVec4i(a, s, &truncatingDivide); },
+             nb::is_operator(), "s"_a, "Divide every component by the scalar s, truncating toward zero.")
+        .def("__rmul__", [](const Vec4i& v, int64_t s) { return scaleVec4i(v, s, &checkedMultiply, true); },
+             nb::is_operator(), "s"_a, "Scalar on the left: s * v.")
+        .def("__rtruediv__", [](const Vec4i& v, int64_t s) { return scaleVec4i(v, s, &truncatingDivide, true); },
+             nb::is_operator(), "s"_a, "Scalar on the left: s / v, component-wise, truncating toward zero.")
+        .def("__iadd__", [](Vec4i& a, const Vec4i& b) -> Vec4i& { return a = zipVec4i(a, b, Add()); },
+             nb::is_operator(), nb::rv_policy::move, "v"_a, "In-place component-wise addition.")
+        .def("__isub__", [](Vec4i& a, const Vec4i& b) -> Vec4i& { return a = zipVec4i(a, b, Sub()); },
+             nb::is_operator(), nb::rv_policy::move, "v"_a, "In-place component-wise subtraction.")
+        .def("__imul__", [](Vec4i& a, int64_t s) -> Vec4i& { return a = scaleVec4i(a, s, &checkedMultiply); },
+             nb::is_operator(), nb::rv_policy::move, "s"_a, "In-place scalar multiply.")
+        .def("__itruediv__", [](Vec4i& a, int64_t s) -> Vec4i& { return a = scaleVec4i(a, s, &truncatingDivide); },
+             nb::is_operator(), nb::rv_policy::move, "s"_a, "In-place scalar divide, truncating toward zero.");
 }
 
 template<typename T> void defineVec4(nb::module_& m, const char* name, const char* doc)
@@ -277,32 +409,6 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
             "i"_a,
             "value"_a,
             "Write the i-th component (0=x, 1=y, 2=z, 3=w).")
-        .def("dot", &math::Vec4<T>::template dot<math::Vec4<T>>, "v"_a,
-             "Dot product with another vector.")
-        .def("lengthSqr", &math::Vec4<T>::lengthSqr,
-             "Squared Euclidean length.")
-        .def(-nb::self,
-             "Negate every component.")
-        .def(nb::self * nb::self, "v"_a,
-             "Component-wise multiplication.")
-        .def(nb::self / nb::self, "v"_a,
-             "Component-wise division.")
-        .def(nb::self + nb::self, "v"_a,
-             "Component-wise addition.")
-        .def(nb::self - nb::self, "v"_a,
-             "Component-wise subtraction.")
-        .def(nb::self * T(), "s"_a,
-             "Multiply every component by the scalar s.")
-        .def(nb::self / T(), "s"_a,
-             "Divide every component by the scalar s.")
-        .def(nb::self += nb::self, "v"_a,
-             "In-place component-wise addition.")
-        .def(nb::self -= nb::self, "v"_a,
-             "In-place component-wise subtraction.")
-        .def(nb::self *= T(), "s"_a,
-             "In-place scalar multiply.")
-        .def(nb::self /= T(), "s"_a,
-             "In-place scalar divide.")
         .def("min", &math::Vec4<T>::min,
              "Smallest single component of this vector.")
         .def("max", &math::Vec4<T>::max,
@@ -311,30 +417,52 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
              "Component-wise minimum with other.")
         .def("maxComponent", &math::Vec4<T>::maxComponent, "other"_a,
              "Component-wise maximum with other.")
-        .def(
-            "__mul__", [](const T& a, math::Vec4<T> b) { return a * b; }, nb::is_operator(), "b"_a,
-            "Right-multiply: scalar * Vec4.")
-        .def(
-            "__truediv__", [](const T& a, math::Vec4<T> b) { return a / b; }, nb::is_operator(), "b"_a,
-            "Right-divide: scalar / Vec4, component-wise.")
         .def("__repr__", [](const math::Vec4<T>& v) {
             std::stringstream ostr;
             ostr << v;
             return ostr.str();
         });
 
-    // Length, normalization and rounding only apply to floating-point components.
-    if constexpr (std::is_floating_point_v<T>) {
-        cls.def("length", &math::Vec4<T>::length,
-                "Euclidean length of this vector.")
+    if constexpr (std::is_integral_v<T>) {
+        defineVec4iArithmetic(cls);
+    } else {
+        cls.def("dot", &math::Vec4<T>::template dot<math::Vec4<T>>, "v"_a,
+                "Dot product with another vector.")
+            .def("lengthSqr", &math::Vec4<T>::lengthSqr,
+                 "Squared Euclidean length.")
+            .def("length", &math::Vec4<T>::length,
+                 "Euclidean length of this vector.")
             .def("normalize", &math::Vec4<T>::normalize,
                  "Scale this vector to unit length in place.")
-            .def("floor", &math::Vec4<T>::floor,
-                 "Component-wise floor, as a Vec4i.")
-            .def("ceil", &math::Vec4<T>::ceil,
-                 "Component-wise ceiling, as a Vec4i.")
-            .def("round", &math::Vec4<T>::round,
-                 "Component-wise round to the nearest integer, halfway cases toward +inf, as a Vec4i.");
+            .def(-nb::self,
+                 "Negate every component.")
+            .def(nb::self * nb::self, "v"_a,
+                 "Component-wise multiplication.")
+            .def(nb::self / nb::self, "v"_a,
+                 "Component-wise division.")
+            .def(nb::self + nb::self, "v"_a,
+                 "Component-wise addition.")
+            .def(nb::self - nb::self, "v"_a,
+                 "Component-wise subtraction.")
+            .def(nb::self * T(), "s"_a,
+                 "Multiply every component by the scalar s.")
+            .def(nb::self / T(), "s"_a,
+                 "Divide every component by the scalar s.")
+            .def(
+                "__rmul__", [](const math::Vec4<T>& v, T s) { return s * v; }, nb::is_operator(), "s"_a,
+                "Scalar on the left: s * v.")
+            .def(
+                "__rtruediv__", [](const math::Vec4<T>& v, T s) { return s / v; }, nb::is_operator(), "s"_a,
+                "Scalar on the left: s / v, component-wise.")
+            .def(nb::self += nb::self, "v"_a,
+                 "In-place component-wise addition.")
+            .def(nb::self -= nb::self, "v"_a,
+                 "In-place component-wise subtraction.")
+            .def(nb::self *= T(), "s"_a,
+                 "In-place scalar multiply.")
+            .def(nb::self /= T(), "s"_a,
+                 "In-place scalar divide.");
+        defineRounding(cls, "Vec4i");
     }
 }
 
@@ -538,7 +666,8 @@ void defineMathModule(nb::module_& m)
     defineVec3<double>(m, "Vec3d", "Vector class with three double components, similar to openvdb::math::Vec3d");
 
     defineVec4<int32_t>(m, "Vec4i", "Vector class with four int32 components, similar to openvdb::math::Vec4i. "
-                                    "Integer division truncates toward zero, as in C++.");
+                                    "Division truncates toward zero, as in C++. Arithmetic raises OverflowError "
+                                    "when a component leaves the int32 range, and ZeroDivisionError on a zero divisor.");
     defineVec4<float>(m, "Vec4f", "Vector class with four float components, similar to openvdb::math::Vec4f");
     defineVec4<double>(m, "Vec4d", "Vector class with four double components, similar to openvdb::math::Vec4d");
 

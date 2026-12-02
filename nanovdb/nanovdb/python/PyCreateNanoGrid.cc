@@ -130,8 +130,8 @@ nb::object createNanoGridFpX(nb::handle       py_src,
 // ----- Half -----
 //
 // C++ signature: createNanoGrid<SrcGridT, Half, BufferT>(srcGrid, sMode,
-// cMode, verbose, buffer). CreateNanoGrid converts float and double source
-// values to half precision, rounding to nearest, ties to even.
+// cMode, verbose, buffer). CreateNanoGrid rounds float source values to half
+// precision, to nearest, ties to even. Double values round to float first.
 nb::object createNanoGridHalf(nb::handle py_src, tools::StatsMode sMode, CheckMode cMode, int verbose)
 {
     auto convert = [&](const auto& src) {
@@ -427,7 +427,9 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "cMode"_a = CheckMode::Default, "verbose"_a = 0,
         "Convert a FloatGrid, DoubleGrid or matching nanovdb.tools.build "
         "grid into a NanoGrid<Half> (IEEE 754 half precision, 16 bits per "
-        "voxel), rounding each value to nearest, ties to even.");
+        "voxel), rounding each value to nearest, ties to even. Double values "
+        "round to float first, so one within a float ulp of a half-precision "
+        "tie can differ from numpy.float16.");
 
     // ------ Variable bit-width: FpN with AbsDiff or RelDiff oracle ------
     //

@@ -36,8 +36,8 @@
 //       with a setVoxel accessor but no NodeInfo (GetNodeInfo needs float
 //       arithmetic), no sampler and no voxel-by-voxel build grid. Values
 //       convert to and from Python float, and leaf value views are
-//       numpy.float16 (see PyHalf.h). Stats are Extrema only, matching the
-//       C++ Extrema<Half> specialization.
+//       numpy.float16 (see PyHalf.h). Extrema and Stats are bound, as for
+//       the scalars.
 //
 //   NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum)
 //       The nanovdb::Point build type — exposed with a bare accessor.

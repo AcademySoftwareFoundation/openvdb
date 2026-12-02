@@ -42,7 +42,7 @@ void defineDeviceGridHandle(nb::module_& m)
             nb::keep_alive<1, 3>(),
             "Construct a DeviceGridHandle that views an existing pair of "
             "contiguous 1-D uint32 host and device arrays of the same size, "
-            "each aligned to NANOVDB_DATA_ALIGNMENT (32 bytes); the host "
+            "each aligned to NANOVDB_DATA_ALIGNMENT; the host "
             "array must hold valid grids. The handle copies neither array "
             "and keeps both alive. Raises ValueError for arrays that are "
             "empty, misaligned or of different sizes, or a host array that "
@@ -117,19 +117,23 @@ void defineDeviceGridHandle(nb::module_& m)
         .def("deviceGrid", &pyGrid<HandleT, true>, "n"_a = 0,
              nb::keep_alive<0, 1>(),
              "Return the n-th device-side grid as a typed Grid subclass "
-             "selected by gridType(n), or None if the BuildT is not bound in "
-             "Python or the handle has no device copy yet. The returned grid "
-             "keeps this handle alive.")
+             "selected by gridType(n). Returns None if n is out of range, the "
+             "BuildT is not bound in Python, or the handle has no device copy "
+             "yet. The returned grid keeps this handle alive.")
         .def("deviceUpload", &HandleT::upload, "sync"_a = true,
              "Copy the host-side grids to the device, allocating the device "
              "side on the current device the first time. Later transfers "
              "reuse the existing storage, so grids already returned stay "
              "valid. If sync is True the call blocks until the copy "
-             "completes. Raises RuntimeError if there is no host copy.")
+             "completes. With sync=False, do not modify the host-side grids "
+             "until a later transfer with sync=True returns. Raises "
+             "RuntimeError if there is no host copy.")
         .def("deviceDownload", &HandleT::download, "sync"_a = true,
              "Copy the device-side grids back to the host side. If sync is "
-             "True the call blocks until the copy completes. Raises "
-             "RuntimeError if there is no device copy.");
+             "True the call blocks until the copy completes. With sync=False, "
+             "do not read the host-side grids (grid(n), copy(), write(), "
+             "gridData(), validateGrid) until a later transfer with sync=True "
+             "returns. Raises RuntimeError if there is no device copy.");
     // splitGrids / mergeGrids are host-only: defineGridHandleUtilities is
     // registered for HostBuffer alone. A DeviceGridHandle overload cannot
     // share the module-level name because both would take a Python sequence

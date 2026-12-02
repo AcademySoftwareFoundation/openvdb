@@ -198,6 +198,26 @@ class TestVec3(unittest.TestCase):
         self.assertEqual(b.cross(c), nanovdb.math.Vec3d(1.0, -2.0, 1.0))
         self.assertEqual(c.dot(c), c.lengthSqr())
 
+    def test_scalar_on_left(self):
+        for Vec3 in (nanovdb.math.Vec3f, nanovdb.math.Vec3d):
+            v = Vec3(1.0, 2.0, 4.0)
+            self.assertEqual(2.0 * v, Vec3(2.0, 4.0, 8.0))
+            self.assertEqual(4.0 / v, Vec3(4.0, 2.0, 1.0))
+
+    def test_rounding_range(self):
+        for Vec3 in (nanovdb.math.Vec3f, nanovdb.math.Vec3d):
+            v = Vec3(-1.5, 0.5, 2.25)
+            self.assertEqual(v.floor(), nanovdb.math.Coord(-2, 0, 2))
+            self.assertEqual(v.round(), nanovdb.math.Coord(-1, 1, 2))
+            for op in ("floor", "ceil", "round"):
+                self.assertRaises(ValueError, getattr(Vec3(float("nan"), 0, 0), op))
+                self.assertRaises(OverflowError, getattr(Vec3(0, float("inf"), 0), op))
+                self.assertRaises(OverflowError, getattr(Vec3(0, 0, 1e10), op))
+        self.assertEqual(nanovdb.math.Vec3d(-2.0**31, 0, 2.0**31 - 1).floor(),
+                         nanovdb.math.Coord(-2**31, 0, 2**31 - 1))
+        self.assertRaises(ValueError, nanovdb.math.Coord.Floor, nanovdb.math.Vec3d(float("nan"), 0, 0))
+        self.assertRaises(OverflowError, nanovdb.math.Coord.Floor, nanovdb.math.Vec3f(0, 0, 1e10))
+
 
 class TestVec4(unittest.TestCase):
     def test_float(self):
@@ -250,6 +270,34 @@ class TestVec4(unittest.TestCase):
         self.assertFalse(hasattr(a, "normalize"))
         self.assertFalse(hasattr(a, "round"))
 
+    def test_int_checked_arithmetic(self):
+        Vec4i = nanovdb.math.Vec4i
+        a = Vec4i(7, -7, 9, 1)
+        self.assertEqual(2 * a, Vec4i(14, -14, 18, 2))
+        self.assertEqual(63 / a, Vec4i(9, -9, 7, 63))
+        self.assertEqual(a / Vec4i(2, 2, -2, 1), Vec4i(3, -3, -4, 1))
+        b = Vec4i(a)
+        b += Vec4i(1)
+        b *= 2
+        b /= 4
+        self.assertEqual(b, Vec4i(4, -3, 5, 1))
+        self.assertRaises(ZeroDivisionError, lambda: a / Vec4i(1, 0, 1, 1))
+        self.assertRaises(ZeroDivisionError, lambda: a / 0)
+        self.assertRaises(ZeroDivisionError, lambda: 1 / Vec4i(0))
+        lo, hi = -2**31, 2**31 - 1
+        self.assertRaises(OverflowError, lambda: Vec4i(lo, 0, 0, 0) / -1)
+        self.assertRaises(OverflowError, lambda: -Vec4i(lo, 0, 0, 0))
+        self.assertRaises(OverflowError, lambda: Vec4i(hi) + Vec4i(1))
+        self.assertRaises(OverflowError, lambda: Vec4i(50000) * Vec4i(50000))
+        # Scalars beyond int32 reach the range check rather than a TypeError.
+        self.assertEqual(Vec4i(0) * 2**40, Vec4i(0))
+        self.assertEqual(Vec4i(5) / 2**40, Vec4i(0))
+        self.assertRaises(OverflowError, lambda: Vec4i(1) * 2**40)
+        self.assertRaises(OverflowError, lambda: -2**63 / Vec4i(-1))
+        # dot and lengthSqr are exact, whatever their size.
+        self.assertEqual(Vec4i(lo).lengthSqr(), 4 * lo * lo)
+        self.assertEqual(Vec4i(50000, 0, 0, 0).dot(Vec4i(50000, 1, 1, 1)), 2500000000)
+
     def test_min_max(self):
         for Vec4 in (nanovdb.math.Vec4f, nanovdb.math.Vec4d):
             v = Vec4(2.0, -3.5, 7.25, 0.0)
@@ -266,6 +314,15 @@ class TestVec4(unittest.TestCase):
             self.assertEqual(v.round(), nanovdb.math.Vec4i(2, -1, 2, -3))
             v3 = nanovdb.math.Vec3d(v[0], v[1], v[2])
             self.assertEqual([v3.round()[i] for i in range(3)], [v.round()[i] for i in range(3)])
+            for op in ("floor", "ceil", "round"):
+                self.assertRaises(ValueError, getattr(Vec4(0, 0, 0, float("nan")), op))
+                self.assertRaises(OverflowError, getattr(Vec4(-1e10, 0, 0, 0), op))
+
+    def test_scalar_on_left(self):
+        for Vec4 in (nanovdb.math.Vec4f, nanovdb.math.Vec4d):
+            v = Vec4(1.0, 2.0, 4.0, 8.0)
+            self.assertEqual(2.0 * v, Vec4(2.0, 4.0, 8.0, 16.0))
+            self.assertEqual(8.0 / v, Vec4(8.0, 4.0, 2.0, 1.0))
 
 
 class TestRgba8(unittest.TestCase):
@@ -2134,8 +2191,10 @@ class TestHalfGrid(unittest.TestCase):
         self.assertTrue(acc.isActive(ijk))
         self.assertEqual(acc.probeValue(ijk), (acc.getValue(ijk), True))
         # setVoxel rounds like numpy.float16: ties to even, subnormals kept,
-        # overflow to infinity.
-        for v in (0.1, -2.5e-3, 1.0e-6, 6.0e-8, 65519.0, 70000.0):
+        # overflow to infinity. 1 + 2**-11 + 2**-40 sits just above a tie that
+        # rounding through float32 would land on.
+        for v in (0.1, -2.5e-3, 1.0e-6, 6.0e-8, 65519.0, 70000.0, 1 + 2**-11 + 2**-40,
+                  1 + 2**-11, -(1 + 3 * 2**-11)):
             acc.setVoxel(ijk, v)
             with np.errstate(over="ignore"):
                 expected = float(np.float16(v))
@@ -2155,7 +2214,16 @@ class TestHalfGrid(unittest.TestCase):
         f = nanovdb.tools.getExtrema(self.src, self.src.indexBBox())
         self.assertEqual(e.min(), float(np.float16(f.min())))
         self.assertEqual(e.max(), float(np.float16(f.max())))
-        self.assertFalse(hasattr(nanovdb.tools, "HalfStats"))
+
+    def test_stats(self):
+        s = nanovdb.tools.HalfStats()
+        for v in (0.5, 1.5, 2.5):
+            s.add(v)
+        self.assertEqual(s.size(), 3)
+        self.assertEqual((s.min(), s.max()), (0.5, 2.5))
+        self.assertAlmostEqual(s.avg(), 1.5)
+        nanovdb.tools.updateGridStats(self.grid, nanovdb.tools.StatsMode.All)
+        self.assertGreater(self.grid.tree().root().stdDeviation(), 0.0)
 
     def test_checksum_validate_and_io(self):
         self.assertTrue(nanovdb.tools.validateChecksum(self.grid))
@@ -2369,6 +2437,10 @@ class TestGridValidate(unittest.TestCase):
         self.assertFalse(nanovdb.tools.validateGrid(h, 99))
         self.assertTrue(
             nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Disable))
+        # Disable needs no host copy; the other modes do.
+        empty = nanovdb.DeviceGridHandle()
+        self.assertTrue(nanovdb.tools.validateGrid(empty, 0, nanovdb.CheckMode.Disable))
+        self.assertRaises(RuntimeError, nanovdb.tools.validateGrid, empty, 0)
 
 
 class TestGridChecksum(unittest.TestCase):

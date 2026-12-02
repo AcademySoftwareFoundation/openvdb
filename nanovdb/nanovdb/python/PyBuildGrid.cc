@@ -24,11 +24,10 @@ namespace pynanovdb {
 // .toNanoVDB() shortcut that bakes the build grid into a host NanoGrid
 // via tools::createNanoGrid.
 //
-// One instantiation per writable BuildT in BuildTypes.def (scalars +
-// vectors). All three classes live under the nanovdb.tools.build submodule;
-// the Python class names mirror the existing typed-grid naming so
-// nanovdb.tools.build.FloatGrid is the mutable counterpart of the read-only
-// nanovdb.FloatGrid.
+// One instantiation per scalar and vector BuildT in BuildTypes.def. All three
+// classes live under the nanovdb.tools.build submodule; the Python class names
+// mirror the existing typed-grid naming so nanovdb.tools.build.FloatGrid is the
+// mutable counterpart of the read-only nanovdb.FloatGrid.
 template<typename BuildT>
 static void defineBuildGrid(nb::module_& m,
                             const char*  gridName,
