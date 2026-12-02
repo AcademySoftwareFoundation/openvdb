@@ -1,6 +1,8 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 #include "PySignedFloodFill.h"
+#include "PyCudaUtil.h"
+#include "../PyDeviceGrid.h"
 
 #include <nanovdb/tools/cuda/SignedFloodFill.cuh>
 
@@ -13,7 +15,16 @@ namespace pynanovdb {
 template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char* name)
 {
     m.def(
-        name, [](NanoGrid<BuildT>* d_grid, bool verbose) { return tools::cuda::signedFloodFill(d_grid, verbose); }, "d_grid"_a, "verbose"_a = false);
+        name,
+        [](const DeviceGrid<BuildT>& grid, bool verbose) {
+            DeviceGuard guard(grid.device, "signedFloodFill");
+            tools::cuda::signedFloodFill(grid.grid(), verbose);
+        },
+        "grid"_a,
+        "verbose"_a = false,
+        "Set the sign of the inactive values of a level set on the device from "
+        "the active values around them, in place. Returns once done; call "
+        "deviceDownload() to refresh the handle's host side.");
 }
 
 template void defineSignedFloodFill<float>(nb::module_&, const char*);

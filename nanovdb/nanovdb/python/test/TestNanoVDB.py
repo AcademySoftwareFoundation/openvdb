@@ -1620,6 +1620,37 @@ class TestDeviceGridHandle(unittest.TestCase):
             self.assertIsNotNone(handle.deviceGrid())
             self.assertEqual(handle.grid().gridName(), "empty")
 
+    def test_device_grid_types(self):
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        handle.deviceUpload()
+        grid = handle.deviceGrid()
+        self.assertIsInstance(grid, nanovdb.FloatDeviceGrid)
+        self.assertIsInstance(grid, nanovdb.DeviceGridBase)
+        self.assertNotIsInstance(grid, nanovdb.FloatGrid)
+        self.assertEqual(grid.gridType(), nanovdb.GridType.Float)
+        self.assertEqual(grid.gridSize(), handle.gridSize(0))
+        self.assertEqual(grid.device(), 0)
+        self.assertNotEqual(grid.data(), 0)
+        self.assertIn("FloatDeviceGrid(device=0", repr(grid))
+        # Nothing that would read device memory on the host is bound.
+        for name in ("tree", "getAccessor", "activeVoxelCount", "leafValues", "gridName"):
+            self.assertFalse(hasattr(grid, name), name)
+        double = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Double, 20)
+        double.deviceUpload()
+        self.assertIsInstance(double.deviceGrid(), nanovdb.DoubleDeviceGrid)
+
+    def test_host_and_device_grids_do_not_mix(self):
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        handle.deviceUpload()
+        bbox = nanovdb.math.CoordBBox(nanovdb.math.Coord(0), nanovdb.math.Coord(1))
+        # A host grid is rejected by device tools, and a device grid by host tools.
+        self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, handle.grid())
+        self.assertRaises(TypeError, nanovdb.tools.getExtrema, handle.deviceGrid(), bbox)
+        self.assertRaises(TypeError, nanovdb.tools.updateGridStats, handle.deviceGrid(), nanovdb.tools.StatsMode.All)
+        ints = nanovdb.tools.createFloatGrid(
+            0.0, "f", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, ints.grid())
+
     def test_reads_wait_for_a_pending_transfer(self):
         # The next access to the handle waits for a transfer issued with sync=False.
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -1774,6 +1805,28 @@ class TestSignedFloodFill(unittest.TestCase):
     not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
 )
 class TestSampleFromPoints(unittest.TestCase):
+    def test_sample_from_points_checks_arrays(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        handle.deviceUpload()
+        grid = handle.deviceGrid()
+        cuda = torch.device("cuda", 0)
+        points = torch.zeros((4, 3), dtype=torch.float32, device=cuda)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.sampleFromVoxels,
+                          points, grid, torch.zeros(3, dtype=torch.float32, device=cuda))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.sampleFromVoxels,
+                          points, grid, torch.zeros(4, dtype=torch.float32, device=cuda),
+                          torch.zeros((3, 3), dtype=torch.float32, device=cuda))
+        self.assertRaises(TypeError, nanovdb.tools.cuda.sampleFromVoxels,
+                          points, handle.grid(), torch.zeros(4, dtype=torch.float32, device=cuda))
+        # No points is a no-op rather than an invalid launch.
+        nanovdb.tools.cuda.sampleFromVoxels(
+            torch.zeros((0, 3), dtype=torch.float32, device=cuda), grid,
+            torch.zeros(0, dtype=torch.float32, device=cuda))
+
     def test_sample_from_points_float(self):
         try:
             import torch

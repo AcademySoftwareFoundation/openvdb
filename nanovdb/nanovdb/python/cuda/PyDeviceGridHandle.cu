@@ -3,11 +3,13 @@
 #ifdef NANOVDB_USE_CUDA
 
 #include "PyDeviceGridHandle.h"
+#include "../PyDeviceGrid.h"
 #include "../PyGridHandle.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
+#include <cstdint> // for uintptr_t
 #include <stdexcept> // for std::invalid_argument
 
 namespace nb = nanobind;
@@ -16,8 +18,49 @@ using namespace nanovdb;
 
 namespace pynanovdb {
 
+namespace {
+
+// One Python class per BuildT, e.g. FloatDeviceGrid, all derived from
+// DeviceGridBase. They bind nothing that reads grid memory.
+void defineDeviceGrids(nb::module_& m)
+{
+    nb::class_<DeviceGridBase>(m, "DeviceGridBase",
+        "A grid on a CUDA device, as returned by DeviceGridHandle.deviceGrid(n). "
+        "It exposes only what is known without reading device memory, and only "
+        "nanovdb.tools.cuda functions accept it; host methods and tools take "
+        "the host grid from DeviceGridHandle.grid(n) instead. It keeps its "
+        "handle alive, and becomes invalid if the handle is reset or replaced.")
+        .def("data", [](const DeviceGridBase& g) { return reinterpret_cast<uintptr_t>(g.data); },
+             "Device address of the grid, as an int, e.g. to pass to a CuPy or Numba kernel.")
+        .def("device", [](const DeviceGridBase& g) { return g.device; },
+             "CUDA device that holds the grid.")
+        .def("gridType", [](const DeviceGridBase& g) { return g.type; },
+             "GridType enumerator of the grid.")
+        .def("gridSize", [](const DeviceGridBase& g) { return g.size; },
+             "Byte size of the grid (without padding).")
+        .def("__repr__", [](nb::handle self) {
+            const auto& g = nb::cast<const DeviceGridBase&>(self);
+            return nb::str("{}(device={}, gridSize={}, data={})")
+                .format(self.type().attr("__name__"), g.device, g.size, nb::int_(reinterpret_cast<uintptr_t>(g.data)));
+        });
+
+#define NANOVDB_PY_DEVICE_GRID(T, Suffix) \
+    nb::class_<DeviceGrid<T>, DeviceGridBase>(m, #Suffix "DeviceGrid", "A " #Suffix " grid on a CUDA device; see DeviceGridBase.");
+#define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#define NANOVDB_PY_FOR_EACH_READONLY_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
+#include "../BuildTypes.def"
+#undef NANOVDB_PY_DEVICE_GRID
+}
+
+} // namespace
+
 void defineDeviceGridHandle(nb::module_& m)
 {
+    defineDeviceGrids(m);
+
     using HandleT = DeviceGridHandle;
     nb::class_<HandleT> cls(m, "DeviceGridHandle",
         "Holds one or more NanoVDB grids on a host side and a device side, "
@@ -116,10 +159,11 @@ void defineDeviceGridHandle(nb::module_& m)
             "read from the .nvdb file, held on the host side.")
         .def("deviceGrid", &pyGrid<HandleT, true>, "n"_a = 0,
              nb::keep_alive<0, 1>(),
-             "Return the n-th device-side grid as a typed Grid subclass "
-             "selected by gridType(n). Returns None if n is out of range, the "
-             "BuildT is not bound in Python, or the handle has no device copy "
-             "yet. The returned grid keeps this handle alive.")
+             "Return the n-th device-side grid as the DeviceGridBase subclass "
+             "selected by gridType(n), e.g. FloatDeviceGrid, for the "
+             "nanovdb.tools.cuda functions. Returns None if n is out of range, "
+             "the BuildT is not bound in Python, or the handle has no device "
+             "copy yet. The returned grid keeps this handle alive.")
         .def("deviceUpload", &HandleT::upload, "sync"_a = true,
              "Copy the host-side grids to the device, allocating the device "
              "side on the current device the first time. Later transfers "

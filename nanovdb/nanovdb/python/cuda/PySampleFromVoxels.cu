@@ -1,8 +1,12 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 #include "PySampleFromVoxels.h"
+#include "PyCudaUtil.h"
+#include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
+
+#include <cstdint> // for UINT32_MAX
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/math/SampleFromVoxels.h>
@@ -57,34 +61,70 @@ __global__ void sampleFromVoxels(unsigned int numPoints, const BuildT* points, c
 
 namespace pynanovdb {
 
+namespace {
+
+template<typename BuildT>
+using PointsT = nb::ndarray<BuildT, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda>;
+template<typename BuildT>
+using ValuesT = nb::ndarray<BuildT, nb::shape<-1>, nb::c_contig, nb::device::cuda>;
+
+// Checks that the outputs hold a row per point and that every array is on the
+// grid's device; returns the number of points.
+template<typename BuildT, typename... OutputsT>
+unsigned int checkInputs(const PointsT<BuildT>& points, const DeviceGrid<BuildT>& grid, const OutputsT&... outputs)
+{
+    if (points.shape(0) > UINT32_MAX) throw nb::value_error("sampleFromVoxels: more than 2^32 - 1 points");
+    if (((outputs.shape(0) < points.shape(0)) || ...))
+        throw nb::value_error("sampleFromVoxels: values and gradients need a row per point");
+    if (points.device_id() != grid.device || ((outputs.device_id() != grid.device) || ...))
+        throw nb::value_error("sampleFromVoxels: the arrays must be on the grid's device");
+    return static_cast<unsigned int>(points.shape(0));
+}
+
+constexpr unsigned int numThreads = 128;
+
+unsigned int blocksFor(unsigned int numPoints) { return (numPoints + numThreads - 1) / numThreads; }
+
+void finish()
+{
+    checkCuda(cudaGetLastError(), "sampleFromVoxels");
+    checkCuda(cudaStreamSynchronize(0), "sampleFromVoxels");
+}
+
+} // namespace
+
 template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char* name)
 {
     m.def(
         name,
-        [](nb::ndarray<BuildT, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda> points,
-           NanoGrid<BuildT>*                                                          d_grid,
-           nb::ndarray<BuildT, nb::shape<-1>, nb::device::cuda>                  values) {
-            constexpr unsigned int numThreads = 128;
-            unsigned int           numBlocks = (points.shape(0) + numThreads - 1) / numThreads;
-            sampleFromVoxels<<<numBlocks, numThreads>>>(points.shape(0), points.data(), d_grid, values.data());
+        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values) {
+            const unsigned int numPoints = checkInputs(points, grid, values);
+            if (numPoints == 0) return;
+            DeviceGuard guard(grid.device, "sampleFromVoxels");
+            sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data());
+            finish();
         },
         "points"_a,
-        "d_grid"_a,
-        "values"_a);
+        "grid"_a,
+        "values"_a,
+        "Trilinearly sample the device grid at each world-space point (an (N, 3) "
+        "CUDA array) into values (N or more entries). Returns once done.");
     m.def(
         name,
-        [](nb::ndarray<BuildT, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda> points,
-           NanoGrid<BuildT>*                                                          d_grid,
-           nb::ndarray<BuildT, nb::shape<-1>, nb::device::cuda>                  values,
-           nb::ndarray<BuildT, nb::shape<-1, 3>, nb::device::cuda>               gradients) {
-            constexpr unsigned int numThreads = 128;
-            unsigned int           numBlocks = (points.shape(0) + numThreads - 1) / numThreads;
-            sampleFromVoxels<<<numBlocks, numThreads>>>(points.shape(0), points.data(), d_grid, values.data(), gradients.data());
+        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, PointsT<BuildT> gradients) {
+            const unsigned int numPoints = checkInputs(points, grid, values, gradients);
+            if (numPoints == 0) return;
+            DeviceGuard guard(grid.device, "sampleFromVoxels");
+            sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data(), gradients.data());
+            finish();
         },
         "points"_a,
-        "d_grid"_a,
+        "grid"_a,
         "values"_a,
-        "gradients"_a);
+        "gradients"_a,
+        "Trilinearly sample the device grid and its world-space gradient at each "
+        "world-space point into values (N or more) and gradients ((N or more, 3)). "
+        "Returns once done.");
 }
 
 template void defineSampleFromVoxels<float>(nb::module_&, const char*);

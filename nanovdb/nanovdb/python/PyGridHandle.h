@@ -10,6 +10,7 @@
 #include <nanovdb/NanoVDB.h>
 
 #include "PyBuildTypes.h"
+#include "PyDeviceGrid.h"
 
 #include <string>
 #include <utility>
@@ -20,7 +21,8 @@ namespace nb = nanobind;
 namespace pynanovdb {
 
 // Polymorphic `handle.grid(n)` and `handle.deviceGrid(n)`: dispatch on
-// gridType(n) to the matching NanoGrid<BuildT> subclass bound in Python.
+// gridType(n) to the matching NanoGrid<BuildT> subclass bound in Python, or
+// for deviceGrid(n) the matching DeviceGrid<BuildT> (e.g. FloatDeviceGrid).
 // Returns None when n is out of range, the BuildT is not bound (see
 // BuildTypes.def), or the handle holds no copy of the grid on that side, as
 // C++ grid<BuildT>(n) returns nullptr. Each binding keeps the handle alive
@@ -32,13 +34,14 @@ struct PyGridOp
     template<typename BuildT>
     static nb::object known(HandleT& handle, uint32_t n)
     {
-        nanovdb::NanoGrid<BuildT>* grid = nullptr;
         if constexpr (OnDevice) {
-            grid = handle.template deviceGrid<BuildT>(n);
+            auto* grid = handle.template deviceGrid<BuildT>(n);
+            if (!grid) return nb::none();
+            return nb::cast(DeviceGrid<BuildT>(grid, handle.deviceId(), handle.gridType(n), handle.gridSize(n)));
         } else {
-            grid = handle.template grid<BuildT>(n);
+            auto* grid = handle.template grid<BuildT>(n);
+            return grid ? nb::cast(grid, nb::rv_policy::reference) : nb::none();
         }
-        return grid ? nb::cast(grid, nb::rv_policy::reference) : nb::none();
     }
     static nb::object unknown(HandleT&, uint32_t) { return nb::none(); }
 };
