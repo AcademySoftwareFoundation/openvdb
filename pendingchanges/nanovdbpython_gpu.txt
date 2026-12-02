@@ -1,0 +1,32 @@
+NanoVDB:
+
+  New Features:
+  - The NanoVDB Python bindings gain the CUDA tools in nanovdb.tools.cuda:
+    isValid, evalChecksum, validateChecksum, updateChecksum and updateGridStats;
+    inject, injectPredicateToMask and injectGridMask; dilateGrid, coarsenGrid,
+    refineGrid, pruneGrid and mergeGrids; addBlindData and indexToGrid;
+    voxelsToOnIndexGrid, voxelsToIndexGrid and pointsToGrid; meshToGrid; and
+    buildVoxelBlockManager with gatherBoxStencil and activeVoxelCoords. Each
+    runs on its grid's device, takes an optional stream, and returns once its
+    work is done.
+  - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through
+    __cuda_array_interface__ and __dlpack__, and deviceData() gives its device
+    address. Device grids expose data(), their device address, for raw kernels.
+  - nanovdb.DeviceArray is the device array that tools return, e.g. meshToGrid's
+    distances and the device VoxelBlockManager's firstLeafID() and jumpMap(),
+    with the same exports.
+
+  API Changes:
+  - DeviceGridHandle.deviceGrid(n) returns a device grid type, e.g.
+    FloatDeviceGrid (all derived from DeviceGridBase), instead of the host grid
+    type. Device grids bind no method that reads grid memory, only
+    nanovdb.tools.cuda functions accept them, and host functions reject them.
+  - tools.cuda.signedFloodFill and sampleFromVoxels take the device grid as
+    grid instead of d_grid.
+
+  Bug Fixes:
+  - Reading a DeviceGridHandle's host side while a deviceDownload(sync=False)
+    was still running could return partly copied data; every access now waits
+    for a pending transfer.
+  - Passing a device grid to a host method or tool, or a host grid to a
+    tools.cuda function, crashed the interpreter; it now raises TypeError.
