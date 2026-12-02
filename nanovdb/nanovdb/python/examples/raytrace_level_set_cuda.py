@@ -107,7 +107,9 @@ def main():
     include = _nanovdb_include()
     if include is None:
         return
-    options = ("-I" + include, "-std=c++17")
+    # -default-device: NanoVDB declares some host-only functions, e.g. Map::set,
+    # without an execution space, which NVRTC 13.4 and later reject otherwise.
+    options = ("-I" + include, "-std=c++17", "-default-device")
 
     # Level-set sphere built on the host and uploaded; the host side gives
     # the camera setup (index bounding box).

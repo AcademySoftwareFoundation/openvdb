@@ -97,7 +97,9 @@ def main():
     include = _nanovdb_include()
     if include is None:
         return
-    options = ("-I" + include, "-std=c++17")
+    # -default-device: NanoVDB declares some host-only functions, e.g. Map::set,
+    # without an execution space, which NVRTC 13.4 and later reject otherwise.
+    options = ("-I" + include, "-std=c++17", "-default-device")
 
     handle = nanovdb.tools.cuda.createFogVolumeSphere(
         nanovdb.GridType.Float, radius=100.0)
