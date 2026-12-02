@@ -7,6 +7,7 @@ NanoVDB:
 
   API Changes:
   - The typed GridHandle accessors (floatGrid(i), doubleGrid(i), int32Grid(i), vec3fGrid(i), rgba8Grid(i) and the deviceXxxGrid(i) variants) are replaced by handle.grid(i) / deviceHandle.deviceGrid(i); the buffer= keyword is gone from nanovdb.io.readGrid(s) and the nanovdb.tools.create* primitive factories, as it already is from their device counterparts; nanovdb.math.cuda.sampleFromVoxels moved to nanovdb.tools.cuda.sampleFromVoxels and the math.cuda submodule is gone.
+  - GridHandle.isEmpty() and DeviceGridHandle.isEmpty() are removed, following the deprecation of the C++ GridHandle::isEmpty(); use empty().
   - Vec3 and Vec4 floor/ceil/round raise ValueError for NaN and OverflowError outside the int32 range, where they returned arbitrary values; s * v and s / v with a scalar s are supported.
   - The NodeManagerHandle class and its mgr() method are removed; createNodeManager(grid) returns the typed NodeManager, which keeps its node-index buffer and the source grid alive internally. The opaque HostBuffer Python class is removed.
   - Added a borrowing mergeGrids(const GridHandle<BufferT>* const*, size_t, pool) overload to GridHandle.h; the VectorT overload delegates to it and now returns an empty handle when the inputs hold no grids. The borrowing overload throws std::invalid_argument for a null handle pointer, and std::runtime_error when a grid other than the last has a size that is not a multiple of NANOVDB_DATA_ALIGNMENT or the merge would exceed UINT32_MAX grids, as cuda::mergeGridHandles does.

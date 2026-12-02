@@ -61,9 +61,6 @@ template<typename HandleT> void defineGridHandleCommon(nb::class_<HandleT>& cls)
             "every grid plus any internal padding).")
         .def("empty", &HandleT::empty,
             "True iff the handle holds no grids.")
-        .def("isEmpty", &HandleT::empty,
-            "Same as empty(). The C++ GridHandle::isEmpty() is deprecated "
-            "in favor of empty(); the Python name is kept.")
         .def(
             "__bool__",
             [](const HandleT& handle) { return !handle.empty(); },

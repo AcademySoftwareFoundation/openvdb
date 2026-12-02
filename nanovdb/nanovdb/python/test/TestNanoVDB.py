@@ -426,9 +426,10 @@ class TestGridHandle(unittest.TestCase):
         self.assertTrue(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20))
 
     def test_empty(self):
-        for name in ("empty", "isEmpty"):
-            self.assertTrue(getattr(nanovdb.GridHandle(), name)())
-            self.assertFalse(getattr(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20), name)())
+        self.assertTrue(nanovdb.GridHandle().empty())
+        self.assertFalse(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20).empty())
+        # Removed with the deprecated C++ GridHandle::isEmpty().
+        self.assertFalse(hasattr(nanovdb.GridHandle(), "isEmpty"))
 
 
 class TestGridHandleExchange(unittest.TestCase):
