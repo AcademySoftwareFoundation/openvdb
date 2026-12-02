@@ -1834,6 +1834,144 @@ class TestSignedFloodFill(unittest.TestCase):
 @unittest.skipIf(
     not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
 )
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestDeviceGridChecks(unittest.TestCase):
+    """tools.cuda isValid, the checksum tools and updateGridStats against their host counterparts."""
+
+    def _onDevice(self, hostHandle):
+        with tempfile.TemporaryDirectory() as tmp:
+            fileName = os.path.join(tmp, "grid.nvdb")
+            nanovdb.io.writeGrid(fileName, hostHandle)
+            handle = nanovdb.io.deviceReadGrid(fileName)
+        handle.deviceUpload()
+        return handle
+
+    def _grids(self):
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        return {
+            "Float": sphere,
+            "OnIndex": nanovdb.tools.createNanoGridOnIndex(sphere.grid()),
+            "Fp16": nanovdb.tools.createNanoGridFp16(sphere.grid()),
+            "Half": nanovdb.tools.createNanoGridHalf(sphere.grid()),
+        }
+
+    def test_is_valid_and_checksums_match_host(self):
+        for name, host in self._grids().items():
+            handle = self._onDevice(host)
+            grid = handle.deviceGrid()
+            for mode in (nanovdb.CheckMode.Partial, nanovdb.CheckMode.Full):
+                self.assertEqual(nanovdb.tools.cuda.isValid(grid, mode), nanovdb.tools.isValid(handle.grid(), mode), name)
+                self.assertEqual(nanovdb.tools.cuda.evalChecksum(grid, mode),
+                                 nanovdb.tools.evalChecksum(handle.grid(), mode), name)
+            self.assertTrue(nanovdb.tools.cuda.validateChecksum(grid), name)
+
+    def test_update_checksum(self):
+        handle = self._onDevice(self._grids()["Float"])
+        grid = handle.deviceGrid()
+        nanovdb.tools.cuda.updateChecksum(grid, nanovdb.CheckMode.Full)
+        handle.deviceDownload()
+        self.assertEqual(handle.grid().checksum().mode(), nanovdb.CheckMode.Full)
+        self.assertTrue(nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Full))
+
+    def test_update_grid_stats(self):
+        host = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        host.grid().getAccessor().setVoxel(nanovdb.math.Coord(20, 0, 0), 9.0)
+        handle = self._onDevice(host)
+        nanovdb.tools.cuda.updateGridStats(handle.deviceGrid(), nanovdb.tools.StatsMode.All)
+        handle.deviceDownload()
+        self.assertEqual(handle.grid().tree().root().maximum(), 9.0)
+
+    def test_update_grid_stats_modes_by_build_type(self):
+        grids = self._grids()
+        index = self._onDevice(grids["OnIndex"]).deviceGrid()
+        nanovdb.tools.cuda.updateGridStats(index, nanovdb.tools.StatsMode.Disable)
+        nanovdb.tools.cuda.updateGridStats(index, nanovdb.tools.StatsMode.BBox)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.updateGridStats, index, nanovdb.tools.StatsMode.MinMax)
+        half = self._onDevice(grids["Half"]).deviceGrid()
+        nanovdb.tools.cuda.updateGridStats(half, nanovdb.tools.StatsMode.Disable)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.updateGridStats, half, nanovdb.tools.StatsMode.BBox)
+
+    def test_host_grids_are_rejected(self):
+        host = self._grids()["Float"].grid()
+        for fn in (nanovdb.tools.cuda.isValid, nanovdb.tools.cuda.evalChecksum,
+                   nanovdb.tools.cuda.validateChecksum, nanovdb.tools.cuda.updateChecksum,
+                   nanovdb.tools.cuda.updateGridStats):
+            self.assertRaises(TypeError, fn, host)
+
+
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestInjectData(unittest.TestCase):
+    """tools.cuda.inject, injectPredicateToMask and injectGridMask on OnIndex device grids."""
+
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        self.torch = torch
+        self.cuda = torch.device("cuda", 0)
+        # Without stats or tile values, the active voxels hold value indices 1..activeVoxelCount.
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        host = nanovdb.tools.createNanoGridOnIndex(sphere.grid(), includeStats=False, includeTiles=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            fileName = os.path.join(tmp, "index.nvdb")
+            nanovdb.io.writeGrid(fileName, host)
+            self.handle = nanovdb.io.deviceReadGrid(fileName)
+        self.handle.deviceUpload()
+        self.grid = self.handle.deviceGrid()
+        self.valueCount = self.handle.grid().valueCount()
+        self.leafCount = self.handle.grid().tree().nodeCount(0)
+
+    def test_inject_onto_itself_copies_every_active_value(self):
+        torch = self.torch
+        src = torch.arange(self.valueCount, dtype=torch.float32, device=self.cuda)
+        dst = torch.full_like(src, -1.0)
+        nanovdb.tools.cuda.inject(self.grid, self.grid, src, dst)
+        self.assertEqual(self.valueCount, self.handle.grid().activeVoxelCount() + 1)
+        self.assertTrue(torch.equal(dst[1:], src[1:]))
+        self.assertEqual(dst[0].item(), -1.0)
+
+    def test_inject_features(self):
+        torch = self.torch
+        src = torch.arange(self.valueCount * 3, dtype=torch.int32, device=self.cuda).reshape(-1, 3)
+        dst = torch.zeros_like(src)
+        nanovdb.tools.cuda.inject(self.grid, self.grid, src, dst)
+        self.assertTrue(torch.equal(dst[1:], src[1:]))
+        wide = torch.zeros((self.valueCount, 4), dtype=torch.int32, device=self.cuda)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.inject, self.grid, self.grid, src, wide)
+
+    def test_inject_checks_its_arguments(self):
+        torch = self.torch
+        short = torch.zeros(self.valueCount - 1, dtype=torch.float32, device=self.cuda)
+        full = torch.zeros(self.valueCount, dtype=torch.float32, device=self.cuda)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.inject, self.grid, self.grid, short, full)
+        self.assertRaises(TypeError, nanovdb.tools.cuda.inject, self.handle.grid(), self.grid, full, full)
+        floatHandle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        floatHandle.deviceUpload()
+        self.assertRaises(TypeError, nanovdb.tools.cuda.inject, floatHandle.deviceGrid(), self.grid, full, full)
+
+    def test_masks_match_the_active_voxels(self):
+        torch = self.torch
+        predicate = torch.ones(self.valueCount, dtype=torch.bool, device=self.cuda)
+        fromPredicate = torch.zeros(self.leafCount * 8, dtype=torch.uint64, device=self.cuda)
+        nanovdb.tools.cuda.injectPredicateToMask(self.grid, predicate, fromPredicate)
+        fromGrid = torch.zeros_like(fromPredicate)
+        nanovdb.tools.cuda.injectGridMask(self.grid, self.grid, fromGrid)
+        self.assertTrue(torch.equal(fromPredicate, fromGrid))
+        self.assertGreater(int(torch.count_nonzero(fromGrid)), 0)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.injectGridMask, self.grid, self.grid, fromGrid[:-1])
+
+
 class TestSampleFromPoints(unittest.TestCase):
     def test_sample_from_points_checks_arrays(self):
         try:

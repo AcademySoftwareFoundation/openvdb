@@ -15,6 +15,8 @@
 #include "cuda/PyPointsToGrid.h"
 #include "cuda/PySampleFromVoxels.h"
 #include "cuda/PySignedFloodFill.h"
+#include "cuda/PyDeviceGridChecks.h"
+#include "cuda/PyInjectData.h"
 #endif
 
 namespace nb = nanobind;
@@ -61,6 +63,9 @@ void defineToolsModule(nb::module_& m)
 
     defineSampleFromVoxels<float>(cudaModule, "sampleFromVoxels");
     defineSampleFromVoxels<double>(cudaModule, "sampleFromVoxels");
+
+    defineDeviceGridChecks(cudaModule);
+    defineInjectData(cudaModule);
 #endif
 }
 
