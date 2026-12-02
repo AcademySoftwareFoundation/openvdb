@@ -15,7 +15,7 @@ in place on the device grid — no download required:
 ``CheckMode`` trades coverage for speed (``Partial`` vs ``Full``);
 ``StatsMode`` selects how much of the per-node stats to refresh.
 
-Requires CuPy and a CUDA-capable GPU.
+Requires a CUDA-capable GPU.
 
 Run with: python validate_cuda.py
 """
@@ -29,11 +29,6 @@ def main():
     if not (nanovdb.isCudaAvailable() and nanovdb.isGpuAvailable()):
         print("This example requires a CUDA build of nanovdb and a GPU. "
               "Skipping.")
-        return
-    try:
-        import cupy  # noqa: F401  (only needed to confirm a usable GPU stack)
-    except ImportError:
-        print("This example requires CuPy. Install it with: pip install cupy")
         return
 
     host_handle = nanovdb.tools.createLevelSetSphere(
@@ -61,8 +56,10 @@ def main():
     print(f"checksum: {checksum} validateChecksum(Full)={ok}")
     assert ok
 
-    # Recompute per-node statistics on the device.
+    # Recompute per-node statistics on the device; the checksum then needs
+    # refreshing before the grid validates again.
     nanovdb.tools.cuda.updateGridStats(deviceGrid)
+    nanovdb.tools.cuda.updateChecksum(deviceGrid, nanovdb.CheckMode.Full)
     print("updateGridStats: OK")
     assert nanovdb.tools.cuda.isValid(deviceGrid, nanovdb.CheckMode.Full)
 

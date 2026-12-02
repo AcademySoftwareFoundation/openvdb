@@ -10,7 +10,7 @@ file->file filter through the driver:
     python levelset_filter.py cupy  input.nvdb output.nvdb [outer_iterations]
 
 Running this file directly executes a stencil-only smoke test (the deform +
-renorm steps on a sphere, no file I/O and no narrow-band retrack):
+renorm steps on a sphere, no input files and no narrow-band retrack):
 
     python levelset_filter_cupy.py
 
@@ -56,7 +56,7 @@ class Backend(lsf.GatherBackend):
         cp = self.cp
         c, f = lsf.gather_faces(cp, g, phi, half_width, clamp=True)
         xm, xp, ym, yp, zm, zp = (f[:, i] for i in range(6))
-        dt = 0.3 * vx
+        dt = lsf.CFL * vx
         s = c / cp.sqrt(c * c + vx * vx)
 
         def gd(dm, dp):

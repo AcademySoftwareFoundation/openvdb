@@ -1,6 +1,6 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
-"""Rasterize a triangle mesh into a narrow-band SDF on the GPU.
+"""Rasterize a triangle mesh into a narrow-band unsigned distance field (UDF) on the GPU.
 
 Python port of the device path of ``ex_mesh_to_grid_cuda``.
 ``nanovdb.tools.cuda.meshToGrid`` takes device arrays of mesh vertices and
@@ -85,7 +85,7 @@ def main():
     print(f"  baked UDF at a box face = {on_face:.3f} (expect near 0)")
     assert on_face < 2.0
 
-    print("OK: built a narrow-band SDF from a triangle mesh on the device")
+    print("OK: built a narrow-band UDF from a triangle mesh on the device")
 
 
 if __name__ == "__main__":

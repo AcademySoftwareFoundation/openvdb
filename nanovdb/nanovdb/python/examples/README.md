@@ -54,8 +54,8 @@ library it uses is unavailable.
 | [`device_topology_ops.py`](device_topology_ops.py) | `tools.cuda.dilateGrid` / `coarsenGrid` / `refineGrid` / `mergeGrids` / `pruneGrid` on a device OnIndex grid. Ports the device path of `ex_{dilate,coarsen,refine,merge}_nanovdb_cuda` (OpenVDB-free: the source grid is built on the device). Requires CuPy. |
 | [`sample_from_voxels_cuda.py`](sample_from_voxels_cuda.py) | `tools.cuda.sampleFromVoxels` — batched trilinear samples plus analytic gradients at device query points; the device analog of `createTrilinearSampler`, cross-checked against the host sampler. Requires CuPy. |
 | [`index_to_grid_cuda.py`](index_to_grid_cuda.py) | `tools.cuda.indexToGrid` bakes a CuPy-computed value array onto an index grid on the device, with `tools.cuda.activeVoxelCoords` recovering each value slot's coordinate. Device half of `ex_index_grid_cuda`. Requires CuPy. |
-| [`signed_flood_fill_cuda.py`](signed_flood_fill_cuda.py) | `tools.cuda.signedFloodFill` propagates interior/exterior sign of a level set in place on the device; verified with `tools.cuda.sampleFromVoxels`. Requires CuPy. |
-| [`validate_cuda.py`](validate_cuda.py) | Device quality control: `tools.cuda.isValid`, `evalChecksum` / `updateChecksum` / `validateChecksum`, and `updateGridStats`, all in place on a device grid. GPU counterpart to `validate.py`. Requires CuPy. |
+| [`signed_flood_fill_cuda.py`](signed_flood_fill_cuda.py) | `tools.cuda.signedFloodFill` propagates interior/exterior sign of a level set in place on the device: a sphere's band built voxel by voxel reads +background at its center until the flood fill makes it -background, checked with `tools.cuda.sampleFromVoxels`. Requires CuPy. |
+| [`validate_cuda.py`](validate_cuda.py) | Device quality control: `tools.cuda.isValid`, `evalChecksum` / `updateChecksum` / `validateChecksum`, and `updateGridStats`, all in place on a device grid. GPU counterpart to `validate.py`. |
 | [`collide_level_set_cuda.py`](collide_level_set_cuda.py) | GPU counterpart to `collide_level_set.py`: a whole particle set collided against a level set via one `tools.cuda.sampleFromVoxels` call (distances + gradients), with the reflection response as vectorized CuPy. Port of the device path of `ex_collide_level_set`. Requires CuPy. |
 | [`raytrace_level_set_cuda.py`](raytrace_level_set_cuda.py) | GPU counterpart to `raytrace_level_set.py`: one CUDA thread per pixel in a `cupy.RawKernel`, using `nanovdb::math::Ray` and the HDDA `zeroCrossing` surface search (C++ only). Port of the device path of `ex_raytrace_level_set`. Requires CuPy + NanoVDB headers. |
 | [`raytrace_fog_volume_cuda.py`](raytrace_fog_volume_cuda.py) | GPU counterpart to `raytrace_fog_volume.py`: per-pixel transmittance ray-march in a `cupy.RawKernel` over the device grid accessor. Port of the device path of `ex_raytrace_fog_volume`. Requires CuPy + NanoVDB headers. |
@@ -79,10 +79,11 @@ python levelset_filter.py {rawkernel|cupy|cutile}                  # self-test
 ```
 
 Everything that is not backend-specific (reading a FloatGrid or an
-OnIndex grid with an SDF channel, the retrack through `dilateGrid` →
-`inject` → `injectPredicateToMask` → `pruneGrid`, writing the output in the
-input's style) is shared; the backends differ only in how the dense
-per-voxel math is computed. Each backend file also runs standalone
+OnIndex grid with an SDF channel, writing the output in the input's style,
+and the retrack `dilateGrid` → `inject` → the backend's extrapolate stencil →
+`injectPredicateToMask` → `pruneGrid` → `inject`) is shared; the backends
+differ only in how the dense per-voxel math is computed. The driver needs
+NumPy. Each backend file also runs standalone
 (`python levelset_filter_<backend>.py`) as a stencil-only smoke test.
 
 | Backend | How the stencils are computed |

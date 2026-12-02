@@ -99,6 +99,8 @@ def main():
     except TypeError:
         print("  tools.getExtrema(deviceGrid) raises TypeError; "
               "host tools take host_grid")
+    else:
+        raise AssertionError("the host getExtrema accepted a device grid")
     print(f"  tools.getExtrema(host_grid): {nanovdb.tools.getExtrema(host_grid, bbox).min():.2f} min")
 
 

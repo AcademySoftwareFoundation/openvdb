@@ -11,11 +11,11 @@ accumulating optical depth from ``acc.getValue(Coord::Floor(...))`` — the
 accessor-based sampling idiom, on the device. The whole image renders in
 one launch.
 
-The kernel compiles against the bundled NanoVDB headers via
-``nanovdb.get_include()`` (with the ``NANOVDB_INCLUDE`` dev-tree fallback
-from ``cupy_rawkernel.py``).
+The kernel compiles against the NanoVDB headers from
+``nanovdb.get_include()``, or ``$NANOVDB_INCLUDE`` in a source tree.
 
-Requires CuPy and a CUDA-capable GPU.
+Requires CuPy, a CUDA-capable GPU and the NanoVDB headers
+(``nanovdb.get_include()`` or ``$NANOVDB_INCLUDE``).
 
 Run with: python raytrace_fog_volume_cuda.py
 """
@@ -25,6 +25,7 @@ import tempfile
 import nanovdb
 
 RES = 256
+BLOCK = 16          # threads per block along x and y
 FOV_DEG = 45.0
 STEP = 0.5          # index-space march step
 DENSITY_SCALE = 40.0  # maps fog density to optical depth
@@ -68,22 +69,18 @@ void render_fog(const nanovdb::NanoGrid<float>* dGrid,
 """
 
 
-def _include_options():
-    """NVRTC options for the NanoVDB headers, falling back to $NANOVDB_INCLUDE in a dev tree."""
-    # get_include() comes with the wheel; an in-tree build has no headers to point at.
-    include = nanovdb.get_include() if hasattr(nanovdb, "get_include") else ""
-    opts = ["-I" + include, "-std=c++17"]
-    inc_dir = opts[0][2:]
-    if not os.path.isdir(inc_dir):
-        env_inc = os.environ.get("NANOVDB_INCLUDE")
-        if env_inc and os.path.isdir(env_inc):
-            opts[0] = f"-I{env_inc}"
-        else:
-            print(f"NanoVDB headers not found at {inc_dir!r} (expected in an "
-                  "installed wheel). Set NANOVDB_INCLUDE to the dir that "
-                  "contains nanovdb/NanoVDB.h to run from a source tree.")
-            return None
-    return tuple(opts)
+def _nanovdb_include():
+    """The directory that holds nanovdb/NanoVDB.h, or None (with a message) if there is none."""
+    # An installed wheel provides get_include(); a source tree needs $NANOVDB_INCLUDE.
+    candidates = [nanovdb.get_include()] if hasattr(nanovdb, "get_include") else []
+    candidates.append(os.environ.get("NANOVDB_INCLUDE", ""))
+    for include in candidates:
+        if include and os.path.isfile(os.path.join(include, "nanovdb", "NanoVDB.h")):
+            return include
+    print("NanoVDB headers not found. An installed wheel provides them through "
+          "nanovdb.get_include(); from a source tree, set NANOVDB_INCLUDE to the "
+          "directory that contains nanovdb/NanoVDB.h. Skipping.")
+    return None
 
 
 def main():
@@ -97,9 +94,10 @@ def main():
         print("This example requires CuPy. Install it with: pip install cupy")
         return
 
-    options = _include_options()
-    if options is None:
+    include = _nanovdb_include()
+    if include is None:
         return
+    options = ("-I" + include, "-std=c++17")
 
     handle = nanovdb.tools.cuda.createFogVolumeSphere(
         nanovdb.GridType.Float, radius=100.0)
@@ -116,8 +114,8 @@ def main():
     kernel = cp.RawKernel(
         KERNEL_SRC, "render_fog", options=options, backend="nvrtc")
     image = cp.zeros(RES * RES, dtype=cp.uint8)
-    block = (16, 16)
-    grid = ((RES + 15) // 16, (RES + 15) // 16)
+    block = (BLOCK, BLOCK)
+    grid = ((RES + BLOCK - 1) // BLOCK,) * 2
     kernel(grid, block,
            (deviceGrid.data(), image, RES, cp.float32(tan_fov),
             cp.float32(eye[0]), cp.float32(eye[1]), cp.float32(eye[2]),

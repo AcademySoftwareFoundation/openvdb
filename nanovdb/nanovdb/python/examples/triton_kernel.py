@@ -50,7 +50,7 @@ def main():
         print("PyTorch reports no CUDA device available. Skipping.")
         return
 
-    # Build a float level-set sphere on the device.
+    # Build a float level-set sphere on the host and upload it to the device.
     handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
     handle.deviceUpload()
     print(f"Device grid buffer: {handle.size()} bytes at "
