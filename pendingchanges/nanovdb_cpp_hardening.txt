@@ -1,0 +1,15 @@
+NanoVDB:
+
+  New Features:
+  - Added nanovdb::math::DoubleToHalf, which rounds a double to half precision
+    once, to nearest with ties to even.
+
+  Bug Fixes:
+  - Converting a double grid to NanoGrid<Half> rounded each value through float
+    first, which could resolve a near-tie the wrong way, and was undefined for
+    magnitudes beyond FLT_MAX. It now uses DoubleToHalf.
+  - tools::createLevelSetBBox, createLevelSetOctahedron and
+    createFogVolumeOctahedron throw for a half-width that is not positive, as the
+    sphere, torus and box primitives already did.
+  - Fixed an unused-variable warning in tools::CreateNanoGrid that failed strict
+    builds without NANOVDB_USE_OPENVDB.

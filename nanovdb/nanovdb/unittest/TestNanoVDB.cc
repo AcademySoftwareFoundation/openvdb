@@ -7,12 +7,14 @@
 #include <iomanip>
 #include <iostream>
 #include <cstdlib>
+#include <limits> // for std::numeric_limits
 #include <sstream> // for std::stringstream
 #include <vector>
 #include <limits.h> // CHAR_BIT
 #include <algorithm> // for std::is_sorted
 #include <cmath>
 #include <cstdlib>
+#include <limits> // for std::numeric_limits
 #include <iomanip> // for std::setw, std::setfill
 
 #include <nanovdb/io/IO.h>
@@ -5042,6 +5044,56 @@ static nanovdb::Half FloatToHalf(float val)
     return ret;
 }
 
+TEST_F(TestNanoVDB, DoubleToHalf)
+{
+    using nanovdb::math::DoubleToHalf;
+
+    // Every exact tie between adjacent halves lo and lo + 1, taken as is and
+    // nudged by 2^-40 either way. Ties go to the even half; a nudge decides.
+    auto check = [](double tie, unsigned lo) {
+        const unsigned even = (lo & 1u) ? lo + 1u : lo;
+        for (const unsigned sign : {0x0000u, 0x8000u}) {
+            const double s = sign ? -1.0 : 1.0;
+            EXPECT_EQ(uint16_t(sign | even),     DoubleToHalf(s * tie));
+            EXPECT_EQ(uint16_t(sign | (lo + 1)), DoubleToHalf(s * tie * (1.0 + 0x1p-40)));
+            EXPECT_EQ(uint16_t(sign | lo),       DoubleToHalf(s * tie * (1.0 - 0x1p-40)));
+        }
+    };
+    for (unsigned k = 0; k < 0x400u; ++k)// subnormal halves, and the last one to the first normal
+        check(std::ldexp(k + 0.5, -24), k);
+    for (int e = -14; e <= 15; ++e) {// normal halves, the last one overflowing to infinity
+        for (unsigned m = 0; m < 0x400u; ++m)
+            check(std::ldexp(1.0 + (m + 0.5) / 1024.0, e), (unsigned(e + 15) << 10) | m);
+    }
+
+    // Rounding through float lands on the tie and goes the wrong way.
+    const double nearTie = 1.0 + 0x1p-11 + 0x1p-40;
+    EXPECT_EQ(0x3c00, nanovdb::math::FloatToHalf(float(nearTie)));
+    EXPECT_EQ(0x3c01, DoubleToHalf(nearTie));
+
+    EXPECT_EQ(0x0000, DoubleToHalf(0.0));
+    EXPECT_EQ(0x8000, DoubleToHalf(-0.0));
+    EXPECT_EQ(0x0000, DoubleToHalf(5e-324));
+    EXPECT_EQ(0x8000, DoubleToHalf(-5e-324));
+    EXPECT_EQ(0x7bff, DoubleToHalf(65519.99));
+    EXPECT_EQ(0x7c00, DoubleToHalf(double(std::numeric_limits<float>::max())));
+    EXPECT_EQ(0x7c00, DoubleToHalf(1e300));
+    EXPECT_EQ(0xfc00, DoubleToHalf(-1e300));
+    EXPECT_EQ(0x7c00, DoubleToHalf(std::numeric_limits<double>::infinity()));
+    EXPECT_EQ(0xfc00, DoubleToHalf(-std::numeric_limits<double>::infinity()));
+    const uint16_t nan = DoubleToHalf(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(0x7c00, nan & 0x7c00);
+    EXPECT_NE(0, nan & 0x03ff);
+
+    // createNanoGrid converts double values to Half with the same single rounding.
+    nanovdb::tools::build::Grid<double> srcGrid(0.0);
+    srcGrid.getAccessor().setValue(nanovdb::Coord(1, 2, 3), nearTie);
+    auto handle = nanovdb::tools::createNanoGrid<nanovdb::tools::build::Grid<double>, nanovdb::Half>(srcGrid);
+    auto* dstGrid = handle.grid<nanovdb::Half>();
+    ASSERT_TRUE(dstGrid);
+    EXPECT_EQ(0x3c01, dstGrid->getAccessor().getValue(nanovdb::Coord(1, 2, 3)).raw);
+} // DoubleToHalf
+
 TEST_F(TestNanoVDB, GridBuilder_Half)
 {
     using VoxelT = nanovdb::Half;
@@ -6082,6 +6134,18 @@ TEST_F(TestNanoVDB, createLevelSetOctahedron)
     EXPECT_TRUE(dstAcc.isActive(nanovdb::Coord(98, 50, 50)));
 
 } // createLevelSetOctahedron
+
+TEST_F(TestNanoVDB, createPrimitives_halfWidth)
+{
+    // Every narrow-band primitive rejects a half-width that is not positive.
+    const nanovdb::Vec3d c(0.0);
+    for (const double halfWidth : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_THROW(nanovdb::tools::createLevelSetSphere<float>(100.0, c, 1.0, halfWidth), std::runtime_error);
+        EXPECT_THROW(nanovdb::tools::createLevelSetOctahedron<float>(100.0, c, 1.0, halfWidth), std::runtime_error);
+        EXPECT_THROW(nanovdb::tools::createFogVolumeOctahedron<float>(100.0, c, 1.0, halfWidth), std::runtime_error);
+        EXPECT_THROW(nanovdb::tools::createLevelSetBBox<float>(40.0, 60.0, 100.0, 10.0, c, 1.0, halfWidth), std::runtime_error);
+    }
+} // createPrimitives_halfWidth
 
 #if !defined(_MSC_VER)
 TEST_F(TestNanoVDB, CNanoVDBSize)

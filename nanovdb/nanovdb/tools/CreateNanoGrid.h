@@ -804,7 +804,7 @@ template <>
 inline nanovdb::Half CreateNanoGridValueCast<nanovdb::Half, double>(const double val)
 {
     nanovdb::Half ret;
-    ret.raw = math::FloatToHalf(float(val));
+    ret.raw = math::DoubleToHalf(val);
     return ret;
 }
 template <>
@@ -999,8 +999,8 @@ template <typename DstBuildT>
 inline typename util::disable_if<util::is_same<FpN, DstBuildT>::value || BuildTraits<DstBuildT>::is_index>::type
 CreateNanoGrid<SrcGridT>::preProcess()
 {
-    if (const uint64_t pointCount = this->countPoints()) {
 #if defined(NANOVDB_USE_OPENVDB) && !defined(__CUDACC__)
+    if (const uint64_t pointCount = this->countPoints()) {
         if constexpr(util::is_same<openvdb::tools::PointIndexGrid, SrcGridT>::value) {
             if (!mBlindMetaData.empty()) throw std::runtime_error("expected no blind meta data");
             this->addBlindData("index",
@@ -1026,8 +1026,8 @@ CreateNanoGrid<SrcGridT>::preProcess()
                                        attArray.valueTypeSize()); // element size
             }
         }
-#endif
     }
+#endif
     if (mSrcNodeAcc.hasLongGridName()) {
         this->addBlindData("grid name",
                            GridBlindDataSemantic::Unknown,
