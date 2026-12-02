@@ -9,7 +9,7 @@ namespace pynanovdb {
 
 /// @brief Register the device VoxelBlockManager on nanovdb.tools.cuda:
 ///        DeviceVoxelBlockManagerHandle, buildVoxelBlockManager,
-///        gatherBoxStencil and activeVoxelCoords.
+///        gatherBoxStencil, gatherBoxStencilColumns and activeVoxelCoords.
 void defineDeviceVoxelBlockManager(nanobind::module_& m);
 
 } // namespace pynanovdb

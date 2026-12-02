@@ -13,6 +13,7 @@
 #include <nanovdb/tools/cuda/GridValidator.cuh>
 
 #include <cstdint> // for uintptr_t
+#include <string>
 #include <type_traits> // for std::is_same_v
 
 namespace nb = nanobind;
@@ -75,6 +76,12 @@ struct UpdateGridStatsOp
     }
 };
 
+// Writes the grid class into the device grid's header.
+__global__ void setGridClassKernel(nanovdb::GridData* grid, nanovdb::GridClass gridClass)
+{
+    grid->mGridClass = gridClass;
+}
+
 } // namespace
 
 void defineDeviceGridChecks(nb::module_& m)
@@ -126,6 +133,26 @@ void defineDeviceGridChecks(nb::module_& m)
         "Device counterpart of nanovdb.updateChecksum: recompute and store the device "
         "grid's checksum for mode, in place. Returns once done; call deviceDownload() "
         "to refresh the handle's host side.");
+    m.def(
+        "setGridClass",
+        [](const DeviceGridBase& grid, nanovdb::GridClass gridClass, uintptr_t stream) {
+            if (!nanovdb::isValid(grid.type, gridClass)) {
+                throw nb::value_error(("setGridClass: GridClass " + std::to_string(int(gridClass)) +
+                                       " is not valid for this grid's type").c_str());
+            }
+            DeviceGridScope scope(grid, "setGridClass");
+            nb::gil_scoped_release release;
+            const cudaStream_t s = toStream(stream, grid.device, "setGridClass");
+            setGridClassKernel<<<1, 1, 0, s>>>(gridData(grid), gridClass);
+            nanovdb::tools::cuda::updateChecksum(gridData(grid), s); // keeps the checksum's mode
+            finish(s, "setGridClass");
+        },
+        "grid"_a, "gridClass"_a, "stream"_a = 0,
+        "Set the device grid's GridClass, e.g. GridClass.LevelSet for a float grid "
+        "made by indexToGrid, and refresh its checksum in the mode it already has. "
+        "Raises ValueError for a class the grid's type cannot have, e.g. LevelSet on "
+        "an index grid. Returns once done; call deviceDownload() to refresh the "
+        "handle's host side.");
     m.def(
         "updateGridStats",
         [](const DeviceGridBase& grid, nanovdb::tools::StatsMode mode, uintptr_t stream) {

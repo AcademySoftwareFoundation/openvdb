@@ -9,7 +9,7 @@ namespace pynanovdb {
 
 /// @brief Register the device validation, checksum and statistics tools
 ///        (isValid, evalChecksum, validateChecksum, updateChecksum,
-///        updateGridStats) on nanovdb.tools.cuda.
+///        setGridClass, updateGridStats) on nanovdb.tools.cuda.
 void defineDeviceGridChecks(nanobind::module_& m);
 
 } // namespace pynanovdb

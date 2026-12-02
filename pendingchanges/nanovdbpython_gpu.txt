@@ -2,11 +2,13 @@ NanoVDB:
 
   New Features:
   - The NanoVDB Python bindings gain the CUDA tools in nanovdb.tools.cuda:
-    isValid, evalChecksum, validateChecksum, updateChecksum and updateGridStats;
+    isValid, evalChecksum, validateChecksum, updateChecksum, setGridClass and
+    updateGridStats;
     inject, injectPredicateToMask and injectGridMask; dilateGrid, coarsenGrid,
     refineGrid, pruneGrid and mergeGrids; addBlindData and indexToGrid;
     voxelsToOnIndexGrid, voxelsToIndexGrid and pointsToGrid; meshToGrid; and
-    buildVoxelBlockManager with gatherBoxStencil and activeVoxelCoords. Each
+    buildVoxelBlockManager with gatherBoxStencil, gatherBoxStencilColumns and
+    activeVoxelCoords. Each
     runs on the device of its grid or input arrays, takes an optional stream,
     and returns once its work is done; CUDA errors in the bindings raise.
   - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through

@@ -1930,6 +1930,16 @@ class TestDeviceGridChecks(unittest.TestCase):
         nanovdb.tools.cuda.updateGridStats(half, nanovdb.tools.StatsMode.Disable)
         self.assertRaises(ValueError, nanovdb.tools.cuda.updateGridStats, half, nanovdb.tools.StatsMode.BBox)
 
+    def test_set_grid_class(self):
+        handle = _deviceHandle(self._grids()["Float"])
+        grid = handle.deviceGrid()
+        nanovdb.tools.cuda.setGridClass(grid, nanovdb.GridClass.FogVolume)
+        self.assertTrue(nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Partial))
+        handle.deviceDownload()
+        self.assertEqual(handle.grid().gridClass(), nanovdb.GridClass.FogVolume)
+        index = _deviceHandle(self._grids()["OnIndex"]).deviceGrid()
+        self.assertRaises(ValueError, nanovdb.tools.cuda.setGridClass, index, nanovdb.GridClass.LevelSet)
+
     def test_host_grids_are_rejected(self):
         host = self._grids()["Float"].grid()
         for fn in (nanovdb.tools.cuda.isValid, nanovdb.tools.cuda.evalChecksum,
@@ -2256,6 +2266,20 @@ class TestDeviceVoxelBlockManager(unittest.TestCase):
         other = nanovdb.tools.cuda.buildVoxelBlockManager(self.grid)
         self.assertNotEqual(other.firstLeafID().data(), view.data())
         self.assertTrue(np.array_equal(self._toNumpy(view), expected))
+
+    def test_box_stencil_columns_match_the_full_stencil(self):
+        np, torch = self.np, self.torch
+        values = torch.arange(self.valueCount, dtype=torch.float32, device=self.cuda)
+        full = torch.zeros((self.valueCount, 27), dtype=torch.float32, device=self.cuda)
+        nanovdb.tools.cuda.gatherBoxStencil(self.grid, values, full)
+        spokes = np.array([4, 22, 10, 16, 12, 14, 13], dtype=np.int32)
+        table = torch.zeros((self.valueCount, len(spokes)), dtype=torch.float32, device=self.cuda)
+        nanovdb.tools.cuda.gatherBoxStencilColumns(self.grid, values, table, spokes)
+        self.assertTrue(torch.equal(table, full[:, torch.as_tensor(spokes, dtype=torch.long, device=self.cuda)]))
+        columns = nanovdb.tools.cuda.gatherBoxStencilColumns
+        self.assertRaises(ValueError, columns, self.grid, values, table[:, :6].contiguous(), spokes)
+        self.assertRaises(ValueError, columns, self.grid, values, table, np.array([0, 1, 2, 3, 4, 5, 27], dtype=np.int32))
+        self.assertRaises(ValueError, columns, self.grid, values, table[:-1], spokes)
 
     def test_checks_its_arguments(self):
         build = nanovdb.tools.cuda.buildVoxelBlockManager
