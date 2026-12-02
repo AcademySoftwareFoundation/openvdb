@@ -77,7 +77,9 @@ def main():
     include = _nanovdb_include()
     if include is None:
         return
-    options = ("-I" + include, "-std=c++17")
+    # -default-device: NanoVDB declares some host-only functions, e.g. Map::set,
+    # without an execution space, which NVRTC 13.4 and later reject otherwise.
+    options = ("-I" + include, "-std=c++17", "-default-device")
 
     # Build a float level-set sphere on the host and upload it to the device.
     handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
