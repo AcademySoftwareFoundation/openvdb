@@ -106,6 +106,14 @@ void requireRows(const char* caller, const char* name, size_t rows, uint64_t val
     }
 }
 
+// The gathers read values while they write out, so the two must not share memory.
+template<typename T>
+void requireDisjoint(const char* caller, const T* values, size_t valueCount, const T* out, size_t outCount)
+{
+    const uintptr_t v = reinterpret_cast<uintptr_t>(values), o = reinterpret_cast<uintptr_t>(out);
+    if (v < o + outCount * sizeof(T) && o < v + valueCount * sizeof(T)) fail(caller, "values and out must not overlap");
+}
+
 // Kernels launch one thread block per voxel block.
 void requireLaunchable(const char* caller, uint64_t blocks)
 {
@@ -227,6 +235,7 @@ void defineGatherBoxStencil(nb::module_& m)
             constexpr const char* caller = "gatherBoxStencil";
             requireLog2BlockWidth(caller, log2BlockWidth);
             if (values.device_id() != grid.device || out.device_id() != grid.device) fail(caller, "the arrays must be on the grid's device");
+            requireDisjoint(caller, values.data(), values.shape(0), out.data(), out.size());
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
@@ -237,7 +246,7 @@ void defineGatherBoxStencil(nb::module_& m)
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
                 if (const auto blocks = vbm.blockCount()) {
-                    gatherBoxStencilKernel<LBW, T><<<unsigned(blocks), 1 << LBW, 0, s>>>(
+                    gatherBoxStencilKernel<LBW, T><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(),
                         values.data(), out.data());
                 }
@@ -260,7 +269,8 @@ void defineGatherBoxStencil(nb::module_& m)
 // The spokes a gatherBoxStencilColumns call keeps, passed to the kernel by value.
 struct ColumnSpokes
 {
-    int spoke[27];
+    int count;     // the spokes kept, 1 to 27
+    int spoke[27]; // the first count entries are used
 };
 
 // out[k, c] = values[the value index of spoke spokes.spoke[c] of the voxel with
@@ -268,7 +278,7 @@ struct ColumnSpokes
 template<int Log2BlockWidth, typename T>
 __global__ void gatherBoxStencilColumnsKernel(const nanovdb::NanoGrid<nanovdb::ValueOnIndex>* grid, const uint32_t* firstLeafID,
                                               const uint64_t* jumpMap, uint64_t firstOffset, const T* values, T* out,
-                                              ColumnSpokes spokes, int K)
+                                              ColumnSpokes spokes)
 {
     using VBM = nanovdb::tools::cuda::VoxelBlockManager<Log2BlockWidth>;
     uint32_t leafIndex;
@@ -280,7 +290,7 @@ __global__ void gatherBoxStencilColumnsKernel(const nanovdb::NanoGrid<nanovdb::V
     uint64_t stencil[27];
     VBM::template computeBoxStencil<nanovdb::ValueOnIndex>(grid, leafIndex, voxelOffset, stencil);
     const uint64_t center = stencil[13];
-    for (int c = 0; c < K; ++c) out[center * K + c] = values[stencil[spokes.spoke[c]]]; // index 0 reads the background
+    for (int c = 0; c < spokes.count; ++c) out[center * spokes.count + c] = values[stencil[spokes.spoke[c]]]; // index 0 reads the background
 }
 
 template<typename T>
@@ -293,15 +303,16 @@ void defineGatherBoxStencilColumns(nb::module_& m)
            nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> spokes, int log2BlockWidth, uintptr_t stream) {
             constexpr const char* caller = "gatherBoxStencilColumns";
             requireLog2BlockWidth(caller, log2BlockWidth);
-            const int K = int(spokes.shape(0));
-            if (K < 1 || K > 27) fail(caller, "spokes must hold 1 to 27 spoke indices");
-            if (out.shape(1) != size_t(K)) fail(caller, "out needs one column per spoke");
+            if (spokes.shape(0) < 1 || spokes.shape(0) > 27) fail(caller, "spokes must hold 1 to 27 spoke indices");
+            if (out.shape(1) != spokes.shape(0)) fail(caller, "out needs one column per spoke");
             ColumnSpokes chosen{};
-            for (int c = 0; c < K; ++c) {
+            chosen.count = int(spokes.shape(0));
+            for (int c = 0; c < chosen.count; ++c) {
                 if (spokes.data()[c] < 0 || spokes.data()[c] >= 27) fail(caller, "each spoke must be in [0, 27)");
                 chosen.spoke[c] = spokes.data()[c];
             }
             if (values.device_id() != grid.device || out.device_id() != grid.device) fail(caller, "values and out must be on the grid's device");
+            requireDisjoint(caller, values.data(), values.shape(0), out.data(), out.size());
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
@@ -312,9 +323,9 @@ void defineGatherBoxStencilColumns(nb::module_& m)
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
                 if (const auto blocks = vbm.blockCount()) {
-                    gatherBoxStencilColumnsKernel<LBW, T><<<unsigned(blocks), 1 << LBW, 0, s>>>(
+                    gatherBoxStencilColumnsKernel<LBW, T><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(),
-                        values.data(), out.data(), chosen, K);
+                        values.data(), out.data(), chosen);
                 }
                 finish(s, caller);
                 return 0;
@@ -414,7 +425,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
                 if (const auto blocks = vbm.blockCount()) {
-                    activeVoxelCoordsKernel<LBW><<<unsigned(blocks), 1 << LBW, 0, s>>>(
+                    activeVoxelCoordsKernel<LBW><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(), out.data());
                 }
                 finish(s, caller);

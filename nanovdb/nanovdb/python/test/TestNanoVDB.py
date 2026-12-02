@@ -1946,6 +1946,7 @@ class TestDeviceGridChecks(unittest.TestCase):
                    nanovdb.tools.cuda.validateChecksum, nanovdb.tools.cuda.updateChecksum,
                    nanovdb.tools.cuda.updateGridStats):
             self.assertRaises(TypeError, fn, host)
+        self.assertRaises(TypeError, nanovdb.tools.cuda.setGridClass, host, nanovdb.GridClass.LevelSet)
 
 
 @unittest.skipIf(
@@ -2280,6 +2281,9 @@ class TestDeviceVoxelBlockManager(unittest.TestCase):
         self.assertRaises(ValueError, columns, self.grid, values, table[:, :6].contiguous(), spokes)
         self.assertRaises(ValueError, columns, self.grid, values, table, np.array([0, 1, 2, 3, 4, 5, 27], dtype=np.int32))
         self.assertRaises(ValueError, columns, self.grid, values, table[:-1], spokes)
+        # values must not alias out
+        self.assertRaises(ValueError, columns, self.grid, table.view(-1)[: self.valueCount], table, spokes)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.gatherBoxStencil, self.grid, full.view(-1)[: self.valueCount], full)
 
     def test_checks_its_arguments(self):
         build = nanovdb.tools.cuda.buildVoxelBlockManager

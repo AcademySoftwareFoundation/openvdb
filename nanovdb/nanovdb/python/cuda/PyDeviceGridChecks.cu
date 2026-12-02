@@ -144,6 +144,7 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t s = toStream(stream, grid.device, "setGridClass");
             setGridClassKernel<<<1, 1, 0, s>>>(gridData(grid), gridClass);
+            finish(s, "setGridClass"); // raise a kernel error here: updateChecksum exits on one
             nanovdb::tools::cuda::updateChecksum(gridData(grid), s); // keeps the checksum's mode
             finish(s, "setGridClass");
         },
