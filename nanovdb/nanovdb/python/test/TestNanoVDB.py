@@ -1620,6 +1620,21 @@ class TestDeviceGridHandle(unittest.TestCase):
             self.assertIsNotNone(handle.deviceGrid())
             self.assertEqual(handle.grid().gridName(), "empty")
 
+    def test_reads_wait_for_a_pending_transfer(self):
+        # The next access to the handle waits for a transfer issued with sync=False.
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        ijk = nanovdb.math.Coord(20, 0, 0)
+        handle.grid().getAccessor().setVoxel(ijk, 7.0)
+        handle.deviceUpload()
+        handle.grid().getAccessor().setVoxel(ijk, 1.0)
+        handle.deviceDownload(sync=False)
+        self.assertEqual(handle.copy().grid().getAccessor()(ijk), 7.0)
+        handle.grid().getAccessor().setVoxel(ijk, 2.0)
+        handle.deviceUpload(sync=False)
+        self.assertIsNotNone(handle.deviceGrid())
+        handle.deviceDownload(sync=False)
+        self.assertEqual(handle.grid().getAccessor()(ijk), 2.0)
+
     def test_release_with_a_pending_transfer(self):
         # A transfer issued with sync=False completes before its storage is released.
         for release in ("reset", "replace", "delete"):

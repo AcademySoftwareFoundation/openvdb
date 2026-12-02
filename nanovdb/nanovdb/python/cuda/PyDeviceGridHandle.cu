@@ -125,15 +125,18 @@ void defineDeviceGridHandle(nb::module_& m)
              "side on the current device the first time. Later transfers "
              "reuse the existing storage, so grids already returned stay "
              "valid. If sync is True the call blocks until the copy "
-             "completes. With sync=False, do not modify the host-side grids "
-             "until a later transfer with sync=True returns. Raises "
-             "RuntimeError if there is no host copy.")
+             "completes. If sync is False the copy overlaps other host work, "
+             "and the next access to the handle (grid(n), deviceGrid(n), "
+             "copy(), write(), ...) waits for it; until then, do not modify "
+             "host-side grids obtained earlier. Raises RuntimeError if there "
+             "is no host copy.")
         .def("deviceDownload", &HandleT::download, "sync"_a = true,
              "Copy the device-side grids back to the host side. If sync is "
-             "True the call blocks until the copy completes. With sync=False, "
-             "do not read the host-side grids (grid(n), copy(), write(), "
-             "gridData(), validateGrid) until a later transfer with sync=True "
-             "returns. Raises RuntimeError if there is no device copy.");
+             "True the call blocks until the copy completes. If sync is False "
+             "the copy overlaps other host work, and the next access to the "
+             "handle (grid(n), deviceGrid(n), copy(), write(), ...) waits for "
+             "it; until then, do not read host-side grids obtained earlier. "
+             "Raises RuntimeError if there is no device copy.");
     // splitGrids / mergeGrids are host-only: defineGridHandleUtilities is
     // registered for HostBuffer alone. A DeviceGridHandle overload cannot
     // share the module-level name because both would take a Python sequence
