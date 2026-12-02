@@ -847,7 +847,8 @@ initBBox(double       width, // width of the bbox in world units
         throw std::runtime_error("BBox: thickness must be positive!");
     if (!(voxelSize > 0.0))
         throw std::runtime_error("BBox: voxelSize must be positive!");
-
+    if (!(halfWidth > 0))
+        throw std::runtime_error("BBox: halfWidth must be positive!");
 
     auto grid = std::make_shared<GridT>(ValueT(halfWidth * voxelSize));
     grid->setTransform(voxelSize, origin);
@@ -934,8 +935,9 @@ initOctahedron(double       scale, // scale of the octahedron in world units
     using Vec3T = math::Vec3<ValueT>;
     static_assert(util::is_floating_point<ValueT>::value, "initOctahedron: expect floating point");
 
-    if (!(scale > 0)) throw std::runtime_error("Octahedron: width must be positive!");
+    if (!(scale > 0)) throw std::runtime_error("Octahedron: scale must be positive!");
     if (!(voxelSize > 0)) throw std::runtime_error("Octahedron: voxelSize must be positive!");
+    if (!(halfWidth > 0)) throw std::runtime_error("Octahedron: halfWidth must be positive!");
 
     auto grid = std::make_shared<GridT>(ValueT(halfWidth * voxelSize));
     grid->setTransform(voxelSize, origin);

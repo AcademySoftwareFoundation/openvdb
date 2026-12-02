@@ -98,6 +98,39 @@ inline __hostdev__ uint16_t FloatToHalf(float f)
     return h_raw;
 }
 
+// Round to nearest, with ties to even, in a single rounding. FloatToHalf(float(d))
+// rounds twice and can resolve a near-tie the wrong way. Narrowing to float with
+// round-to-odd instead (truncate toward zero, then set the lowest mantissa bit if
+// any bits were dropped) keeps the information FloatToHalf needs, because float
+// has more than two bits beyond half. Overflow produces signed infinity.
+inline __hostdev__ uint16_t DoubleToHalf(double d)
+{
+    union
+    {
+        uint64_t i;
+        double   d;
+    } u;
+    u.d = d;
+    const uint64_t mag = u.i & 0x7fffffffffffffffull;
+
+    // NaN, infinity and magnitudes beyond FLT_MAX, where the float cast is undefined.
+    if (mag > 0x47efffffe0000000ull) {
+        if (mag > 0x7ff0000000000000ull)
+            return FloatToHalf(float(d));
+        return (uint16_t)(((u.i >> 48) & 0x8000) | 0x7c00);
+    }
+
+    HalfUnion v;
+    v.f = float(d);
+    const double back = double(v.f);
+    if (back != d) {
+        if (d > 0 ? back > d : back < d)
+            v.i -= 1;// step the magnitude back toward zero
+        v.i |= 1;
+    }
+    return FloatToHalf(v.f);
+}
+
 } // namespace math ===============================================================
 
 } // namespace nanovdb ===================================================================
