@@ -5337,20 +5337,34 @@ TEST(TestNanoVDBCUDA, PartitionGridBinary_ValueOnIndex)
         SCOPED_TRACE("selection " + std::to_string(s));
         const auto& selected = selections[s];
 
-        // The selection mask: for each selected voxel, its bit in the mask of its leaf
-        std::vector<nanovdb::Mask<3>> hostMask(inputTree.nodeCount(0));
-        for (size_t i = 0; i < points.size(); ++i)
-            if (selected[i])
-                hostMask[inputTree.root().probeLeaf(points[i]) - inputTree.getFirstLeaf()].setOn(
-                    nanovdb::NanoLeaf<BuildT>::CoordToOffset(points[i]));
-        nanovdb::cuda::Buffer<nanovdb::Mask<3>> mask(cudaStream_t(0), hostMask.size(), nanovdb::cuda::noInit);
-        cudaCheck(cudaMemcpy(mask.data(), hostMask.data(), mask.size_bytes(), cudaMemcpyHostToDevice));
+        // The selection mask, masks[0]: for each selected voxel, its bit in the mask of its leaf. Its complement over
+        // the active voxels, masks[1], is the mask PruneGrid needs to produce output 1
+        std::vector<nanovdb::cuda::Buffer<nanovdb::Mask<3>>> masks;
+        for (int side = 0; side < 2; ++side) {
+            std::vector<nanovdb::Mask<3>> hostMask(inputTree.nodeCount(0));
+            for (size_t i = 0; i < points.size(); ++i)
+                if (selected[i] == (side == 0))
+                    hostMask[inputTree.root().probeLeaf(points[i]) - inputTree.getFirstLeaf()].setOn(
+                        nanovdb::NanoLeaf<BuildT>::CoordToOffset(points[i]));
+            masks.emplace_back(cudaStream_t(0), hostMask.size(), nanovdb::cuda::noInit);
+            cudaCheck(cudaMemcpy(masks.back().data(), hostMask.data(), masks.back().size_bytes(),
+                                 cudaMemcpyHostToDevice));
+        }
 
-        nanovdb::tools::cuda::PartitionGridBinary<BuildT> partitioner(inputGrid, mask.data());
+        nanovdb::tools::cuda::PartitionGridBinary<BuildT> partitioner(inputGrid, masks[0].data());
+        partitioner.setChecksum(nanovdb::CheckMode::Full);
         auto outputs = partitioner.getHandles();
         for (int side = 0; side < 2; ++side) {
             SCOPED_TRACE("output " + std::to_string(side));
             auto hostOutput = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(outputs[side], cudaStream_t(0));
+
+            // Each output must be byte-identical, checksum included, to PruneGrid with the mask of its side
+            nanovdb::tools::cuda::PruneGrid<BuildT> pruner(inputGrid, masks[side].data());
+            pruner.setChecksum(nanovdb::CheckMode::Full);
+            auto hostPruned = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(pruner.getHandle(), cudaStream_t(0));
+            ASSERT_EQ(hostPruned.bufferSize(), hostOutput.bufferSize());
+            EXPECT_EQ(0, std::memcmp(hostPruned.data(), hostOutput.data(), hostOutput.bufferSize()));
+
             const auto* grid = hostOutput.grid<BuildT>();
             ASSERT_TRUE(grid);
             auto acc = grid->getAccessor();
