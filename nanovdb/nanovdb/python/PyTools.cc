@@ -18,6 +18,7 @@
 #include "cuda/PyDeviceGridChecks.h"
 #include "cuda/PyInjectData.h"
 #include "cuda/PyDeviceGridOps.h"
+#include "cuda/PyMeshToGrid.h"
 #endif
 
 namespace nb = nanobind;
@@ -72,6 +73,7 @@ void defineToolsModule(nb::module_& m)
     defineDeviceGridChecks(cudaModule);
     defineInjectData(cudaModule);
     defineDeviceGridOps(cudaModule);
+    defineMeshToGrid(cudaModule);
 #endif
 }
 

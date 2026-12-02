@@ -2081,6 +2081,66 @@ class TestDeviceGridOps(unittest.TestCase):
         self.assertRaises(ValueError, nanovdb.tools.cuda.addBlindData, handle.deviceGrid(), data, name="x" * 256)
 
 
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestMeshToGrid(unittest.TestCase):
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        self.torch = torch
+        cuda = torch.device("cuda", 0)
+        # A 16 x 16 square in the z = 0 plane.
+        self.points = torch.tensor([[-8, -8, 0], [8, -8, 0], [8, 8, 0], [-8, 8, 0]], dtype=torch.float32, device=cuda)
+        self.triangles = torch.tensor([[0, 1, 2], [0, 2, 3]], dtype=torch.int32, device=cuda)
+
+    def test_distances_are_in_world_units(self):
+        torch = self.torch
+        handle, distances = nanovdb.tools.cuda.meshToGrid(self.points, self.triangles, voxelSize=0.5, halfWidth=3.0)
+        self.assertIsInstance(handle.deviceGrid(), nanovdb.OnIndexDeviceGrid)
+        self.assertIsInstance(distances, nanovdb.DeviceArray)
+        self.assertEqual(distances.dtype, "<f4")
+        handle.deviceDownload()
+        index = handle.grid()
+        self.assertEqual(distances.shape, (index.valueCount(),))
+        values = torch.from_dlpack(distances)
+        self.assertEqual(values[0].item(), 1.5)  # halfWidth * voxelSize
+        acc = index.getAccessor()
+        for k in (0, 1, 2):
+            self.assertAlmostEqual(values[acc(nanovdb.math.Coord(2, 2, k))].item(), 0.5 * k)
+        # Baked into a float grid through indexToGrid, which reads the DeviceArray through DLPack.
+        floats = nanovdb.tools.cuda.indexToGrid(handle.deviceGrid(), distances)
+        floats.deviceDownload()
+        self.assertAlmostEqual(floats.grid().getAccessor()(nanovdb.math.Coord(2, 2, 2)), 1.0)
+
+    def test_device_array_exports(self):
+        torch = self.torch
+        handle, distances = nanovdb.tools.cuda.meshToGrid(self.points, self.triangles)
+        first = torch.from_dlpack(distances)
+        second = torch.from_dlpack(distances)  # exportable more than once, unlike a bare capsule
+        viewed = torch.as_tensor(distances, device="cuda")  # CUDA array interface
+        self.assertEqual(first.data_ptr(), distances.data())
+        self.assertEqual(viewed.data_ptr(), distances.data())
+        self.assertEqual(distances.__dlpack_device__(), (2, distances.device()))
+        expected = second.cpu()
+        del handle, distances, second, viewed
+        gc.collect()
+        self.assertTrue(torch.equal(first.cpu(), expected))
+
+    def test_checks_its_arguments(self):
+        torch = self.torch
+        for bad in ([[0, 1, 4]], [[0, 1, -1]]):
+            triangles = torch.tensor(bad, dtype=torch.int32, device=self.points.device)
+            self.assertRaises(ValueError, nanovdb.tools.cuda.meshToGrid, self.points, triangles)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.meshToGrid, self.points, self.triangles, voxelSize=0.0)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.meshToGrid, self.points, self.triangles, halfWidth=float("nan"))
+
+
 def np_array(view):
     import numpy as np
     return np.asarray(view)
