@@ -17,8 +17,6 @@
 
 #include <nanovdb/util/Util.h>// for __hostdev__ and lots of other utility functions
 
-#include <type_traits>// for std::is_floating_point (matches long double in addition to float / double)
-
 #if defined(__CUDA_ARCH__)
 #include <cuda/std/limits>// for ::cuda::std::numeric_limits
 #endif
@@ -26,6 +24,30 @@
 namespace nanovdb {// =================================================================
 
 namespace math {// =============================================================
+
+// NVRTC compiles this header without the C++ standard library, so the traits
+// below stand in for <type_traits> and <utility>.
+namespace detail {
+
+/// @brief True for float, double and long double, like std::is_floating_point.
+template<typename T>
+struct IsFloatingPoint
+{
+    static constexpr bool value = util::is_same<T, float, double, long double>::value;
+};
+
+/// @brief A compile-time list of int indices, like std::integer_sequence<int, I...>.
+template<int... I>
+struct IndexSequence {};
+
+/// @brief MakeIndexSequence<N>::type is IndexSequence<0, 1, ..., N-1>, like std::make_integer_sequence.
+/// @note Recurses through @c type rather than a base class, which Doxygen reports as a recursive class relation.
+template<int N, int... I>
+struct MakeIndexSequence { using type = typename MakeIndexSequence<N - 1, N - 1, I...>::type; };
+template<int... I>
+struct MakeIndexSequence<0, I...> { using type = IndexSequence<I...>; };
+
+} // namespace detail
 
 // ----------------------------> Various math functions <-------------------------------------
 
@@ -958,14 +980,14 @@ protected:
     /// N-component constructor. This is constexpr-valid in C++17 without first
     /// value-initializing a result and overwriting it.
     template<typename Derived, typename F, int... I>
-    __hostdev__ static constexpr Derived generate(F f, std::integer_sequence<int, I...>) noexcept
+    __hostdev__ static constexpr Derived generate(F f, detail::IndexSequence<I...>) noexcept
     {
         return Derived(typename Derived::ValueType(f(I))...);
     }
     template<typename Derived, typename F>
     __hostdev__ static constexpr Derived generate(F f) noexcept
     {
-        return generate<Derived>(f, std::make_integer_sequence<int, N>{});
+        return generate<Derived>(f, typename detail::MakeIndexSequence<N>::type{});
     }
 
 public:
@@ -1023,7 +1045,7 @@ public:
     /// since @c 1/s would truncate to zero.
     template<typename Derived>
     __hostdev__ [[nodiscard]] constexpr Derived divideBy(T s) const noexcept {
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             return this->template scale<Derived>(T(1) / s);
         } else {
             return generate<Derived>([&](int i) { return mVec[i] / s; });
@@ -1069,7 +1091,7 @@ public:
     /// Uses the same floating-point reciprocal / integer per-element split as
     /// @c divideBy. @a s is taken by value so @c v /= v[0] is safe.
     __hostdev__ constexpr VecBase& divideAssignScalar(T s) noexcept {
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             return this->scaleAssign(T(1) / s);
         } else {
             for (int i = 0; i < N; ++i) mVec[i] /= s;
@@ -1142,7 +1164,7 @@ public:
     template<typename Result>
     __hostdev__ [[nodiscard]] constexpr Result floorAs() const noexcept {
         Result r{};
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             for (int i = 0; i < N; ++i) r[i] = math::Floor(mVec[i]);
         } else {
             for (int i = 0; i < N; ++i) r[i] = static_cast<int32_t>(mVec[i]);
@@ -1157,7 +1179,7 @@ public:
     template<typename Result>
     __hostdev__ [[nodiscard]] constexpr Result ceilAs() const noexcept {
         Result r{};
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             for (int i = 0; i < N; ++i) r[i] = math::Ceil(mVec[i]);
         } else {
             for (int i = 0; i < N; ++i) r[i] = static_cast<int32_t>(mVec[i]);
@@ -1171,7 +1193,7 @@ public:
     template<typename Result>
     __hostdev__ [[nodiscard]] constexpr Result roundAs() const noexcept {
         Result r{};
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             for (int i = 0; i < N; ++i) r[i] = math::Round(mVec[i]);
         } else {
             for (int i = 0; i < N; ++i) r[i] = static_cast<int32_t>(mVec[i]);
@@ -1380,14 +1402,14 @@ protected:
     /// through its @a Count-element constructor. This is constexpr-valid in C++17
     /// without first value-initializing a result and overwriting it.
     template<typename Result, typename F, int... I>
-    __hostdev__ static constexpr Result generate(F f, std::integer_sequence<int, I...>) noexcept
+    __hostdev__ static constexpr Result generate(F f, detail::IndexSequence<I...>) noexcept
     {
         return Result(typename Result::ValueType(f(I))...);
     }
     template<typename Result, int Count = ROWS * COLS, typename F>
     __hostdev__ static constexpr Result generate(F f) noexcept
     {
-        return generate<Result>(f, std::make_integer_sequence<int, Count>{});
+        return generate<Result>(f, typename detail::MakeIndexSequence<Count>::type{});
     }
 
 public:
@@ -1458,7 +1480,7 @@ public:
     /// since @c 1/s would truncate to zero.
     template<typename Derived>
     __hostdev__ [[nodiscard]] constexpr Derived divideBy(T s) const noexcept {
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             return this->template scale<Derived>(T(1) / s);
         } else {
             return generate<Derived>([&](int i) { return mData[i] / s; });
@@ -1468,7 +1490,7 @@ public:
     /// Uses the same floating-point reciprocal / integer per-element split as
     /// @c divideBy. @a s is taken by value so @c m /= m[0][0] is safe.
     __hostdev__ constexpr MatBase& divideAssignScalar(T s) noexcept {
-        if constexpr (std::is_floating_point<T>::value) {
+        if constexpr (detail::IsFloatingPoint<T>::value) {
             return this->scaleAssign(T(1) / s);
         } else {
             for (int i = 0; i < size(); ++i) mData[i] /= s;
@@ -2220,7 +2242,7 @@ __hostdev__ [[nodiscard]] inline constexpr Vec3T matMult(const double* mat, cons
     const double x = static_cast<double>(xyz[0]);
     const double y = static_cast<double>(xyz[1]);
     const double z = static_cast<double>(xyz[2]);
-    using ValueT = std::decay_t<decltype(xyz[0])>;
+    using ValueT = util::remove_const_t<util::remove_reference_t<decltype(xyz[0])>>;
     return Vec3T(ValueT(x * mat[0] + (y * mat[1] + z * mat[2])),
                  ValueT(x * mat[3] + (y * mat[4] + z * mat[5])),
                  ValueT(x * mat[6] + (y * mat[7] + z * mat[8])));
@@ -2257,7 +2279,7 @@ __hostdev__ [[nodiscard]] inline constexpr Vec3T matMult(const double* mat, cons
     const double x = static_cast<double>(xyz[0]);
     const double y = static_cast<double>(xyz[1]);
     const double z = static_cast<double>(xyz[2]);
-    using ValueT = std::decay_t<decltype(xyz[0])>;
+    using ValueT = util::remove_const_t<util::remove_reference_t<decltype(xyz[0])>>;
     return Vec3T(ValueT(x * mat[0] + (y * mat[1] + (z * mat[2] + vec[0]))),
                  ValueT(x * mat[3] + (y * mat[4] + (z * mat[5] + vec[1]))),
                  ValueT(x * mat[6] + (y * mat[7] + (z * mat[8] + vec[2]))));
@@ -2292,7 +2314,7 @@ __hostdev__ [[nodiscard]] inline constexpr Vec3T matMultT(const double* mat, con
     const double x = static_cast<double>(xyz[0]);
     const double y = static_cast<double>(xyz[1]);
     const double z = static_cast<double>(xyz[2]);
-    using ValueT = std::decay_t<decltype(xyz[0])>;
+    using ValueT = util::remove_const_t<util::remove_reference_t<decltype(xyz[0])>>;
     return Vec3T(ValueT(x * mat[0] + (y * mat[3] + z * mat[6])),
                  ValueT(x * mat[1] + (y * mat[4] + z * mat[7])),
                  ValueT(x * mat[2] + (y * mat[5] + z * mat[8])));
@@ -2321,7 +2343,7 @@ __hostdev__ [[nodiscard]] inline constexpr Vec3T matMultT(const double* mat, con
     const double x = static_cast<double>(xyz[0]);
     const double y = static_cast<double>(xyz[1]);
     const double z = static_cast<double>(xyz[2]);
-    using ValueT = std::decay_t<decltype(xyz[0])>;
+    using ValueT = util::remove_const_t<util::remove_reference_t<decltype(xyz[0])>>;
     return Vec3T(ValueT(x * mat[0] + (y * mat[3] + (z * mat[6] + vec[0]))),
                  ValueT(x * mat[1] + (y * mat[4] + (z * mat[7] + vec[1]))),
                  ValueT(x * mat[2] + (y * mat[5] + (z * mat[8] + vec[2]))));
