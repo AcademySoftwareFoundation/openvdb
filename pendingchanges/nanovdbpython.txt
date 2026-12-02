@@ -9,3 +9,6 @@ NanoVDB:
   - The typed GridHandle accessors (floatGrid(i), doubleGrid(i), int32Grid(i), vec3fGrid(i), rgba8Grid(i) and the deviceXxxGrid(i) variants) are replaced by handle.grid(i) / deviceHandle.deviceGrid(i); the buffer= keyword is gone from nanovdb.io.readGrid(s) and the nanovdb.tools.create* primitive factories, as it already is from their device counterparts; nanovdb.math.cuda.sampleFromVoxels moved to nanovdb.tools.cuda.sampleFromVoxels and the math.cuda submodule is gone.
   - The NodeManagerHandle class and its mgr() method are removed; createNodeManager(grid) returns the typed NodeManager, which keeps its node-index buffer and the source grid alive internally. The opaque HostBuffer Python class is removed.
   - Added a borrowing mergeGrids(const GridHandle<BufferT>* const*, size_t, pool) overload to GridHandle.h; the VectorT overload delegates to it and now returns an empty handle when the inputs hold no grids.
+
+  Bug Fixes:
+  - tools::Extrema and Stats on vector value types store each value's squared length in the type lengthSqr() returns rather than the component type. Rgba8 grids truncated it to uint8_t, so their recorded min/max were arbitrary.

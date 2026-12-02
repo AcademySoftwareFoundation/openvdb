@@ -858,9 +858,13 @@ mergeGrids(const GridHandle<BufferT>* const* handles, size_t count, const Buffer
             size += h.gridSize(n);
         }
     }
-    // A zero-byte buffer can still be non-null, and the GridHandle constructor
-    // would then read a GridData header from it.
-    if (gridCount == 0u) return GridHandle<BufferT>();
+    // A zero-byte HostBuffer can still be non-null, and the GridHandle constructor
+    // would then read a GridData header from it. A cuda::Buffer, which need not be
+    // default-constructible, has null data at zero bytes and falls through to an
+    // empty handle.
+    if constexpr (BufferIsDefaultConstructible<BufferT>::value) {
+        if (gridCount == 0u) return GridHandle<BufferT>();
+    }
     auto buffer = detail::createHostStorage<BufferT>(size, pool);
     void *dst = buffer.data();
     for (size_t i = 0; i < count; ++i) {

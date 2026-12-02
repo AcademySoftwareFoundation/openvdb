@@ -2225,6 +2225,15 @@ class TestCreateNanoGridIndex(unittest.TestCase):
 class TestGridStats(unittest.TestCase):
     """nanovdb.tools.Extrema*, Stats*, updateGridStats, getExtrema."""
 
+    def test_rgba8_extrema_orders_by_length(self):
+        # Squared lengths of Rgba8 lie in [0, 3]; they must not be truncated
+        # to the uint8_t channel type, which would make every value tie.
+        e = nanovdb.tools.RGBA8Extrema()
+        for c in ((10, 10, 10, 255), (200, 0, 0, 255), (100, 100, 100, 255)):
+            e.add(nanovdb.math.Rgba8(*c))
+        self.assertEqual([e.min()[i] for i in range(4)], [10, 10, 10, 255])
+        self.assertEqual([e.max()[i] for i in range(4)], [200, 0, 0, 255])
+
     def _five_voxel_float_grid(self):
         g = nanovdb.tools.build.FloatGrid(0.0, "stats", nanovdb.GridClass.FogVolume)
         for i in range(5):

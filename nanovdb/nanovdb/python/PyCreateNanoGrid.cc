@@ -44,7 +44,7 @@ template<typename BuildT> void defineCreateNanoGrid(nb::module_& m, const char* 
           "Returns a GridHandle owning the freshly-built grid.");
 }
 
-template<typename BufferT> void defineOpenToNanoVDB(nb::module_& m)
+template<typename BufferT> void defineOpenToNanoVDB([[maybe_unused]] nb::module_& m)
 {
 #ifdef NANOVDB_USE_OPENVDB
     m.def("openToNanoVDB", &tools::openToNanoVDB<BufferT>,

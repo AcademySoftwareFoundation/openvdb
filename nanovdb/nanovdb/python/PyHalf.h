@@ -22,7 +22,9 @@ template<> struct type_caster<nanovdb::Half>
 {
     NB_TYPE_CASTER(nanovdb::Half, const_name("float"))
 
-    bool from_python(handle src, uint8_t flags, cleanup_list* cleanup) noexcept
+    // FlagsT is uint8_t before nanobind 3 and uint32_t from 3 on.
+    template<typename FlagsT>
+    bool from_python(handle src, FlagsT flags, cleanup_list* cleanup) noexcept
     {
         make_caster<float> caster;
         if (!caster.from_python(src, flags, cleanup)) return false;

@@ -295,10 +295,6 @@ template<typename BuildT> void defineNanoTree(nb::module_& m, const char* name)
     using TreeT = nanovdb::NanoTree<BuildT>;
     using ValueT = typename TreeT::ValueType;
     using CoordT = typename TreeT::CoordType;
-    using RootT = typename TreeT::RootType;
-    using UpperT = typename TreeT::UpperNodeType;
-    using LowerT = typename TreeT::LowerNodeType;
-    using LeafT = typename TreeT::LeafNodeType;
 
     nb::class_<TreeT>(m, name,
         "Tree — owns the root and provides bulk metadata queries "
