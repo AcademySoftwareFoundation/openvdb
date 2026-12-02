@@ -1025,30 +1025,38 @@ class TestVoxelBlockManager(unittest.TestCase):
     """nanovdb.tools.buildVoxelBlockManager + VoxelBlockManagerHandle +
     decodeInverseMaps.
 
-    NOTE: end-to-end decode verification across every block is intentionally
-    deferred until the Phase 4 build::Grid bindings land. The C++
-    buildVoxelBlockManager has an algorithmic gap when the source OnIndex
-    grid is tile-compressed (blocks not reached by any leaf's iteration
-    sweep are left with uninitialized firstLeafID). The current host-side
-    createFloatGrid + createNanoGridOnIndex path triggers tile compression on
-    uniform regions, so we only exercise decodeBlock(0) here — that block
-    is guaranteed to be covered when the grid's firstOffset is 1. The
-    bindings include a defensive check that raises ValueError if a
-    user hits the uninitialized-block case rather than crashing.
+    The VBM needs an OnIndex grid whose leaves hold its value indices back to
+    back: no active tiles, and no tile or stats values between leaves. The
+    fixture converts a narrow-band level set, which has no active tiles,
+    without stats or tiles.
     """
 
-    def _make_cube_on_index_grid(self):
-        # 21^3 fully-active cube — matches the C++ unit test's input.
+    def _make_on_index_grid(self):
+        src = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        return nanovdb.tools.createNanoGridOnIndex(
+            src.grid(), includeStats=False, includeTiles=False)
+
+    def _make_cube_with_active_tiles(self):
+        # The fully covered 8^3 regions of a 21^3 cube become active tiles.
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(125), nanovdb.math.Coord(145))
-        float_h = nanovdb.tools.createFloatGrid(
-            0.0, "cube", nanovdb.GridClass.Unknown,
-            lambda ijk: 1.0, bbox)
-        return nanovdb.tools.createNanoGridOnIndex(
-            float_h.grid(), includeStats=False, includeTiles=False)
+        return nanovdb.tools.createFloatGrid(
+            0.0, "cube", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+
+    def test_build_rejects_incompatible_grids(self):
+        cube = self._make_cube_with_active_tiles().grid()
+        with_tiles = nanovdb.tools.createNanoGridOnIndex(
+            cube, includeStats=False, includeTiles=False).grid()
+        with self.assertRaises(ValueError):
+            nanovdb.tools.buildVoxelBlockManager(with_tiles)
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20).grid()
+        with_stats = nanovdb.tools.createNanoGridOnIndex(
+            sphere, includeStats=True, includeTiles=False).grid()
+        with self.assertRaises(ValueError):
+            nanovdb.tools.buildVoxelBlockManager(with_stats)
 
     def test_create_on_index_grid(self):
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         self.assertEqual(g.gridType(), nanovdb.GridType.OnIndex)
         self.assertEqual(g.gridClass(), nanovdb.GridClass.IndexGrid)
@@ -1056,7 +1064,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         self.assertTrue(g.isSequential())
 
     def test_build_voxel_block_manager_handle(self):
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
         self.assertGreater(vbm.blockCount(), 0)
@@ -1069,7 +1077,7 @@ class TestVoxelBlockManager(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         # log2_block_width=6 -> JumpMapLength=1.
         vbm6 = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2_block_width=6)
         self.assertEqual(vbm6.log2_block_width, 6)
@@ -1092,7 +1100,7 @@ class TestVoxelBlockManager(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
         leaf_index, voxel_offset = vbm.decodeBlock(g, 0)
@@ -1109,14 +1117,14 @@ class TestVoxelBlockManager(unittest.TestCase):
         self.assertTrue(np.array_equal(voxel_offset, vo_free))
 
     def test_decode_block_out_of_range(self):
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(g)
         with self.assertRaises(IndexError):
             vbm.decodeBlock(g, vbm.blockCount())
 
     def test_log2_block_width_out_of_range(self):
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=5)
@@ -1127,7 +1135,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         # first_offset must satisfy first_offset == 1 (mod BlockWidth).
         # For log2_block_width=6, BlockWidth=64, so 1, 65, 129, ... are valid
         # but 2 is not.
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(
@@ -1143,7 +1151,7 @@ class TestVoxelBlockManager(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
         jm0 = np.asarray(vbm.jumpMap())[0]
@@ -1168,11 +1176,11 @@ class TestVoxelBlockManager(unittest.TestCase):
         # Caller-supplied n_blocks must hold at least
         # ceil((last_offset - first_offset + 1) / BlockWidth) blocks;
         # smaller values would silently truncate coverage.
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         g = h.grid()
-        # The cube grid has ~9261 active voxels, so at log2_block_width=6
-        # (BlockWidth=64) the minimum is roughly 145 blocks. Passing 1
-        # must be rejected.
+        # The fixture has tens of thousands of active voxels, so at
+        # log2_block_width=6 (BlockWidth=64) it needs hundreds of blocks.
+        # Passing 1 must be rejected.
         with self.assertRaises(ValueError):
             nanovdb.tools.buildVoxelBlockManager(
                 g, log2_block_width=6, n_blocks=1)
@@ -1183,40 +1191,22 @@ class TestVoxelBlockManager(unittest.TestCase):
         with self.assertRaises(TypeError):
             nanovdb.tools.buildVoxelBlockManager(h_float.grid())
 
-    def test_untouched_blocks_trip_sentinel_guard(self):
-        # Build the cube VBM and probe every block. The Python binding
-        # prefills firstLeafID with a sentinel (== nLeaves) before calling
-        # the in-place builder, so any block the upstream algorithm doesn't
-        # touch deterministically trips the firstLeafID >= nLeaves guard in
-        # decodeBlock (raising ValueError). The sweep must therefore see
-        # only two outcomes per block: a successful decode or a sentinel
-        # ValueError — no segfaults, no IndexError (those would indicate
-        # block_index out of range, not sentinel), and no silent wrong
-        # decode.
+    def test_every_block_decodes(self):
+        # On a compatible grid the builder writes every block's firstLeafID,
+        # so no slot keeps the binding's sentinel (nLeaves).
         try:
             import numpy as np  # noqa: F401
         except ImportError:
             self.skipTest("numpy not installed")
-        h = self._make_cube_on_index_grid()
-        g = h.grid()
+        g = self._make_on_index_grid().grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(g, log2_block_width=6)
         n_leaves = g.tree().nodeCount(0)
         fl = vbm.firstLeafID()
         for b in range(vbm.blockCount()):
-            slot = int(fl[b])
-            # Slot must be a real leaf id or the sentinel — never garbage.
-            self.assertTrue(slot < n_leaves or slot == n_leaves,
-                f"block {b}: firstLeafID={slot} is neither a real leaf id "
-                f"(< {n_leaves}) nor the sentinel (== {n_leaves}); "
-                "uninitialized memory leaked through.")
-            if slot >= n_leaves:
-                with self.assertRaises(ValueError):
-                    vbm.decodeBlock(g, b)
-            else:
-                # Successful decode path — just confirm the shapes.
-                li, vo = vbm.decodeBlock(g, b)
-                self.assertEqual(li.shape, (64,))
-                self.assertEqual(vo.shape, (64,))
+            self.assertLess(int(fl[b]), n_leaves, f"block {b} was never written")
+            li, vo = vbm.decodeBlock(g, b)
+            self.assertEqual(li.shape, (64,))
+            self.assertEqual(vo.shape, (64,))
 
     def test_default_constructed_handle_returns_empty_arrays(self):
         # A default-constructed VoxelBlockManagerHandle has null backing
@@ -1243,7 +1233,7 @@ class TestVoxelBlockManager(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("numpy not installed")
-        h = self._make_cube_on_index_grid()
+        h = self._make_on_index_grid()
         vbm = nanovdb.tools.buildVoxelBlockManager(h.grid(), log2_block_width=6)
         self.assertGreater(vbm.blockCount(), 0)
         vbm.reset()

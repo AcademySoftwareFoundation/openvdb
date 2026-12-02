@@ -281,29 +281,17 @@ static void defineHandle(nb::module_& toolsModule)
                         "VoxelBlockManagerHandle.decodeBlock(block_index): "
                         "block_index out of range [0, blockCount).");
                 }
-                // Defensive: NanoVDB's buildVoxelBlockManager doesn't always
-                // initialize firstLeafID for blocks where no leaf starts at
-                // a block boundary AND no leaf's iteration sweep reaches
-                // them (e.g. when the source grid is tile-compressed, so
-                // some sequential offsets correspond to tile values rather
-                // than leaf voxels). The slot is then uninitialized memory;
-                // passing it into decodeInverseMaps would lead to an OOB
-                // read of tree.getFirstNode<0>()[garbage]. Catch the case
-                // and raise rather than segfault.
+                // A slot still holding the build's sentinel (nLeaves), or a
+                // leaf id past this grid's leaves (e.g. a handle built for a
+                // different grid), would index past tree.getFirstNode<0>().
                 const uint32_t firstLeafID =
                     self.handle.hostFirstLeafID()[block_index];
                 const uint32_t nLeaves = grid->tree().nodeCount(0);
                 if (firstLeafID >= nLeaves) {
                     throw nb::value_error(
-                        "VoxelBlockManagerHandle.decodeBlock: the VBM's "
-                        "firstLeafID for this block was not initialized by "
-                        "buildVoxelBlockManager (the underlying algorithm "
-                        "doesn't cover blocks that no leaf reaches via its "
-                        "iteration). This typically happens on OnIndex "
-                        "grids built from tile-compressed source grids; "
-                        "until the issue is fixed upstream the workaround "
-                        "is to build the source grid voxel-by-voxel with "
-                        "build::Grid so it stays uncompressed.");
+                        "VoxelBlockManagerHandle.decodeBlock: this block's "
+                        "firstLeafID is past the grid's leaves; was the handle "
+                        "built for this grid?");
                 }
                 return dispatchLog2BlockWidth(self.log2BlockWidth, [&](auto W) {
                     constexpr int LBW = decltype(W)::value;
@@ -347,6 +335,15 @@ static void defineBuild(nb::module_& toolsModule)
                     "layout). NanoVDB grids constructed via "
                     "tools.createNanoGridOnIndex satisfy this by default.");
             }
+            if (!tools::isVoxelBlockManagerCompatible(grid, last_offset)) {
+                throw nb::value_error(
+                    "buildVoxelBlockManager: the grid's leaves must hold its value "
+                    "indices 1..last_offset back to back, so it can have no active "
+                    "tiles, no empty leaves, and no tile or stats values between "
+                    "leaves. Convert a source without active tiles, such as a level "
+                    "set, with tools.createNanoGridOnIndex(src, includeStats=False, "
+                    "includeTiles=False).");
+            }
             return dispatchLog2BlockWidth(log2_block_width, [&](auto W) {
                 constexpr int LBW = decltype(W)::value;
                 using Base = VoxelBlockManagerBase<LBW>;
@@ -385,16 +382,11 @@ static void defineBuild(nb::module_& toolsModule)
                     throw nb::value_error(msg.c_str());
                 }
                 if (n_blocks == 0) n_blocks = minBlocks;
-                // Allocate the metadata buffers ourselves so we can
-                // pre-initialize firstLeafID with a sentinel value before
-                // the in-place builder runs. The C++ allocating overload
-                // calls HostBuffer::create() which returns uninitialized
-                // memory; blocks that the algorithm doesn't touch would
-                // then retain arbitrary values, and our decodeBlock guard
-                // (firstLeafID >= nLeaves) might miss any garbage value
-                // that happens to be < nLeaves. By prefilling with nLeaves
-                // up front, every untouched slot deterministically trips
-                // the guard.
+                // Allocate the metadata buffers ourselves so firstLeafID can be
+                // prefilled with a sentinel (nLeaves) before the in-place
+                // builder runs: HostBuffer::create() returns uninitialized
+                // memory, and a slot the builder never wrote then trips the
+                // decodeBlock guard instead of holding an arbitrary leaf id.
                 auto firstLeafIDBuf = HostBuffer::create(
                     n_blocks * sizeof(uint32_t));
                 auto jumpMapBuf = HostBuffer::create(
@@ -432,7 +424,9 @@ static void defineBuild(nb::module_& toolsModule)
         "last_offset / n_blocks to use the full grid (first active "
         "voxel through grid.activeVoxelCount(), minimum block count). "
         "first_offset, if nonzero, must satisfy first_offset == 1 "
-        "(mod BlockWidth).");
+        "(mod BlockWidth). The grid's leaves must hold its value indices "
+        "1..last_offset back to back (no active tiles, no tile or stats "
+        "values between leaves); otherwise raises ValueError.");
 }
 
 // --------------------- decodeInverseMaps binding --------------------------
