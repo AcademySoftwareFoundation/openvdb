@@ -1651,6 +1651,36 @@ class TestDeviceGridHandle(unittest.TestCase):
             0.0, "f", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
         self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, ints.grid())
 
+    def test_device_side_exports(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        self.assertIsNone(handle.deviceData())
+        self.assertRaises(RuntimeError, handle.__dlpack_device__)
+        self.assertRaises(RuntimeError, handle.__dlpack__)
+        self.assertRaises(RuntimeError, getattr, handle, "__cuda_array_interface__")
+
+        handle.deviceUpload()
+        self.assertEqual(handle.deviceData(), handle.deviceGrid().data())
+        self.assertEqual(handle.__dlpack_device__(), (2, 0))
+        hostBytes = handle.gridData(0)
+        tensor = torch.from_dlpack(handle)  # DLPack
+        self.assertEqual(tensor.dtype, torch.uint8)
+        self.assertEqual(tuple(tensor.shape), (handle.size(),))
+        self.assertEqual(tensor.data_ptr(), handle.deviceData())
+        self.assertEqual(tensor[: len(hostBytes)].cpu().numpy().tobytes(), hostBytes)
+        cai = handle.__cuda_array_interface__
+        self.assertEqual((cai["shape"], cai["typestr"], cai["version"]), ((handle.size(),), "|u1", 3))
+        viewed = torch.as_tensor(handle, device="cuda")  # CUDA array interface
+        self.assertEqual(viewed.data_ptr(), handle.deviceData())
+
+        # The DLPack export keeps the handle, and so its device memory, alive.
+        del handle, viewed
+        gc.collect()
+        self.assertEqual(tensor[: len(hostBytes)].cpu().numpy().tobytes(), hostBytes)
+
     def test_reads_wait_for_a_pending_transfer(self):
         # The next access to the handle waits for a transfer issued with sync=False.
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
