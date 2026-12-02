@@ -43,6 +43,13 @@ struct NoNeighborAccessor
     explicit NoNeighborAccessor(const TreeT&) {}
 };
 
+/// Stands in for a tree::ValueAccessor when a stencil uses a tree::NeighborAccessor
+template<typename TreeT>
+struct NoValueAccessor
+{
+    explicit NoValueAccessor(const TreeT&) {}
+};
+
 } // namespace internal
 
 
@@ -58,7 +65,9 @@ public:
     typedef GridT                                       GridType;
     typedef typename GridT::TreeType                    TreeType;
     typedef typename GridT::ValueType                   ValueType;
-    typedef tree::ValueAccessor<const TreeType, IsSafe> AccessorType;
+    typedef std::conditional_t<IsSafe,
+        tree::ValueAccessor<const TreeType, true>,
+        internal::NoValueAccessor<TreeType>>            AccessorType;
     // A fixed size array lets the compiler keep values in registers. Size is a template
     // argument because the derived class is incomplete here. Size 0 means the size is
     // only known at run time. Buffers of 1 KiB or more use the heap, as they are costly
@@ -231,15 +240,16 @@ public:
     inline const GridType& grid() const { return *mGrid; }
 
     /// @brief Return a const reference to the ValueAccessor
-    /// associated with this Stencil.
+    /// associated with this Stencil. Only available if IsSafe is true.
+    template<bool Safe = IsSafe, std::enable_if_t<Safe, int> = 0>
     inline const AccessorType& accessor() const { return mAcc; }
 
     /// @brief Discard everything cached from the tree. Call this after the
     /// tree has changed, then call moveTo() before reading again.
     inline void clear()
     {
-        mAcc.clear();
-        if constexpr (!IsSafe) mNeighbors.clear();
+        if constexpr (IsSafe) mAcc.clear();
+        else mNeighbors.clear();
         mCenter = Coord::max();
     }
 
