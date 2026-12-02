@@ -39,8 +39,9 @@ namespace pynanovdb {
 ///     whatever device is current.
 ///   - Once a side exists, later transfers copy into its storage rather than
 ///     reallocating it, so grids already handed to Python stay valid.
-///   - A transfer left running by sync=False finishes before its storage is
-///     released or replaced.
+///   - A transfer left running by sync=False finishes before either side is
+///     next read (grid, deviceGrid, withHost) or its storage is released or
+///     replaced, so sync=False only lets other host work overlap the copy.
 ///   - CUDA errors in the handle's own calls raise std::runtime_error, except
 ///     while releasing storage, where they are reported on stderr. Allocating
 ///     a side for the first time, the first copy into it, and freeing device
@@ -62,10 +63,14 @@ public:
     }
 
     /// @brief Takes grids built on the device; the host side stays empty until deviceDownload.
+    ///        The buffer is then freed on the device's default stream, like the
+    ///        handle's transfers, rather than on the stream it was built on.
+    /// @warning Work on the buffer's previous stream must be complete.
     explicit DeviceGridHandle(nanovdb::GridHandle<DeviceBufferT>&& device)
         : mDevice(std::move(device))
         , mDeviceId(mDevice.empty() ? -1 : deviceOf(mDevice.deviceData()))
     {
+        mDevice.buffer().set_stream(cudaStream_t(0));
     }
 
     /// @brief Views a caller's host and device arrays of @a bytes each; the host
@@ -102,6 +107,16 @@ public:
         this->release();
     }
 
+    /// @brief Waits for a transfer left running by sync=False.
+    /// @throw std::runtime_error if that transfer failed
+    void synchronize(const char* caller) const
+    {
+        if (!mInFlight) return;
+        mInFlight = false;
+        DeviceGuard guard(mDeviceId, caller);
+        check(cudaStreamSynchronize(0), caller);
+    }
+
 private:
     // Metadata is the same on both sides; read it from whichever side exists.
     template<typename F>
@@ -116,6 +131,9 @@ public:
     bool     empty() const { return this->meta([](const auto& h) { return h.empty(); }); }
     bool     isPadded() const { return this->meta([](const auto& h) { return h.isPadded(); }); }
     uint32_t gridCount() const { return this->meta([](const auto& h) { return h.gridCount(); }); }
+
+    /// @brief CUDA device of the device side, or -1 before it exists.
+    int deviceId() const { return mDeviceId; }
     uint64_t gridSize(uint32_t n) const
     {
         this->checkIndex(n);
@@ -140,6 +158,7 @@ public:
     template<typename ValueT>
     nanovdb::NanoGrid<ValueT>* grid(uint32_t n)
     {
+        this->synchronize("grid");
         return mExternal ? mExternalHost.template grid<ValueT>(n) : mHost.template grid<ValueT>(n);
     }
 
@@ -148,6 +167,7 @@ public:
     template<typename ValueT>
     nanovdb::NanoGrid<ValueT>* deviceGrid(uint32_t n)
     {
+        this->synchronize("deviceGrid");
         if (!mExternal) return mDevice.template deviceGrid<ValueT>(n);
         const auto* hostGrid = mExternalHost.template grid<ValueT>(n);
         if (hostGrid == nullptr) return nullptr;
@@ -160,6 +180,7 @@ public:
     template<typename F>
     auto withHost(const char* caller, F&& f) const
     {
+        this->synchronize(caller);
         if (mExternal) return f(mExternalHost);
         if (mHost.empty()) {
             throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
@@ -291,15 +312,6 @@ private:
         if (sync) check(cudaStreamSynchronize(0), caller);
     }
 
-    // Waits for a transfer left running by sync=False.
-    void synchronize(const char* caller)
-    {
-        if (!mInFlight) return;
-        mInFlight = false;
-        DeviceGuard guard(mDeviceId, caller);
-        check(cudaStreamSynchronize(0), caller);
-    }
-
     void swap(DeviceGridHandle& other) noexcept
     {
         std::swap(mHost, other.mHost);
@@ -347,7 +359,7 @@ private:
     int                                      mDeviceId = -1; // device of the device side, -1 before it exists
     bool                                     mExternal = false;
     bool                                     mPinned = false; // mHost is registered with cudaHostRegister
-    bool                                     mInFlight = false; // a sync=False transfer was issued on mDeviceId's default stream
+    mutable bool                             mInFlight = false; // a sync=False transfer was issued on mDeviceId's default stream
 };
 
 } // namespace pynanovdb
