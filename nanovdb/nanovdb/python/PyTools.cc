@@ -17,6 +17,7 @@
 #include "cuda/PySignedFloodFill.h"
 #include "cuda/PyDeviceGridChecks.h"
 #include "cuda/PyInjectData.h"
+#include "cuda/PyDeviceGridOps.h"
 #endif
 
 namespace nb = nanobind;
@@ -60,12 +61,17 @@ void defineToolsModule(nb::module_& m)
     defineSignedFloodFill<double>(cudaModule, "signedFloodFill");
 
     definePointsToGrid<math::Rgba8>(cudaModule, "pointsToRGBA8Grid");
+    defineVoxelsToGrid<ValueOnIndex>(cudaModule, "voxelsToOnIndexGrid");
+    defineVoxelsToGrid<ValueIndex>(cudaModule, "voxelsToIndexGrid");
+    defineWorldPointsToGrid<float>(cudaModule, "pointsToGrid");
+    defineWorldPointsToGrid<double>(cudaModule, "pointsToGrid");
 
     defineSampleFromVoxels<float>(cudaModule, "sampleFromVoxels");
     defineSampleFromVoxels<double>(cudaModule, "sampleFromVoxels");
 
     defineDeviceGridChecks(cudaModule);
     defineInjectData(cudaModule);
+    defineDeviceGridOps(cudaModule);
 #endif
 }
 

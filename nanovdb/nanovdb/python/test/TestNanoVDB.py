@@ -1972,6 +1972,120 @@ class TestInjectData(unittest.TestCase):
         self.assertRaises(ValueError, nanovdb.tools.cuda.injectGridMask, self.grid, self.grid, fromGrid[:-1])
 
 
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestDeviceGridOps(unittest.TestCase):
+    """tools.cuda converters and the topology tools, checked on the downloaded host grids."""
+
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        self.torch = torch
+        self.cuda = torch.device("cuda", 0)
+
+    def _voxels(self, coords):
+        tensor = self.torch.tensor(coords, dtype=self.torch.int32, device=self.cuda)
+        return nanovdb.tools.cuda.voxelsToOnIndexGrid(tensor)
+
+    def _activeCount(self, handle):
+        handle.deviceDownload()
+        return handle.grid().activeVoxelCount()
+
+    def _cube(self, n, origin=0):
+        return [[origin + i, origin + j, origin + k] for i in range(n) for j in range(n) for k in range(n)]
+
+    def test_voxels_and_points_to_grid(self):
+        torch = self.torch
+        coords = torch.tensor([[0, 0, 0], [1, 2, 3], [1, 2, 3], [40, 0, 0]], dtype=torch.int32, device=self.cuda)
+        handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords, voxelSize=0.5)
+        self.assertIsInstance(handle.deviceGrid(), nanovdb.OnIndexDeviceGrid)
+        self.assertEqual(self._activeCount(handle), 3)
+        self.assertEqual(handle.grid().voxelSize()[0], 0.5)
+        self.assertIsInstance(nanovdb.tools.cuda.voxelsToIndexGrid(coords).deviceGrid(), nanovdb.IndexDeviceGrid)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.voxelsToOnIndexGrid, coords, voxelSize=-1.0)
+        for dtype in (torch.float32, torch.float64):
+            points = torch.tensor([[0.1, 0.2, 0.3], [5.0, 5.0, 5.0]], dtype=dtype, device=self.cuda)
+            pointGrid = nanovdb.tools.cuda.pointsToGrid(points, 0.5)
+            self.assertIsInstance(pointGrid.deviceGrid(), nanovdb.PointDeviceGrid)
+            pointGrid.deviceDownload()
+            self.assertEqual(pointGrid.grid().pointCount(), 2)
+
+    def test_dilate_coarsen_refine(self):
+        single = self._voxels([[8, 8, 8]])
+        self.assertEqual(self._activeCount(nanovdb.tools.cuda.dilateGrid(single.deviceGrid(), 6)), 7)
+        self.assertEqual(self._activeCount(nanovdb.tools.cuda.dilateGrid(single.deviceGrid())), 27)
+        for neighbors in (18, 7):
+            self.assertRaises(ValueError, nanovdb.tools.cuda.dilateGrid, single.deviceGrid(), neighbors)
+        self.assertEqual(self._activeCount(nanovdb.tools.cuda.refineGrid(single.deviceGrid())), 8)
+        block = self._voxels(self._cube(2, origin=8))
+        self.assertEqual(self._activeCount(nanovdb.tools.cuda.coarsenGrid(block.deviceGrid())), 1)
+
+    def test_prune_and_merge(self):
+        torch = self.torch
+        a = self._voxels(self._cube(3))
+        b = self._voxels(self._cube(3, origin=2))
+        merged = nanovdb.tools.cuda.mergeGrids([a.deviceGrid(), b.deviceGrid()])
+        self.assertEqual(self._activeCount(merged), 27 + 27 - 1)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.mergeGrids, [])
+        a.deviceDownload()
+        leaves = a.grid().tree().nodeCount(0)
+        masks = torch.zeros(leaves * 8, dtype=torch.uint64, device=self.cuda)
+        nanovdb.tools.cuda.injectGridMask(a.deviceGrid(), a.deviceGrid(), masks)
+        self.assertEqual(self._activeCount(nanovdb.tools.cuda.pruneGrid(a.deviceGrid(), masks)), 27)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.pruneGrid, a.deviceGrid(), masks[:-1])
+
+    def test_index_to_grid(self):
+        torch = self.torch
+        index = self._voxels([[0, 0, 0], [1, 2, 3], [40, 0, 0]])
+        index.deviceDownload()
+        valueCount = index.grid().valueCount()
+        values = torch.arange(valueCount, dtype=torch.float32, device=self.cuda)
+        floats = nanovdb.tools.cuda.indexToGrid(index.deviceGrid(), values)
+        self.assertIsInstance(floats.deviceGrid(), nanovdb.FloatDeviceGrid)
+        floats.deviceDownload()
+        ijk = nanovdb.math.Coord(1, 2, 3)
+        self.assertEqual(floats.grid().getAccessor()(ijk), float(index.grid().getAccessor()(ijk)))
+        vectors = torch.zeros((valueCount, 3), dtype=torch.float64, device=self.cuda)
+        self.assertIsInstance(nanovdb.tools.cuda.indexToGrid(index.deviceGrid(), vectors).deviceGrid(),
+                              nanovdb.Vec3dDeviceGrid)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.indexToGrid, index.deviceGrid(), values[:-1])
+
+    # tools::cuda::indexToGrid keeps the source's IndexGrid class and grid size
+    # until #2452; drop expectedFailure once this branch includes it.
+    @unittest.expectedFailure
+    def test_index_to_grid_output_is_valid(self):
+        torch = self.torch
+        index = self._voxels([[0, 0, 0], [1, 2, 3], [40, 0, 0]])
+        index.deviceDownload()
+        values = torch.zeros(index.grid().valueCount(), dtype=torch.float32, device=self.cuda)
+        floats = nanovdb.tools.cuda.indexToGrid(index.deviceGrid(), values)
+        self.assertTrue(nanovdb.tools.cuda.isValid(floats.deviceGrid(), nanovdb.CheckMode.Full))
+
+    def test_add_blind_data(self):
+        torch = self.torch
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        handle.deviceUpload()
+        data = torch.arange(10, dtype=torch.float32, device=self.cuda)
+        out = nanovdb.tools.cuda.addBlindData(handle.deviceGrid(), data, name="channel")
+        out.deviceDownload()
+        grid = out.grid()
+        self.assertEqual(grid.blindDataCount(), 1)
+        self.assertEqual(grid.blindMetaData(0).name(), "channel")
+        self.assertEqual(list(np_array(grid.getBlindData(0))), list(range(10)))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.addBlindData, handle.deviceGrid(), data, name="x" * 256)
+
+
+def np_array(view):
+    import numpy as np
+    return np.asarray(view)
+
+
 class TestSampleFromPoints(unittest.TestCase):
     def test_sample_from_points_checks_arrays(self):
         try:
