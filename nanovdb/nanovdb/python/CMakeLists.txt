@@ -34,6 +34,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     cuda/PyDeviceGridChecks.cu
     cuda/PyDeviceGridHandle.cu
     cuda/PyDeviceGridOps.cu
+    cuda/PyDeviceVoxelBlockManager.cu
     cuda/PyInjectData.cu
     cuda/PyMeshToGrid.cu
     cuda/PyPointsToGrid.cu

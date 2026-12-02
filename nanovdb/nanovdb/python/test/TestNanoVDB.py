@@ -2141,6 +2141,91 @@ class TestMeshToGrid(unittest.TestCase):
         self.assertRaises(ValueError, nanovdb.tools.cuda.meshToGrid, self.points, self.triangles, halfWidth=float("nan"))
 
 
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestDeviceVoxelBlockManager(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy as np
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch or NumPy not found")
+        self.np, self.torch = np, torch
+        cuda = torch.device("cuda", 0)
+        # A narrow-band shell of voxels: several leaves, partly filled.
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 12).grid()
+        acc = sphere.getAccessor()
+        coords = [[i, j, k] for i in range(-15, 16) for j in range(-15, 16) for k in range(-15, 16)
+                  if acc.isActive(nanovdb.math.Coord(i, j, k))]
+        self.handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(torch.tensor(coords, dtype=torch.int32, device=cuda))
+        self.handle.deviceDownload()
+        self.grid = self.handle.deviceGrid()
+        self.host = self.handle.grid()
+        self.valueCount = self.host.valueCount()
+        self.cuda = cuda
+
+    def _toNumpy(self, deviceArray):
+        return self.torch.from_dlpack(deviceArray).cpu().numpy()
+
+    def test_matches_the_host_build(self):
+        np = self.np
+        for width in (6, 7, 9):
+            device = nanovdb.tools.cuda.buildVoxelBlockManager(self.grid, log2BlockWidth=width)
+            host = nanovdb.tools.buildVoxelBlockManager(self.host, log2BlockWidth=width)
+            self.assertEqual((device.blockCount(), device.firstOffset(), device.lastOffset()),
+                             (host.blockCount(), host.firstOffset(), host.lastOffset()))
+            self.assertEqual(device.jumpMapLength, host.jumpMapLength)
+            self.assertTrue(np.array_equal(self._toNumpy(device.firstLeafID()), np.asarray(host.firstLeafID())))
+            self.assertTrue(np.array_equal(self._toNumpy(device.jumpMap()), np.asarray(host.jumpMap())))
+
+    def test_views_outlive_reset(self):
+        np = self.np
+        vbm = nanovdb.tools.cuda.buildVoxelBlockManager(self.grid)
+        view = vbm.firstLeafID()
+        expected = self._toNumpy(view)
+        vbm.reset()
+        self.assertFalse(vbm)
+        self.assertEqual(vbm.firstLeafID().shape, (0,))
+        gc.collect()
+        self.assertTrue(np.array_equal(self._toNumpy(view), expected))
+
+    def test_checks_its_arguments(self):
+        build = nanovdb.tools.cuda.buildVoxelBlockManager
+        self.assertRaises(ValueError, build, self.grid, nBlocks=1)
+        self.assertRaises(ValueError, build, self.grid, firstOffset=2)
+        self.assertRaises(ValueError, build, self.grid, log2BlockWidth=5)
+        # Per-node stats take value indices of their own.
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 12)
+        withStats = nanovdb.tools.createNanoGridOnIndex(sphere.grid(), includeStats=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            fileName = os.path.join(tmp, "stats.nvdb")
+            nanovdb.io.writeGrid(fileName, withStats)
+            statsHandle = nanovdb.io.deviceReadGrid(fileName)
+        statsHandle.deviceUpload()
+        self.assertRaises(ValueError, build, statsHandle.deviceGrid())
+
+    def test_active_voxel_coords_and_box_stencil(self):
+        torch = self.torch
+        coords = torch.zeros((self.valueCount, 3), dtype=torch.int32, device=self.cuda)
+        nanovdb.tools.cuda.activeVoxelCoords(self.grid, coords)
+        values = torch.arange(self.valueCount, dtype=torch.float32, device=self.cuda)
+        table = torch.zeros((self.valueCount, 27), dtype=torch.float32, device=self.cuda)
+        nanovdb.tools.cuda.gatherBoxStencil(self.grid, values, table)
+        coords, table = coords.cpu().tolist(), table.cpu()
+        acc = self.host.getAccessor()
+        for k in range(1, self.valueCount, 97):
+            ijk = nanovdb.math.Coord(*coords[k])
+            self.assertEqual(acc(ijk), k)
+            self.assertEqual(table[k, 13].item(), k)  # the voxel itself
+            plusX = nanovdb.math.Coord(coords[k][0] + 1, coords[k][1], coords[k][2])
+            self.assertEqual(table[k, 22].item(), acc(plusX) if acc.isActive(plusX) else 0)
+        self.assertRaises(ValueError, nanovdb.tools.cuda.gatherBoxStencil, self.grid, values[:-1], table.cuda())
+
+
 def np_array(view):
     import numpy as np
     return np.asarray(view)
