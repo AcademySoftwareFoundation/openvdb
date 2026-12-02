@@ -177,6 +177,14 @@ public:
         return reinterpret_cast<nanovdb::NanoGrid<ValueT>*>(mExternalDevice.data() + offset);
     }
 
+    /// @brief Start of the device side, or nullptr before it exists; waits for a pending transfer.
+    void* deviceData() const
+    {
+        this->synchronize("deviceData");
+        if (mExternal) return mExternalDevice.data();
+        return mDevice.empty() ? nullptr : const_cast<void*>(mDevice.deviceData());
+    }
+
     /// @brief Calls @a f with the host-side handle, for the readers and writers of host grids.
     /// @throw std::runtime_error if there is no host copy
     template<typename F>

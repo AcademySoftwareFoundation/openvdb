@@ -9,8 +9,8 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
-#include <cstdint> // for uintptr_t
-#include <stdexcept> // for std::invalid_argument
+#include <cstdint> // for uintptr_t, uint8_t
+#include <stdexcept> // for std::invalid_argument, std::runtime_error
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -53,6 +53,25 @@ void defineDeviceGrids(nb::module_& m)
 #define NANOVDB_PY_FOR_EACH_READONLY_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
 #include "../BuildTypes.def"
 #undef NANOVDB_PY_DEVICE_GRID
+}
+
+// DLPack's device type for CUDA memory (kDLCUDA).
+constexpr int kDLCUDA = 2;
+
+// The device side as a 1-D uint8 array that keeps the handle alive, for the
+// DLPack and CUDA array interface exports.
+// @throw std::runtime_error if the handle has no device copy
+nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> deviceArray(nb::handle self, const char* caller)
+{
+    const auto& handle = nb::cast<const DeviceGridHandle&>(self);
+    void*       data = handle.deviceData();
+    if (data == nullptr) {
+        throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
+                                 ": the handle has no device copy of its grids; call deviceUpload() first");
+    }
+    const size_t shape[1] = {size_t(handle.bufferSize())};
+    return nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda>(
+        data, 1, shape, self, nullptr, nb::dtype<uint8_t>(), kDLCUDA, handle.deviceId());
 }
 
 } // namespace
@@ -164,6 +183,54 @@ void defineDeviceGridHandle(nb::module_& m)
              "nanovdb.tools.cuda functions. Returns None if n is out of range, "
              "the BuildT is not bound in Python, or the handle has no device "
              "copy yet. The returned grid keeps this handle alive.")
+        .def(
+            "deviceData",
+            [](const HandleT& handle) -> nb::object {
+                void* data = handle.deviceData();
+                return data ? nb::int_(reinterpret_cast<uintptr_t>(data)) : nb::none();
+            },
+            "Device address of the device side, as an int, or None before it "
+            "exists. The device side is bufferSize() bytes holding gridCount() "
+            "grids back to back.")
+        .def_prop_ro(
+            "__cuda_array_interface__",
+            [](nb::handle self) {
+                const auto array = deviceArray(self, "__cuda_array_interface__");
+                nb::dict cai;
+                cai["shape"] = nb::make_tuple(array.shape(0));
+                cai["typestr"] = "|u1";
+                cai["data"] = nb::make_tuple(reinterpret_cast<uintptr_t>(array.data()), false);
+                cai["version"] = 3;
+                cai["strides"] = nb::none();
+                cai["stream"] = 1; // the legacy default stream, which all transfers use
+                return cai;
+            },
+            "CUDA array interface (version 3) for the device side as a 1-D "
+            "uint8 array, e.g. for cupy.asarray(handle) or "
+            "numba.cuda.as_cuda_array(handle). Raises RuntimeError if the "
+            "handle has no device copy.")
+        .def(
+            "__dlpack__",
+            // A framework-less ndarray casts to an unversioned "dltensor"
+            // capsule, a valid answer to any DLPack request. The data is ready
+            // on every stream, so stream and max_version need no handling.
+            [](nb::handle self, nb::args, nb::kwargs) { return nb::cast(deviceArray(self, "__dlpack__")); },
+            "DLPack export of the device side as a 1-D uint8 array, e.g. for "
+            "torch.from_dlpack(handle). The data is ready on any stream: "
+            "transfers and tools finish before they return. The array keeps "
+            "the handle alive. Raises RuntimeError if the handle has no "
+            "device copy.")
+        .def(
+            "__dlpack_device__",
+            [](const HandleT& handle) {
+                if (handle.deviceId() < 0) {
+                    throw std::runtime_error(
+                        "DeviceGridHandle.__dlpack_device__: the handle has no device copy of its grids; "
+                        "call deviceUpload() first");
+                }
+                return nb::make_tuple(kDLCUDA, handle.deviceId());
+            },
+            "DLPack device (kDLCUDA, device id) of the device side.")
         .def("deviceUpload", &HandleT::upload, "sync"_a = true,
              "Copy the host-side grids to the device, allocating the device "
              "side on the current device the first time. Later transfers "
