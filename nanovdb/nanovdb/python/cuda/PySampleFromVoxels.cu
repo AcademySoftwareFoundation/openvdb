@@ -85,12 +85,6 @@ constexpr unsigned int numThreads = 128;
 
 unsigned int blocksFor(unsigned int numPoints) { return (numPoints + numThreads - 1) / numThreads; }
 
-void finish()
-{
-    checkCuda(cudaGetLastError(), "sampleFromVoxels");
-    checkCuda(cudaStreamSynchronize(0), "sampleFromVoxels");
-}
-
 } // namespace
 
 template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char* name)
@@ -102,7 +96,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             if (numPoints == 0) return;
             DeviceGuard guard(grid.device, "sampleFromVoxels");
             sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data());
-            finish();
+            finish(cudaStream_t(0), "sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
@@ -116,7 +110,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             if (numPoints == 0) return;
             DeviceGuard guard(grid.device, "sampleFromVoxels");
             sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data(), gradients.data());
-            finish();
+            finish(cudaStream_t(0), "sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
