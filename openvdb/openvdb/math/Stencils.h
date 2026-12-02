@@ -59,11 +59,13 @@ public:
     typedef typename GridT::TreeType                    TreeType;
     typedef typename GridT::ValueType                   ValueType;
     typedef tree::ValueAccessor<const TreeType, IsSafe> AccessorType;
-    // A fixed size lets the compiler keep the values in registers. The size is a
-    // template argument since the derived class is incomplete here. A Size of 0
-    // is for a stencil whose size is only known at run time or is deemed too large
-    // for storing on the stack. The default remains to use heap storage.
-    typedef std::conditional_t<(Size > 0),
+    // A fixed size array lets the compiler keep values in registers. Size is a template
+    // argument because the derived class is incomplete here. Size 0 means the size is
+    // only known at run time. Buffers of 1 KiB or more use the heap, as they are costly
+    // to move and to keep on the stack.
+    static constexpr bool UseArray = (Size > 0) &&
+        (sizeof(ValueType) * size_t(Size > 0 ? Size : 1) < 1024);
+    typedef std::conditional_t<UseArray,
         std::array<ValueType, size_t(Size > 0 ? Size : 1)>,
         std::vector<ValueType>>                         BufferType;
 
@@ -245,7 +247,22 @@ protected:
     using NeighborAccessorType = std::conditional_t<IsSafe,
         internal::NoNeighborAccessor<TreeType>, tree::NeighborAccessor<const TreeType>>;
 
-    // Constructor is protected to prevent direct instantiation.
+    // Constructors are protected to prevent direct instantiation.
+
+    /// Constructor for a stencil with a size known at compile time
+    template<int S = Size, std::enable_if_t<(S > 0), int> = 0>
+    explicit BaseStencil(const GridType& grid)
+        : mGrid(&grid)
+        , mAcc(grid.tree())
+        , mNeighbors(grid.tree())
+        , mValues(makeBuffer(Size))
+        , mCenter(Coord::max())
+    {
+        static_assert(DerivedType::SIZE == Size, "the stencil size must match SIZE");
+    }
+
+    /// Constructor for a stencil with a size only known at run time
+    template<int S = Size, std::enable_if_t<(S == 0), int> = 0>
     BaseStencil(const GridType& grid, int size)
         : mGrid(&grid)
         , mAcc(grid.tree())
@@ -253,15 +270,11 @@ protected:
         , mValues(makeBuffer(size))
         , mCenter(Coord::max())
     {
-        if constexpr (Size > 0) {
-            static_assert(DerivedType::SIZE == Size, "the stencil size must match SIZE");
-        }
     }
 
     static BufferType makeBuffer(int size)
     {
-        if constexpr (Size > 0) {
-            OPENVDB_ASSERT(size == Size);
+        if constexpr (UseArray) {
             return BufferType{};
         } else {
             return BufferType(size);
@@ -420,7 +433,7 @@ public:
 
     static const int SIZE = 7;
 
-    SevenPointStencil(const GridT& grid): BaseType(grid, SIZE) {}
+    SevenPointStencil(const GridT& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -473,7 +486,7 @@ public:
 
     static const int SIZE = 8;
 
-    BoxStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    BoxStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -643,7 +656,7 @@ public:
 
     static const int SIZE = 19;
 
-    SecondOrderDenseStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    SecondOrderDenseStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -722,7 +735,7 @@ public:
 
     static const int SIZE = 13;
 
-    ThirteenPointStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    ThirteenPointStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -841,12 +854,10 @@ namespace { // anonymous namespace for stencil-layout map
 
 template<typename GridT, bool IsSafe = true>
 class FourthOrderDenseStencil
-    : public BaseStencil<FourthOrderDenseStencil<GridT, IsSafe>, GridT, IsSafe>
+    : public BaseStencil<FourthOrderDenseStencil<GridT, IsSafe>, GridT, IsSafe, 61>
 {
     typedef FourthOrderDenseStencil<GridT, IsSafe> SelfT;
-    // Not setting Size=61 here means that the BaseStencil data is stored
-    // in a std::vector and not a std::array.
-    typedef BaseStencil<SelfT, GridT, IsSafe>   BaseType;
+    typedef BaseStencil<SelfT, GridT, IsSafe, 61> BaseType;
 public:
     typedef GridT                                  GridType;
     typedef typename GridT::TreeType               TreeType;
@@ -854,7 +865,7 @@ public:
 
     static const int SIZE = 61;
 
-    FourthOrderDenseStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    FourthOrderDenseStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -992,7 +1003,7 @@ public:
 
     static const int SIZE = 19;
 
-    NineteenPointStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    NineteenPointStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -1196,12 +1207,10 @@ namespace { // anonymous namespace for stencil-layout map
 
 template<typename GridT, bool IsSafe = true>
 class SixthOrderDenseStencil
-    : public BaseStencil<SixthOrderDenseStencil<GridT, IsSafe>, GridT, IsSafe>
+    : public BaseStencil<SixthOrderDenseStencil<GridT, IsSafe>, GridT, IsSafe, 127>
 {
     typedef SixthOrderDenseStencil<GridT, IsSafe> SelfT;
-    // Not setting Size=127 here means that the BaseStencil data is stored
-    // in a std::vector and not a std::array.
-    typedef BaseStencil<SelfT, GridT, IsSafe>     BaseType;
+    typedef BaseStencil<SelfT, GridT, IsSafe, 127> BaseType;
 public:
     typedef GridT                                 GridType;
     typedef typename GridT::TreeType              TreeType;
@@ -1209,7 +1218,7 @@ public:
 
     static const int SIZE = 127;
 
-    SixthOrderDenseStencil(const GridType& grid): BaseType(grid, SIZE) {}
+    SixthOrderDenseStencil(const GridType& grid): BaseType(grid) {}
 
     /// Return linear offset for the specified stencil point relative to its center
     template<int i, int j, int k>
@@ -1403,14 +1412,14 @@ public:
     static const int SIZE = 7;
 
     GradStencil(const GridType& grid)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , mInv2Dx(ValueType(0.5 / grid.voxelSize()[0]))
         , mInvDx2(ValueType(4.0 * mInv2Dx * mInv2Dx))
     {
     }
 
     GradStencil(const GridType& grid, Real dx)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , mInv2Dx(ValueType(0.5 / dx))
         , mInvDx2(ValueType(4.0 * mInv2Dx * mInv2Dx))
     {
@@ -1536,7 +1545,7 @@ public:
     static const int SIZE = 19;
 
     WenoStencil(const GridType& grid)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , _mDx2(ValueType(math::Pow2(grid.voxelSize()[0])))
         , mInv2Dx(ValueType(0.5 / grid.voxelSize()[0]))
         , mInvDx2(ValueType(1.0 / _mDx2))
@@ -1545,7 +1554,7 @@ public:
     }
 
     WenoStencil(const GridType& grid, Real dx)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , _mDx2(ValueType(dx * dx))
         , mInv2Dx(ValueType(0.5 / dx))
         , mInvDx2(ValueType(1.0 / _mDx2))
@@ -1685,14 +1694,14 @@ public:
      static const int SIZE = 19;
 
     CurvatureStencil(const GridType& grid)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , mInv2Dx(ValueType(0.5 / grid.voxelSize()[0]))
         , mInvDx2(ValueType(4.0 * mInv2Dx * mInv2Dx))
     {
     }
 
     CurvatureStencil(const GridType& grid, Real dx)
-        : BaseType(grid, SIZE)
+        : BaseType(grid)
         , mInv2Dx(ValueType(0.5 / dx))
         , mInvDx2(ValueType(4.0 * mInv2Dx * mInv2Dx))
     {
