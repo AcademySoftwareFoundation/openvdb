@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "PySampleFromVoxels.h"
 #include "PyCudaUtil.h"
+#include "PyDeviceGridHandle.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
 
-#include <cstdint> // for UINT32_MAX
+#include <cstdint> // for UINT32_MAX, uint64_t, uintptr_t
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/math/SampleFromVoxels.h>
@@ -83,7 +84,7 @@ unsigned int checkInputs(const PointsT<BuildT>& points, const DeviceGrid<BuildT>
 
 constexpr unsigned int numThreads = 128;
 
-unsigned int blocksFor(unsigned int numPoints) { return (numPoints + numThreads - 1) / numThreads; }
+unsigned int blocksFor(unsigned int numPoints) { return unsigned((uint64_t(numPoints) + numThreads - 1) / numThreads); }
 
 } // namespace
 
@@ -91,31 +92,40 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
 {
     m.def(
         name,
-        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values) {
+        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, uintptr_t stream) {
             const unsigned int numPoints = checkInputs(points, grid, values);
             if (numPoints == 0) return;
-            DeviceGuard guard(grid.device, "sampleFromVoxels");
-            sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data());
-            finish(cudaStream_t(0), "sampleFromVoxels");
+            DeviceGridScope        scope(grid, "sampleFromVoxels");
+            nb::gil_scoped_release release;
+            const cudaStream_t     s = toStream(stream, grid.device, "sampleFromVoxels");
+            sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data());
+            finish(s, "sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
         "values"_a,
+        "stream"_a = 0,
         "Trilinearly sample the device grid at each world-space point (an (N, 3) "
-        "CUDA array) into values (N or more entries). Returns once done.");
+        "CUDA array) into values (N or more entries). stream is a CUDA stream "
+        "handle as an int (0 for the default stream). Returns once done.");
     m.def(
         name,
-        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, PointsT<BuildT> gradients) {
+        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, PointsT<BuildT> gradients,
+           uintptr_t stream) {
             const unsigned int numPoints = checkInputs(points, grid, values, gradients);
             if (numPoints == 0) return;
-            DeviceGuard guard(grid.device, "sampleFromVoxels");
-            sampleFromVoxels<<<blocksFor(numPoints), numThreads>>>(numPoints, points.data(), grid.grid(), values.data(), gradients.data());
-            finish(cudaStream_t(0), "sampleFromVoxels");
+            DeviceGridScope        scope(grid, "sampleFromVoxels");
+            nb::gil_scoped_release release;
+            const cudaStream_t     s = toStream(stream, grid.device, "sampleFromVoxels");
+            sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data(),
+                                                                         gradients.data());
+            finish(s, "sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
         "values"_a,
         "gradients"_a,
+        "stream"_a = 0,
         "Trilinearly sample the device grid and its world-space gradient at each "
         "world-space point into values (N or more) and gradients ((N or more, 3)). "
         "Returns once done.");

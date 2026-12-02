@@ -43,7 +43,7 @@ def _require_cupy(test):
     return cp
 
 
-def _on_device(host_handle):
+def _on_device(host_handle, sync=True):
     """A DeviceGridHandle holding host_handle's grids on both sides."""
     tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
     tmp.close()
@@ -52,7 +52,7 @@ def _on_device(host_handle):
         handle = nanovdb.io.deviceReadGrid(tmp.name)
     finally:
         os.unlink(tmp.name)
-    handle.deviceUpload()
+    handle.deviceUpload(sync=sync)
     return handle
 
 
@@ -121,16 +121,13 @@ class TestDeviceGridHandleExports(unittest.TestCase):
     def test_export_waits_for_an_async_upload(self):
         cp = _require_cupy(self)
         host = nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0)
-        tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-        tmp.close()
-        try:
-            nanovdb.io.writeGrid(tmp.name, host)
-            handle = nanovdb.io.deviceReadGrid(tmp.name)
-        finally:
-            os.unlink(tmp.name)
-        handle.deviceUpload(sync=False)
-        # The export waits for the pending copy; no explicit synchronization.
-        self.assertEqual(bytes(cp.asnumpy(cp.asarray(handle)[: handle.gridSize(0)])), handle.gridData(0))
+        expected = bytes(host.gridData(0))
+        handle = _on_device(host, sync=False)
+        # Read back on a stream not ordered after the copy, so only the export's
+        # own wait for the pending transfer orders the read.
+        with cp.cuda.Stream(non_blocking=True):
+            got = bytes(cp.asnumpy(cp.asarray(handle)[: len(expected)]))
+        self.assertEqual(got, expected)
 
     def test_device_grid_pointer_reads_the_grid_header(self):
         cp = _require_cupy(self)
@@ -226,7 +223,7 @@ class TestValueTypes(unittest.TestCase):
         src = self._encode(cp.asnumpy(srcCoords[1:]).astype(np.int64))
         dst = self._encode(cp.asnumpy(dstCoords[1:]).astype(np.int64))
         inSrc = (cp.asnumpy(dstCoords[1:]) < 4).all(axis=1)
-        for dtype in (cp.float32, cp.int32, cp.uint32):
+        for dtype in (cp.float32, cp.float64, cp.int32, cp.uint32):
             with self.subTest(dtype=cp.dtype(dtype).name):
                 srcValues = cp.zeros((ns + 1, 2), dtype=dtype)
                 srcValues[1:, 0] = cp.asarray(src, dtype=dtype)
@@ -268,19 +265,37 @@ class TestStreams(unittest.TestCase):
     def test_tools_on_a_non_blocking_stream(self):
         cp = _require_cupy(self)
         stream = cp.cuda.Stream(non_blocking=True)
-        points = cp.asarray([[0, 0, 0], [2, 2, 2]], dtype=cp.float32)
+        # The inputs are made on the same stream, so only the tools order the work.
+        with stream:
+            points = cp.asarray([[0, 0, 0], [2, 2, 2]], dtype=cp.float32)
+            coords = cp.asarray(_block(4), dtype=cp.int32)
         pointGrid = nanovdb.tools.cuda.pointsToGrid(points, 1.0, stream.ptr)
         self.assertEqual(pointGrid.gridType(0), nanovdb.GridType.PointIndex)
-        coords = cp.asarray(_block(4), dtype=cp.int32)
         handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords, 1.0, stream.ptr)
         grid = handle.deviceGrid(0)
         handle.deviceDownload()
         n = handle.grid(0).activeVoxelCount()
-        values = cp.arange(n + 1, dtype=cp.float32)
-        table = cp.empty((n + 1, 27), dtype=cp.float32)
+        with stream:
+            values = cp.arange(n + 1, dtype=cp.float32)
+            table = cp.empty((n + 1, 27), dtype=cp.float32)
         nanovdb.tools.cuda.gatherBoxStencil(grid, values, table, stream=stream.ptr)
         # No synchronization of stream: the gather has finished when it returns.
         self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
+
+    def test_level_set_tools_on_a_non_blocking_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        nanovdb.tools.cuda.signedFloodFill(grid, stream=stream.ptr)
+        with stream:
+            points = cp.asarray([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0]], dtype=cp.float32)
+            values = cp.zeros(3, dtype=cp.float32)
+        nanovdb.tools.cuda.sampleFromVoxels(points, grid, values, stream=stream.ptr)
+        inside, surface, outside = cp.asnumpy(values).tolist()
+        self.assertLess(inside, 0.0)
+        self.assertAlmostEqual(surface, 0.0, places=4)
+        self.assertGreater(outside, 0.0)
 
 
 @CUDA_REQUIRED
@@ -291,7 +306,7 @@ class TestArgumentChecks(unittest.TestCase):
     def test_short_arrays(self):
         cp = _require_cupy(self)
         _, grid, n, _ = _onindex_from_coords(cp, _block(6))
-        masks = cp.zeros((n + 1) * 8, dtype=cp.uint64)
+        masks = cp.zeros((n + 1) * nanovdb.LeafMask.wordCount(), dtype=cp.uint64)
         self.assertRaises(ValueError, nanovdb.tools.cuda.injectPredicateToMask,
                           grid, cp.zeros(n, dtype=cp.bool_), masks)
         self.assertRaises(ValueError, nanovdb.tools.cuda.activeVoxelCoords, grid, cp.zeros((n, 3), dtype=cp.int32))
@@ -349,7 +364,9 @@ class TestMergeGrids(unittest.TestCase):
     def test_single_grid_is_a_copy(self):
         cp = _require_cupy(self)
         handle = self._grid(cp, [[0, 0, 0], [0, 1, 0], [0, 2, 0]])
-        self.assertEqual(self._stats(nanovdb.tools.cuda.mergeGrids([handle.deviceGrid(0)]))[0], 3)
+        merged = nanovdb.tools.cuda.mergeGrids([handle.deviceGrid(0)])
+        self.assertNotEqual(merged.deviceData(), handle.deviceData())
+        self.assertEqual(self._stats(merged), self._stats(handle))
 
 
 if __name__ == "__main__":

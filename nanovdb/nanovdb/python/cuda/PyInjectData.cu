@@ -4,12 +4,12 @@
 
 #include "PyInjectData.h"
 #include "PyCudaUtil.h"
+#include "PyDeviceGridHandle.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
 
 #include <nanovdb/NanoVDB.h>
-#include <nanovdb/util/cuda/DeviceGridTraits.cuh>
 #include <nanovdb/util/cuda/Injection.cuh>
 #include <nanovdb/util/cuda/Util.h> // for operatorKernel, lambdaKernel, blocksPerGrid
 
@@ -24,7 +24,7 @@ namespace pynanovdb {
 namespace {
 
 using OnIndexDeviceGrid = DeviceGrid<nanovdb::ValueOnIndex>;
-using Traits = nanovdb::util::cuda::DeviceGridTraits<nanovdb::ValueOnIndex>;
+using Header = DeviceGridHeader<nanovdb::ValueOnIndex>;
 
 constexpr size_t MaskWords = nanovdb::Mask<3>::WORD_COUNT; // uint64 words per leaf mask
 
@@ -38,16 +38,16 @@ void requireSameDevice(const char* caller, const OnIndexDeviceGrid& grid, int ar
     if (arrayDevice != grid.device) fail(caller, "the arrays must be on the grids' device");
 }
 
-uint32_t leafCount(const OnIndexDeviceGrid& grid, cudaStream_t stream)
+uint32_t leafCount(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
 {
-    return Traits::getTreeData(grid.grid(), stream).mNodeCount[0];
+    return Header::leafCount(grid.grid(), stream, caller);
 }
 
 // The kernels index sidecars by value index, so a shorter array would be read
 // or written out of bounds.
 void requireValueCountRows(const char* caller, const char* name, const OnIndexDeviceGrid& grid, size_t rows, cudaStream_t stream)
 {
-    const uint64_t valueCount = Traits::getValueCount(grid.grid(), stream);
+    const uint64_t valueCount = Header::valueCount(grid.grid(), stream, caller);
     if (rows < valueCount) {
         fail(caller, std::string(name) + " has " + std::to_string(rows) + " rows but its grid has " +
                          std::to_string(valueCount) + " value indices (grid.valueCount()); it needs one row for each");
@@ -79,13 +79,14 @@ void defineInject(nb::module_& m)
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             requireSameDevice(caller, srcGrid, srcSidecar.device_id());
             requireSameDevice(caller, srcGrid, dstSidecar.device_id());
-            DeviceGuard              guard(srcGrid.device, caller);
+            DeviceGridScope          scope(srcGrid, caller);
+            waitFor(dstGrid, caller);
             nb::gil_scoped_release   release;
-            const cudaStream_t       s = toStream(stream);
+            const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
             requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0), s);
             requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0), s);
             using Op = nanovdb::util::cuda::InjectGridDataFunctor<nanovdb::ValueOnIndex, T>;
-            if (const uint32_t leaves = leafCount(srcGrid, s)) {
+            if (const uint32_t leaves = leafCount(caller, srcGrid, s)) {
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data());
             }
@@ -106,13 +107,14 @@ void defineInject(nb::module_& m)
             if (srcSidecar.shape(1) != dstSidecar.shape(1)) fail(caller, "the sidecars must have the same number of columns");
             requireSameDevice(caller, srcGrid, srcSidecar.device_id());
             requireSameDevice(caller, srcGrid, dstSidecar.device_id());
-            DeviceGuard              guard(srcGrid.device, caller);
+            DeviceGridScope          scope(srcGrid, caller);
+            waitFor(dstGrid, caller);
             nb::gil_scoped_release   release;
-            const cudaStream_t       s = toStream(stream);
+            const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
             requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0), s);
             requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0), s);
             using Op = nanovdb::util::cuda::InjectGridFeatureFunctor<nanovdb::ValueOnIndex, T>;
-            if (const uint32_t leaves = leafCount(srcGrid, s)) {
+            if (const uint32_t leaves = leafCount(caller, srcGrid, s)) {
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data(), srcSidecar.shape(1));
             }
@@ -138,11 +140,11 @@ void defineInjectData(nb::module_& m)
             constexpr const char* caller = "injectPredicateToMask";
             requireSameDevice(caller, grid, predicate.device_id());
             requireSameDevice(caller, grid, leafMasks.device_id());
-            DeviceGuard            guard(grid.device, caller);
+            DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream);
+            const cudaStream_t     s = toStream(stream, grid.device, caller);
             requireValueCountRows(caller, "predicate", grid, predicate.shape(0), s);
-            const uint32_t leaves = leafCount(grid, s);
+            const uint32_t leaves = leafCount(caller, grid, s);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
             using Op = nanovdb::util::cuda::InjectPredicateToMaskFunctor<nanovdb::ValueOnIndex>;
             if (leaves) {
@@ -155,18 +157,19 @@ void defineInjectData(nb::module_& m)
         "Write a per-leaf mask of the OnIndex device grid's active voxels whose "
         "predicate entry is true, for pruneGrid. predicate is a 1-D bool CUDA array "
         "indexed by value index; leafMasks is a 1-D uint64 CUDA array with 8 words "
-        "per leaf, in leaf order (activeVoxelCount * 8 always suffices). Returns "
-        "once done.");
+        "per leaf, in leaf order (leaf count * 8; grid.tree().nodeCount(0) on the "
+        "host grid gives the leaf count). Returns once done.");
     m.def(
         "injectGridMask",
         [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, MasksT leafMasks, uintptr_t stream) {
             constexpr const char* caller = "injectGridMask";
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             requireSameDevice(caller, dstGrid, leafMasks.device_id());
-            DeviceGuard            guard(dstGrid.device, caller);
+            DeviceGridScope        scope(dstGrid, caller);
+            waitFor(srcGrid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream);
-            const uint32_t         leaves = leafCount(dstGrid, s);
+            const cudaStream_t     s = toStream(stream, dstGrid.device, caller);
+            const uint32_t         leaves = leafCount(caller, dstGrid, s);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
             using Op = nanovdb::util::cuda::InjectGridMaskFunctor<nanovdb::ValueOnIndex>;
             constexpr unsigned threads = 128;

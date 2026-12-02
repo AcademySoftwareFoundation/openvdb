@@ -12,19 +12,125 @@
 #include <nanovdb/cuda/HandleStorage.h> // for cuda::copyTo
 
 #include "PyCudaUtil.h"
+#include "../PyDeviceGrid.h"
 
 #include <cuda_runtime_api.h>
 
 #include <cstddef> // for std::byte, size_t
 #include <cstdint> // for uint32_t, uint64_t
 #include <cstdio> // for std::fprintf
-#include <exception> // for std::exception
-#include <optional>
+#include <memory> // for std::shared_ptr, std::make_shared
 #include <stdexcept> // for std::invalid_argument, std::out_of_range, std::runtime_error
 #include <string>
 #include <utility> // for std::move, std::swap
 
 namespace pynanovdb {
+
+/// @brief The device side of a DeviceGridHandle: its grids in device memory,
+///        either owned or a view of a caller's device array, and whether a
+///        transfer issued with sync=False is still running on its device's
+///        default stream. The handle shares it with the device grids and DLPack
+///        exports taken from it, so they keep it alive after the handle is
+///        reset or replaced, and they wait for that transfer before using it.
+/// @note A view does not own its array: the Python handle that made it keeps
+///       the array alive, and the device grids and exports keep that handle alive.
+class DeviceStorage
+{
+public:
+    using DeviceBufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::DeviceResource>;
+    using ViewT = nanovdb::cuda::BufferView<std::byte>;
+
+    /// @brief Owns @a grids, which it frees on @a device's default stream.
+    DeviceStorage(nanovdb::GridHandle<DeviceBufferT>&& grids, int device)
+        : mGrids(std::move(grids))
+        , mDevice(device)
+    {
+        mGrids.buffer().set_stream(cudaStream_t(0));
+    }
+
+    /// @brief Views a caller's device array on @a device.
+    DeviceStorage(ViewT view, int device)
+        : mView(view)
+        , mDevice(device)
+    {
+    }
+
+    DeviceStorage(const DeviceStorage&) = delete;
+    DeviceStorage& operator=(const DeviceStorage&) = delete;
+
+    /// @brief Waits for a pending transfer and frees owned grids, with the device current.
+    ~DeviceStorage()
+    {
+        onDevice(mDevice, [this] {
+            if (mInFlight) report(cudaStreamSynchronize(0));
+            mGrids.reset();
+        });
+    }
+
+    int  device() const { return mDevice; }
+    bool isView() const { return mView.data() != nullptr; }
+
+    void*       data() { return this->isView() ? static_cast<void*>(mView.data()) : mGrids.deviceData(); }
+    const void* data() const { return this->isView() ? static_cast<const void*>(mView.data()) : mGrids.deviceData(); }
+
+    /// @brief The owned grids; empty for a view.
+    nanovdb::GridHandle<DeviceBufferT>&       grids() { return mGrids; }
+    const nanovdb::GridHandle<DeviceBufferT>& grids() const { return mGrids; }
+
+    /// @brief Records a transfer left running by sync=False.
+    void setInFlight(bool inFlight) const { mInFlight = inFlight; }
+
+    /// @brief Waits for a transfer left running by sync=False.
+    /// @throw std::runtime_error naming @a caller if that transfer failed
+    void synchronize(const std::string& caller) const
+    {
+        if (!mInFlight) return;
+        DeviceGuard guard(mDevice, caller);
+        mInFlight = false;
+        checkCuda(cudaStreamSynchronize(0), caller);
+    }
+
+    /// @brief Waits for a pending transfer, reporting an error on stderr; never throws.
+    void synchronizeNoexcept() const noexcept
+    {
+        if (!mInFlight) return;
+        onDevice(mDevice, [this] { report(cudaStreamSynchronize(0)); });
+        mInFlight = false;
+    }
+
+private:
+    static void report(cudaError_t err) noexcept
+    {
+        if (err == cudaSuccess) return;
+        cudaGetLastError();
+        std::fprintf(stderr, "DeviceGridHandle: releasing storage: %s\n", cudaGetErrorString(err));
+    }
+
+    nanovdb::GridHandle<DeviceBufferT> mGrids;
+    ViewT                              mView;
+    int                                mDevice = -1;
+    mutable bool                       mInFlight = false;
+};
+
+/// @brief Waits for a transfer of @a grid's storage left running by sync=False.
+inline void waitFor(const DeviceGridBase& grid, const std::string& caller)
+{
+    if (grid.storage) grid.storage->synchronize(caller);
+}
+
+/// @brief For the duration of a tools.cuda call: makes @a grid's device current
+///        and waits for a pending transfer of its storage.
+class DeviceGridScope
+{
+    DeviceGuard mGuard;
+
+public:
+    DeviceGridScope(const DeviceGridBase& grid, const std::string& caller)
+        : mGuard(grid.device, caller)
+    {
+        waitFor(grid, caller);
+    }
+};
 
 /// @brief The C++ object behind the Python DeviceGridHandle. It holds the same
 ///        grids on two sides, each possibly empty: a host side in ordinary
@@ -35,15 +141,18 @@ namespace pynanovdb {
 ///   - The host side is pinned in place (cudaHostRegister) at its first
 ///     transfer, so transfers with sync=False are asynchronous, and a handle
 ///     built or read on the host that never transfers never calls CUDA.
-///   - The device side lives on the device where the grids were built or
-///     first uploaded (for viewed arrays, the device of the device array).
+///   - The device side is a DeviceStorage shared with the device grids and
+///     DLPack exports taken from it, which keep it alive after the handle is
+///     reset or replaced. It lives on the device where the grids were built
+///     or first uploaded (for viewed arrays, the device of the device array).
 ///     Every copy and synchronization runs on that device's default stream,
 ///     whatever device is current.
 ///   - Once a side exists, later transfers copy into its storage rather than
 ///     reallocating it, so grids already handed to Python stay valid.
 ///   - A transfer left running by sync=False finishes before either side is
-///     next read (grid, deviceGrid, withHost) or its storage is released or
-///     replaced, so sync=False only lets other host work overlap the copy.
+///     next read (the handle's metadata, grid, deviceGrid, withHost, and the
+///     tools.cuda functions given its device grids) or its storage is
+///     released, so sync=False only lets other host work overlap the copy.
 ///   - CUDA errors in the handle's own calls raise std::runtime_error, except
 ///     while releasing storage, where they are reported on stderr. Allocating
 ///     a side for the first time, the first copy into it, and freeing device
@@ -53,8 +162,8 @@ namespace pynanovdb {
 class DeviceGridHandle
 {
 public:
-    using DeviceBufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::DeviceResource>;
-    using ViewT         = nanovdb::cuda::BufferView<std::byte>;
+    using DeviceBufferT = DeviceStorage::DeviceBufferT;
+    using ViewT = DeviceStorage::ViewT;
 
     DeviceGridHandle() = default;
 
@@ -69,10 +178,10 @@ public:
     ///        handle's transfers, rather than on the stream it was built on.
     /// @warning Work on the buffer's previous stream must be complete.
     explicit DeviceGridHandle(nanovdb::GridHandle<DeviceBufferT>&& device)
-        : mDevice(std::move(device))
-        , mDeviceId(mDevice.empty() ? -1 : deviceOf(mDevice.deviceData()))
     {
-        mDevice.buffer().set_stream(cudaStream_t(0));
+        if (device.empty()) return;
+        const int id = deviceOf(device.deviceData());
+        mStorage = std::make_shared<DeviceStorage>(std::move(device), id);
     }
 
     /// @brief Views a caller's host and device arrays of @a bytes each; the host
@@ -82,8 +191,7 @@ public:
     ///        valid grids, or the device array is not device memory
     DeviceGridHandle(void* hostData, void* deviceData, size_t bytes)
         : mExternalHost(externalHost(hostData, bytes))
-        , mExternalDevice(externalView(deviceData, bytes, "cuda_t"))
-        , mDeviceId(externalDevice(deviceData))
+        , mStorage(std::make_shared<DeviceStorage>(externalView(deviceData, bytes, "cuda_t"), externalDevice(deviceData)))
         , mExternal(true)
     {
     }
@@ -113,19 +221,19 @@ public:
     /// @throw std::runtime_error if that transfer failed
     void synchronize(const char* caller) const
     {
-        if (!mInFlight) return;
-        mInFlight = false;
-        DeviceGuard guard(mDeviceId, where(caller));
-        check(cudaStreamSynchronize(0), caller);
+        if (mStorage) mStorage->synchronize(where(caller));
     }
 
 private:
-    // Metadata is the same on both sides; read it from whichever side exists.
+    // Metadata is the same on both sides; read it from whichever side exists,
+    // once a pending transfer into it has finished.
     template<typename F>
     auto meta(F&& f) const
     {
+        this->synchronize("meta");
         if (mExternal) return f(mExternalHost);
-        return mHost.empty() ? f(mDevice) : f(mHost);
+        if (!mHost.empty() || !mStorage) return f(mHost);
+        return f(mStorage->grids());
     }
 
 public:
@@ -135,7 +243,11 @@ public:
     uint32_t gridCount() const { return this->meta([](const auto& h) { return h.gridCount(); }); }
 
     /// @brief CUDA device of the device side, or -1 before it exists.
-    int deviceId() const { return mDeviceId; }
+    int deviceId() const { return mStorage ? mStorage->device() : -1; }
+
+    /// @brief The device side, shared with device grids and exports; null before it exists.
+    const std::shared_ptr<DeviceStorage>& deviceStorage() const { return mStorage; }
+
     uint64_t gridSize(uint32_t n) const
     {
         this->checkIndex(n);
@@ -170,19 +282,24 @@ public:
     nanovdb::NanoGrid<ValueT>* deviceGrid(uint32_t n)
     {
         this->synchronize("deviceGrid");
-        if (!mExternal) return mDevice.template deviceGrid<ValueT>(n);
+        if (!mStorage) return nullptr;
+        if (!mExternal) return mStorage->grids().template deviceGrid<ValueT>(n);
         const auto* hostGrid = mExternalHost.template grid<ValueT>(n);
         if (hostGrid == nullptr) return nullptr;
         const auto offset = reinterpret_cast<const std::byte*>(hostGrid) - static_cast<const std::byte*>(mExternalHost.data());
-        return reinterpret_cast<nanovdb::NanoGrid<ValueT>*>(mExternalDevice.data() + offset);
+        return reinterpret_cast<nanovdb::NanoGrid<ValueT>*>(static_cast<std::byte*>(mStorage->data()) + offset);
     }
 
     /// @brief Start of the device side, or nullptr before it exists; waits for a pending transfer.
-    void* deviceData() const
+    const void* deviceData() const
     {
         this->synchronize("deviceData");
-        if (mExternal) return mExternalDevice.data();
-        return mDevice.empty() ? nullptr : const_cast<void*>(mDevice.deviceData());
+        return mStorage ? std::as_const(*mStorage).data() : nullptr;
+    }
+    void* deviceData()
+    {
+        this->synchronize("deviceData");
+        return mStorage ? mStorage->data() : nullptr;
     }
 
     /// @brief Calls @a f with the host-side handle, for the readers and writers of host grids.
@@ -205,18 +322,18 @@ public:
     void upload(bool sync)
     {
         if (!mExternal && mHost.empty()) throw std::runtime_error("DeviceGridHandle.deviceUpload: the handle has no host grids to upload");
-        int device = mDeviceId;
+        this->synchronize("deviceUpload");
+        int device = this->deviceId();
         if (device < 0) check(cudaGetDevice(&device), "deviceUpload");
         DeviceGuard guard(device, where("deviceUpload"));
         if (mExternal) {
-            check(cudaMemcpyAsync(mExternalDevice.data(), mExternalHost.data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
+            check(cudaMemcpyAsync(mStorage->data(), mExternalHost.data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
         } else {
             this->pin("deviceUpload");
-            if (mDevice.empty()) {
-                mDevice = nanovdb::cuda::copyTo<DeviceBufferT>(mHost, cudaStream_t(0));
-                mDeviceId = device;
+            if (!mStorage) {
+                mStorage = std::make_shared<DeviceStorage>(nanovdb::cuda::copyTo<DeviceBufferT>(mHost, cudaStream_t(0)), device);
             } else {
-                check(cudaMemcpyAsync(mDevice.deviceData(), mHost.data(), mHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
+                check(cudaMemcpyAsync(mStorage->data(), mHost.data(), mHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
             }
         }
         this->finish(sync, "deviceUpload");
@@ -227,17 +344,18 @@ public:
     /// @throw std::runtime_error if there is no device copy to download, or on a CUDA error
     void download(bool sync)
     {
-        if (!mExternal && mDevice.empty()) {
+        if (!mStorage) {
             throw std::runtime_error("DeviceGridHandle.deviceDownload: the handle has no device grids to download; call deviceUpload() first");
         }
-        DeviceGuard guard(mDeviceId, where("deviceDownload"));
+        this->synchronize("deviceDownload");
+        DeviceGuard guard(mStorage->device(), where("deviceDownload"));
         if (mExternal) {
-            check(cudaMemcpyAsync(mExternalHost.data(), mExternalDevice.data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceDownload");
+            check(cudaMemcpyAsync(mExternalHost.data(), mStorage->data(), mExternalHost.bufferSize(), cudaMemcpyDefault, 0), "deviceDownload");
         } else if (mHost.empty()) {
-            mHost = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(mDevice, cudaStream_t(0));
+            mHost = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(mStorage->grids(), cudaStream_t(0));
         } else {
             this->pin("deviceDownload");
-            check(cudaMemcpyAsync(mHost.data(), mDevice.deviceData(), mDevice.bufferSize(), cudaMemcpyDefault, 0), "deviceDownload");
+            check(cudaMemcpyAsync(mHost.data(), mStorage->data(), mStorage->grids().bufferSize(), cudaMemcpyDefault, 0), "deviceDownload");
         }
         this->finish(sync, "deviceDownload");
     }
@@ -295,58 +413,43 @@ private:
     // Called on the transfer's device, after the copy is issued on its default stream.
     void finish(bool sync, const char* caller)
     {
-        mInFlight = !sync;
+        mStorage->setInFlight(!sync);
         if (sync) check(cudaStreamSynchronize(0), caller);
     }
 
     void swap(DeviceGridHandle& other) noexcept
     {
         std::swap(mHost, other.mHost);
-        std::swap(mDevice, other.mDevice);
         std::swap(mExternalHost, other.mExternalHost);
-        std::swap(mExternalDevice, other.mExternalDevice);
-        std::swap(mDeviceId, other.mDeviceId);
+        std::swap(mStorage, other.mStorage);
         std::swap(mExternal, other.mExternal);
         std::swap(mPinned, other.mPinned);
-        std::swap(mInFlight, other.mInFlight);
     }
 
-    static void report(cudaError_t err)
-    {
-        if (err == cudaSuccess) return;
-        cudaGetLastError();
-        std::fprintf(stderr, "DeviceGridHandle: releasing storage: %s\n", cudaGetErrorString(err));
-    }
-
-    // Waits for any pending transfer, then frees both sides on the device that
-    // owns them. Each step runs even if an earlier one fails.
+    // Waits for any pending transfer, unpins and frees the host side, and drops
+    // this handle's share of the device side. Each step runs even if an earlier
+    // one fails.
     void release() noexcept
     {
-        std::optional<DeviceGuard> guard;
-        try {
-            guard.emplace(mDeviceId, where("release"));
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "%s\n", e.what());
+        if (mStorage) mStorage->synchronizeNoexcept();
+        if (mPinned) {
+            const cudaError_t err = cudaHostUnregister(mHost.data());
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                std::fprintf(stderr, "DeviceGridHandle: releasing storage: %s\n", cudaGetErrorString(err));
+            }
         }
-        if (mInFlight) report(cudaStreamSynchronize(0));
-        if (mPinned) report(cudaHostUnregister(mHost.data()));
         mHost.reset();
-        mDevice.reset();
-        guard.reset();
-        mInFlight = mPinned = mExternal = false;
-        mDeviceId = -1;
+        mStorage.reset();
+        mPinned = mExternal = false;
         mExternalHost.reset();
-        mExternalDevice = ViewT();
     }
 
     nanovdb::GridHandle<nanovdb::HostBuffer> mHost;
-    nanovdb::GridHandle<DeviceBufferT>       mDevice;
     nanovdb::GridHandle<ViewT>               mExternalHost;
-    ViewT                                    mExternalDevice;
-    int                                      mDeviceId = -1; // device of the device side, -1 before it exists
+    std::shared_ptr<DeviceStorage>           mStorage; // the device side; null before it exists
     bool                                     mExternal = false;
     bool                                     mPinned = false; // mHost is registered with cudaHostRegister
-    mutable bool                             mInFlight = false; // a sync=False transfer was issued on mDeviceId's default stream
 };
 
 } // namespace pynanovdb

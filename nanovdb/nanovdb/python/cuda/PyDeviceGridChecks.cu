@@ -4,6 +4,7 @@
 
 #include "PyDeviceGridChecks.h"
 #include "PyCudaUtil.h"
+#include "PyDeviceGridHandle.h"
 #include "../PyBuildTypes.h"
 #include "../PyDeviceGrid.h"
 
@@ -81,9 +82,9 @@ void defineDeviceGridChecks(nb::module_& m)
     m.def(
         "isValid",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, bool verbose, uintptr_t stream) {
-            DeviceGuard guard(grid.device, "isValid");
+            DeviceGridScope scope(grid, "isValid");
             nb::gil_scoped_release release;
-            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, toStream(stream));
+            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, toStream(stream, grid.device, "isValid"));
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "verbose"_a = false, "stream"_a = 0,
         "Device counterpart of nanovdb.tools.isValid: True iff the device grid passes "
@@ -95,9 +96,9 @@ void defineDeviceGridChecks(nb::module_& m)
     m.def(
         "evalChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, uintptr_t stream) {
-            DeviceGuard guard(grid.device, "evalChecksum");
+            DeviceGridScope scope(grid, "evalChecksum");
             nb::gil_scoped_release release;
-            return nanovdb::tools::cuda::evalChecksum(gridData(grid), mode, toStream(stream));
+            return nanovdb::tools::cuda::evalChecksum(gridData(grid), mode, toStream(stream, grid.device, "evalChecksum"));
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = 0,
         "Device counterpart of nanovdb.tools.evalChecksum: the Checksum of the device "
@@ -105,9 +106,9 @@ void defineDeviceGridChecks(nb::module_& m)
     m.def(
         "validateChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, uintptr_t stream) {
-            DeviceGuard guard(grid.device, "validateChecksum");
+            DeviceGridScope scope(grid, "validateChecksum");
             nb::gil_scoped_release release;
-            return nanovdb::tools::cuda::validateChecksum(gridData(grid), mode, toStream(stream));
+            return nanovdb::tools::cuda::validateChecksum(gridData(grid), mode, toStream(stream, grid.device, "validateChecksum"));
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = 0,
         "Device counterpart of nanovdb.tools.validateChecksum: True iff the device "
@@ -115,9 +116,9 @@ void defineDeviceGridChecks(nb::module_& m)
     m.def(
         "updateChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, uintptr_t stream) {
-            DeviceGuard guard(grid.device, "updateChecksum");
+            DeviceGridScope scope(grid, "updateChecksum");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream);
+            const cudaStream_t s = toStream(stream, grid.device, "updateChecksum");
             nanovdb::tools::cuda::updateChecksum(gridData(grid), mode, s);
             finish(s, "updateChecksum");
         },
@@ -128,9 +129,9 @@ void defineDeviceGridChecks(nb::module_& m)
     m.def(
         "updateGridStats",
         [](const DeviceGridBase& grid, nanovdb::tools::StatsMode mode, uintptr_t stream) {
-            DeviceGuard guard(grid.device, "updateGridStats");
+            DeviceGridScope scope(grid, "updateGridStats");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream);
+            const cudaStream_t s = toStream(stream, grid.device, "updateGridStats");
             callPyBuildT<UpdateGridStatsOp>(grid.type, grid, mode, s);
             finish(s, "updateGridStats");
         },

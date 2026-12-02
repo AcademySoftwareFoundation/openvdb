@@ -89,7 +89,7 @@ void defineMeshToGrid(nb::module_& m)
             {
                 DeviceGuard            guard(device, "meshToGrid");
                 nb::gil_scoped_release release;
-                const cudaStream_t     s = toStream(stream);
+                const cudaStream_t     s = toStream(stream, device, "meshToGrid");
                 const uint32_t         pointCount = uint32_t(points.shape(0));
                 requireIndicesInRange(triangles.data(), 3 * triangles.shape(0), pointCount, s);
                 nanovdb::Map map;
@@ -104,10 +104,9 @@ void defineMeshToGrid(nb::module_& m)
                 finish(s, "meshToGrid");
                 grid = std::move(result.first);
                 udf = std::move(result.second);
-                udf.set_stream(cudaStream_t(0));
             }
             const size_t count = udf.size() / sizeof(float);
-            return nb::make_tuple(DeviceGridHandle(std::move(grid)), makeDeviceArray<float>(std::move(udf), {count}, device));
+            return nb::make_tuple(DeviceGridHandle(std::move(grid)), DeviceArray::owning<float>(std::move(udf), {count}, device));
         },
         "points"_a, "triangles"_a, "voxelSize"_a = 1.0, "halfWidth"_a = 3.0, "gridName"_a = "", "stream"_a = 0,
         "Rasterize a triangle mesh into a narrow band of unsigned distances on the "

@@ -1492,6 +1492,16 @@ class TestDeviceReadWriteGrids(unittest.TestCase):
             self.assertEqual(readHandle.gridType(0), nanovdb.GridType.Float)
 
 
+def _deviceHandle(hostHandle):
+    """A DeviceGridHandle with the grids of a host handle on both sides."""
+    with tempfile.TemporaryDirectory() as tmp:
+        fileName = os.path.join(tmp, "grid.nvdb")
+        nanovdb.io.writeGrid(fileName, hostHandle)
+        handle = nanovdb.io.deviceReadGrid(fileName)
+    handle.deviceUpload()
+    return handle
+
+
 @unittest.skipIf(
     not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
 )
@@ -1647,20 +1657,52 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, handle.grid())
         self.assertRaises(TypeError, nanovdb.tools.getExtrema, handle.deviceGrid(), bbox)
         self.assertRaises(TypeError, nanovdb.tools.updateGridStats, handle.deviceGrid(), nanovdb.tools.StatsMode.All)
-        ints = nanovdb.tools.createFloatGrid(
-            0.0, "f", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
-        self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, ints.grid())
+        # The value type must match too: signedFloodFill takes float and double grids only.
+        index = _deviceHandle(nanovdb.tools.createNanoGridOnIndex(handle.grid()))
+        self.assertIsInstance(index.deviceGrid(), nanovdb.OnIndexDeviceGrid)
+        self.assertRaises(TypeError, nanovdb.tools.cuda.signedFloodFill, index.deviceGrid())
+
+    def test_device_grids_outlive_their_handle(self):
+        # A device grid shares its handle's device memory, so reset() or read()
+        # on the handle leaves it valid, and the memory is not handed out again.
+        with tempfile.TemporaryDirectory() as tmp:
+            fileName = os.path.join(tmp, "sphere.raw")  # read() takes GridHandle.write's raw buffers
+            nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 10).write(fileName)
+            for release in ("reset", "read"):
+                handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+                handle.deviceUpload()
+                grid = handle.deviceGrid()
+                checksum = nanovdb.tools.cuda.evalChecksum(grid, nanovdb.CheckMode.Full)
+                if release == "reset":
+                    handle.reset()
+                    self.assertIsNone(handle.deviceData())
+                else:
+                    handle.read(fileName)
+                gc.collect()
+                other = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+                other.deviceUpload()
+                self.assertNotEqual(other.deviceData(), grid.data())
+                self.assertEqual(nanovdb.tools.cuda.evalChecksum(grid, nanovdb.CheckMode.Full), checksum)
+                self.assertTrue(nanovdb.tools.cuda.isValid(grid))
+
+    def test_dlpack_requests_it_cannot_meet(self):
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        handle.deviceUpload()
+        self.assertRaises(BufferError, handle.__dlpack__, copy=True)
+        self.assertRaises(BufferError, handle.__dlpack__, dl_device=(1, 0))
+        self.assertRaises(BufferError, handle.__dlpack__, dl_device=(2, handle.deviceGrid().device() + 1))
+        handle.__dlpack__(dl_device=(2, handle.deviceGrid().device()), copy=False)
 
     def test_device_side_exports(self):
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("PyTorch not found")
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
         self.assertIsNone(handle.deviceData())
         self.assertRaises(RuntimeError, handle.__dlpack_device__)
         self.assertRaises(RuntimeError, handle.__dlpack__)
         self.assertRaises(RuntimeError, getattr, handle, "__cuda_array_interface__")
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
 
         handle.deviceUpload()
         self.assertEqual(handle.deviceData(), handle.deviceGrid().data())
@@ -1676,9 +1718,14 @@ class TestDeviceGridHandle(unittest.TestCase):
         viewed = torch.as_tensor(handle, device="cuda")  # CUDA array interface
         self.assertEqual(viewed.data_ptr(), handle.deviceData())
 
-        # The DLPack export keeps the handle, and so its device memory, alive.
+        # The DLPack export shares the device memory, so it outlives the handle,
+        # and a new allocation cannot take that memory over.
+        exported = tensor.data_ptr()
         del handle, viewed
         gc.collect()
+        other = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        other.deviceUpload()
+        self.assertNotEqual(other.deviceData(), exported)
         self.assertEqual(tensor[: len(hostBytes)].cpu().numpy().tobytes(), hostBytes)
 
     def test_reads_wait_for_a_pending_transfer(self):
@@ -1692,7 +1739,8 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertEqual(handle.copy().grid().getAccessor()(ijk), 7.0)
         handle.grid().getAccessor().setVoxel(ijk, 2.0)
         handle.deviceUpload(sync=False)
-        self.assertIsNotNone(handle.deviceGrid())
+        self.assertIsNotNone(handle.deviceGrid())  # waits for the upload
+        handle.grid().getAccessor().setVoxel(ijk, 3.0)
         handle.deviceDownload(sync=False)
         self.assertEqual(handle.grid().getAccessor()(ijk), 2.0)
 
@@ -1834,22 +1882,8 @@ class TestSignedFloodFill(unittest.TestCase):
 @unittest.skipIf(
     not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
 )
-@unittest.skipIf(
-    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
-)
-@unittest.skipIf(
-    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
-)
 class TestDeviceGridChecks(unittest.TestCase):
     """tools.cuda isValid, the checksum tools and updateGridStats against their host counterparts."""
-
-    def _onDevice(self, hostHandle):
-        with tempfile.TemporaryDirectory() as tmp:
-            fileName = os.path.join(tmp, "grid.nvdb")
-            nanovdb.io.writeGrid(fileName, hostHandle)
-            handle = nanovdb.io.deviceReadGrid(fileName)
-        handle.deviceUpload()
-        return handle
 
     def _grids(self):
         sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -1862,7 +1896,7 @@ class TestDeviceGridChecks(unittest.TestCase):
 
     def test_is_valid_and_checksums_match_host(self):
         for name, host in self._grids().items():
-            handle = self._onDevice(host)
+            handle = _deviceHandle(host)
             grid = handle.deviceGrid()
             for mode in (nanovdb.CheckMode.Partial, nanovdb.CheckMode.Full):
                 self.assertEqual(nanovdb.tools.cuda.isValid(grid, mode), nanovdb.tools.isValid(handle.grid(), mode), name)
@@ -1871,7 +1905,7 @@ class TestDeviceGridChecks(unittest.TestCase):
             self.assertTrue(nanovdb.tools.cuda.validateChecksum(grid), name)
 
     def test_update_checksum(self):
-        handle = self._onDevice(self._grids()["Float"])
+        handle = _deviceHandle(self._grids()["Float"])
         grid = handle.deviceGrid()
         nanovdb.tools.cuda.updateChecksum(grid, nanovdb.CheckMode.Full)
         handle.deviceDownload()
@@ -1881,18 +1915,18 @@ class TestDeviceGridChecks(unittest.TestCase):
     def test_update_grid_stats(self):
         host = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
         host.grid().getAccessor().setVoxel(nanovdb.math.Coord(20, 0, 0), 9.0)
-        handle = self._onDevice(host)
+        handle = _deviceHandle(host)
         nanovdb.tools.cuda.updateGridStats(handle.deviceGrid(), nanovdb.tools.StatsMode.All)
         handle.deviceDownload()
         self.assertEqual(handle.grid().tree().root().maximum(), 9.0)
 
     def test_update_grid_stats_modes_by_build_type(self):
         grids = self._grids()
-        index = self._onDevice(grids["OnIndex"]).deviceGrid()
+        index = _deviceHandle(grids["OnIndex"]).deviceGrid()
         nanovdb.tools.cuda.updateGridStats(index, nanovdb.tools.StatsMode.Disable)
         nanovdb.tools.cuda.updateGridStats(index, nanovdb.tools.StatsMode.BBox)
         self.assertRaises(ValueError, nanovdb.tools.cuda.updateGridStats, index, nanovdb.tools.StatsMode.MinMax)
-        half = self._onDevice(grids["Half"]).deviceGrid()
+        half = _deviceHandle(grids["Half"]).deviceGrid()
         nanovdb.tools.cuda.updateGridStats(half, nanovdb.tools.StatsMode.Disable)
         self.assertRaises(ValueError, nanovdb.tools.cuda.updateGridStats, half, nanovdb.tools.StatsMode.BBox)
 
@@ -1963,7 +1997,7 @@ class TestInjectData(unittest.TestCase):
     def test_masks_match_the_active_voxels(self):
         torch = self.torch
         predicate = torch.ones(self.valueCount, dtype=torch.bool, device=self.cuda)
-        fromPredicate = torch.zeros(self.leafCount * 8, dtype=torch.uint64, device=self.cuda)
+        fromPredicate = torch.zeros(self.leafCount * nanovdb.LeafMask.wordCount(), dtype=torch.uint64, device=self.cuda)
         nanovdb.tools.cuda.injectPredicateToMask(self.grid, predicate, fromPredicate)
         fromGrid = torch.zeros_like(fromPredicate)
         nanovdb.tools.cuda.injectGridMask(self.grid, self.grid, fromGrid)
@@ -1983,10 +2017,11 @@ class TestDeviceGridOps(unittest.TestCase):
 
     def setUp(self):
         try:
+            import numpy as np
             import torch
         except ImportError:
-            self.skipTest("PyTorch not found")
-        self.torch = torch
+            self.skipTest("PyTorch or NumPy not found")
+        self.np, self.torch = np, torch
         self.cuda = torch.device("cuda", 0)
 
     def _voxels(self, coords):
@@ -2035,7 +2070,7 @@ class TestDeviceGridOps(unittest.TestCase):
         self.assertRaises(ValueError, nanovdb.tools.cuda.mergeGrids, [])
         a.deviceDownload()
         leaves = a.grid().tree().nodeCount(0)
-        masks = torch.zeros(leaves * 8, dtype=torch.uint64, device=self.cuda)
+        masks = torch.zeros(leaves * nanovdb.LeafMask.wordCount(), dtype=torch.uint64, device=self.cuda)
         nanovdb.tools.cuda.injectGridMask(a.deviceGrid(), a.deviceGrid(), masks)
         self.assertEqual(self._activeCount(nanovdb.tools.cuda.pruneGrid(a.deviceGrid(), masks)), 27)
         self.assertRaises(ValueError, nanovdb.tools.cuda.pruneGrid, a.deviceGrid(), masks[:-1])
@@ -2056,17 +2091,6 @@ class TestDeviceGridOps(unittest.TestCase):
                               nanovdb.Vec3dDeviceGrid)
         self.assertRaises(ValueError, nanovdb.tools.cuda.indexToGrid, index.deviceGrid(), values[:-1])
 
-    # tools::cuda::indexToGrid keeps the source's IndexGrid class and grid size
-    # until #2452; drop expectedFailure once this branch includes it.
-    @unittest.expectedFailure
-    def test_index_to_grid_output_is_valid(self):
-        torch = self.torch
-        index = self._voxels([[0, 0, 0], [1, 2, 3], [40, 0, 0]])
-        index.deviceDownload()
-        values = torch.zeros(index.grid().valueCount(), dtype=torch.float32, device=self.cuda)
-        floats = nanovdb.tools.cuda.indexToGrid(index.deviceGrid(), values)
-        self.assertTrue(nanovdb.tools.cuda.isValid(floats.deviceGrid(), nanovdb.CheckMode.Full))
-
     def test_add_blind_data(self):
         torch = self.torch
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -2077,8 +2101,40 @@ class TestDeviceGridOps(unittest.TestCase):
         grid = out.grid()
         self.assertEqual(grid.blindDataCount(), 1)
         self.assertEqual(grid.blindMetaData(0).name(), "channel")
-        self.assertEqual(list(np_array(grid.getBlindData(0))), list(range(10)))
+        self.assertEqual(list(self.np.asarray(grid.getBlindData(0))), list(range(10)))
         self.assertRaises(ValueError, nanovdb.tools.cuda.addBlindData, handle.deviceGrid(), data, name="x" * 256)
+        # World positions must be Vec3f or Vec3d.
+        self.assertRaises(ValueError, nanovdb.tools.cuda.addBlindData, handle.deviceGrid(), data,
+                          nanovdb.GridBlindDataClass.AttributeArray, nanovdb.GridBlindDataSemantic.PointPosition)
+
+
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
+class TestIndexToGridHeader(unittest.TestCase):
+    """The conversion runs in setUp, so only the validity check is an expected failure."""
+
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        cuda = torch.device("cuda", 0)
+        coords = torch.tensor([[0, 0, 0], [1, 2, 3], [40, 0, 0]], dtype=torch.int32, device=cuda)
+        index = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords)
+        index.deviceDownload()
+        values = torch.zeros(index.grid().valueCount(), dtype=torch.float32, device=cuda)
+        floats = nanovdb.tools.cuda.indexToGrid(index.deviceGrid(), values)
+        self.valid = nanovdb.tools.cuda.isValid(floats.deviceGrid(), nanovdb.CheckMode.Full)
+
+    # tools::cuda::indexToGrid keeps the source's IndexGrid class and grid size
+    # until #2452; drop expectedFailure once this branch includes it.
+    @unittest.expectedFailure
+    def test_output_is_valid(self):
+        self.assertTrue(self.valid)
 
 
 @unittest.skipIf(
@@ -2127,6 +2183,9 @@ class TestMeshToGrid(unittest.TestCase):
         self.assertEqual(first.data_ptr(), distances.data())
         self.assertEqual(viewed.data_ptr(), distances.data())
         self.assertEqual(distances.__dlpack_device__(), (2, distances.device()))
+        self.assertFalse(distances.readOnly)
+        self.assertRaises(BufferError, distances.__dlpack__, copy=True)
+        self.assertRaises(BufferError, distances.__dlpack__, dl_device=(1, 0))
         expected = second.cpu()
         del handle, distances, second, viewed
         gc.collect()
@@ -2186,27 +2245,54 @@ class TestDeviceVoxelBlockManager(unittest.TestCase):
         np = self.np
         vbm = nanovdb.tools.cuda.buildVoxelBlockManager(self.grid)
         view = vbm.firstLeafID()
+        self.assertTrue(view.readOnly)
+        self.assertTrue(view.__cuda_array_interface__["data"][1])
         expected = self._toNumpy(view)
         vbm.reset()
         self.assertFalse(vbm)
         self.assertEqual(vbm.firstLeafID().shape, (0,))
         gc.collect()
+        # The view still holds the arrays, so a new build of the same size gets other memory.
+        other = nanovdb.tools.cuda.buildVoxelBlockManager(self.grid)
+        self.assertNotEqual(other.firstLeafID().data(), view.data())
         self.assertTrue(np.array_equal(self._toNumpy(view), expected))
 
     def test_checks_its_arguments(self):
         build = nanovdb.tools.cuda.buildVoxelBlockManager
+        active = self.host.activeVoxelCount()
         self.assertRaises(ValueError, build, self.grid, nBlocks=1)
+        self.assertRaises(ValueError, build, self.grid, nBlocks=2**31)
         self.assertRaises(ValueError, build, self.grid, firstOffset=2)
         self.assertRaises(ValueError, build, self.grid, log2BlockWidth=5)
+        self.assertRaises(ValueError, build, self.grid, lastOffset=active + 1)
+        self.assertRaises(ValueError, build, self.grid, firstOffset=65, lastOffset=10)
+        self.assertEqual(build(self.grid, lastOffset=active).lastOffset(), active)
         # Per-node stats take value indices of their own.
         sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 12)
         withStats = nanovdb.tools.createNanoGridOnIndex(sphere.grid(), includeStats=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            fileName = os.path.join(tmp, "stats.nvdb")
-            nanovdb.io.writeGrid(fileName, withStats)
-            statsHandle = nanovdb.io.deviceReadGrid(fileName)
-        statsHandle.deviceUpload()
-        self.assertRaises(ValueError, build, statsHandle.deviceGrid())
+        self.assertRaises(ValueError, build, _deviceHandle(withStats).deviceGrid())
+
+    def test_rejects_empty_leaves(self):
+        np, torch = self.np, self.torch
+        # Clear the first leaf's value mask and prefix sum in a copy of the grid,
+        # leaving its header counts alone. GridData is 672 bytes; the first field
+        # of the TreeData after it is the offset from the tree to the first leaf,
+        # whose value mask (64 bytes) starts 16 bytes in and is followed by
+        # mOffset and mPrefixSum.
+        raw = np.frombuffer(self.handle.gridData(0), dtype=np.uint8).copy()
+        tree = 672
+        leaf = tree + int(raw[tree : tree + 8].view(np.int64)[0])
+        raw[leaf + 16 : leaf + 80] = 0
+        raw[leaf + 88 : leaf + 96] = 0
+        words = raw.size // 4
+        backing = np.empty(words + 8, dtype=np.uint32)  # leaves room to align to 32 bytes
+        start = (-backing.ctypes.data % 32) // 4
+        host = backing[start : start + words]
+        host.view(np.uint8)[:] = raw
+        device = torch.from_numpy(host.copy()).to(self.cuda)
+        handle = nanovdb.DeviceGridHandle(host, device)
+        with self.assertRaisesRegex(ValueError, "leaves with no active voxels"):
+            nanovdb.tools.cuda.buildVoxelBlockManager(handle.deviceGrid())
 
     def test_active_voxel_coords_and_box_stencil(self):
         torch = self.torch
@@ -2226,11 +2312,12 @@ class TestDeviceVoxelBlockManager(unittest.TestCase):
         self.assertRaises(ValueError, nanovdb.tools.cuda.gatherBoxStencil, self.grid, values[:-1], table.cuda())
 
 
-def np_array(view):
-    import numpy as np
-    return np.asarray(view)
-
-
+@unittest.skipIf(
+    not nanovdb.isCudaAvailable(), "nanovdb module was compiled without CUDA support"
+)
+@unittest.skipIf(
+    not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available"
+)
 class TestSampleFromPoints(unittest.TestCase):
     def test_sample_from_points_checks_arrays(self):
         try:

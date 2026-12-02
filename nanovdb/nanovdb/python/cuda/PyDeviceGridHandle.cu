@@ -11,6 +11,7 @@
 #include <nanobind/stl/string.h>
 
 #include <cstdint> // for uintptr_t, uint8_t
+#include <memory> // for std::shared_ptr
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
 
 namespace nb = nanobind;
@@ -29,8 +30,10 @@ void defineDeviceGrids(nb::module_& m)
         "A grid on a CUDA device, as returned by DeviceGridHandle.deviceGrid(n). "
         "It exposes only what is known without reading device memory, and only "
         "nanovdb.tools.cuda functions accept it; host methods and tools take "
-        "the host grid from DeviceGridHandle.grid(n) instead. It keeps its "
-        "handle alive, and becomes invalid if the handle is reset or replaced.")
+        "the host grid from DeviceGridHandle.grid(n) instead. It shares its "
+        "handle's device memory, so it stays valid after the handle is reset or "
+        "replaced, and tools wait for a transfer of it left running by "
+        "sync=False.")
         .def("data", [](const DeviceGridBase& g) { return reinterpret_cast<uintptr_t>(g.data); },
              "Device address of the grid, as an int, e.g. to pass to a CuPy or Numba kernel.")
         .def("device", [](const DeviceGridBase& g) { return g.device; },
@@ -58,7 +61,7 @@ void defineDeviceGrids(nb::module_& m)
 
 // Start of the device side, which the exports present as a 1-D uint8 array.
 // @throw std::runtime_error if the handle has no device copy
-void* exportedData(const DeviceGridHandle& handle, const char* caller)
+void* exportedData(DeviceGridHandle& handle, const char* caller)
 {
     void* data = handle.deviceData();
     if (data == nullptr) {
@@ -181,7 +184,7 @@ void defineDeviceGridHandle(nb::module_& m)
         .def(
             "deviceData",
             [](const HandleT& handle) -> nb::object {
-                void* data = handle.deviceData();
+                const void* data = handle.deviceData();
                 return data ? nb::int_(reinterpret_cast<uintptr_t>(data)) : nb::none();
             },
             "Device address of the device side, as an int, or None before it "
@@ -189,27 +192,34 @@ void defineDeviceGridHandle(nb::module_& m)
             "grids back to back.")
         .def_prop_ro(
             "__cuda_array_interface__",
-            [](const HandleT& handle) {
+            [](HandleT& handle) {
                 void* data = exportedData(handle, "__cuda_array_interface__");
-                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>());
+                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>(), false);
             },
             "CUDA array interface (version 3) for the device side as a 1-D "
             "uint8 array, e.g. for cupy.asarray(handle) or "
-            "numba.cuda.as_cuda_array(handle). Raises RuntimeError if the "
-            "handle has no device copy.")
+            "numba.cuda.as_cuda_array(handle). A consumer of this interface "
+            "keeps only the handle alive, so do not reset() or read() the "
+            "handle while it is in use; the DLPack export has no such limit. "
+            "Raises RuntimeError if the handle has no device copy.")
         .def(
             "__dlpack__",
-            // The data is ready on every stream, so stream and max_version need no handling.
-            [](nb::handle self, nb::args, nb::kwargs) {
-                const auto& handle = nb::cast<const HandleT&>(self);
-                void*       data = exportedData(handle, "__dlpack__");
-                return dlpackCapsule(self, data, {size_t(handle.bufferSize())}, nb::dtype<uint8_t>(), handle.deviceId());
+            [](nb::handle self, nb::args, nb::kwargs kwargs) {
+                auto& handle = nb::cast<HandleT&>(self);
+                void* data = exportedData(handle, "__dlpack__");
+                // The export shares the device storage, so it outlives reset() and
+                // read(); it also keeps the handle, which keeps viewed arrays alive.
+                auto* storage = new std::shared_ptr<DeviceStorage>(handle.deviceStorage());
+                nb::capsule shared(storage, [](void* p) noexcept { delete static_cast<std::shared_ptr<DeviceStorage>*>(p); });
+                return dlpackCapsule(nb::make_tuple(shared, self), data, {size_t(handle.bufferSize())},
+                                     nb::dtype<uint8_t>(), handle.deviceId(), kwargs, "DeviceGridHandle.__dlpack__");
             },
             "DLPack export of the device side as a 1-D uint8 array, e.g. for "
             "torch.from_dlpack(handle). The data is ready on any stream: "
-            "transfers and tools finish before they return. The array keeps "
-            "the handle alive. Raises RuntimeError if the handle has no "
-            "device copy.")
+            "transfers and tools finish before they return. The array shares "
+            "the handle's device memory, so it stays valid after the handle is "
+            "reset or replaced. Raises RuntimeError if the handle has no device "
+            "copy, and BufferError for copy=True or another dl_device.")
         .def(
             "__dlpack_device__",
             [](const HandleT& handle) {

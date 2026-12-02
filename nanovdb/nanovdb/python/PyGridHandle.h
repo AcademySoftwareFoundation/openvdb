@@ -26,8 +26,8 @@ namespace pynanovdb {
 // Returns None when n is out of range, the BuildT is not bound (see
 // BuildTypes.def), or the handle holds no copy of the grid on that side, as
 // C++ grid<BuildT>(n) returns nullptr. Each binding keeps the handle alive
-// with nb::keep_alive<0, 1>(). HandleT is a GridHandle or the Python
-// DeviceGridHandle.
+// with nb::keep_alive<0, 1>(); a device grid also shares the handle's device
+// storage. HandleT is a GridHandle or the Python DeviceGridHandle.
 template<typename HandleT, bool OnDevice = false>
 struct PyGridOp
 {
@@ -37,7 +37,8 @@ struct PyGridOp
         if constexpr (OnDevice) {
             auto* grid = handle.template deviceGrid<BuildT>(n);
             if (!grid) return nb::none();
-            return nb::cast(DeviceGrid<BuildT>(grid, handle.deviceId(), handle.gridType(n), handle.gridSize(n)));
+            return nb::cast(DeviceGrid<BuildT>(grid, handle.deviceId(), handle.gridType(n), handle.gridSize(n),
+                                               handle.deviceStorage()));
         } else {
             auto* grid = handle.template grid<BuildT>(n);
             return grid ? nb::cast(grid, nb::rv_policy::reference) : nb::none();
