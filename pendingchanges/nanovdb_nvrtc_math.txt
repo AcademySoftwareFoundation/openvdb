@@ -1,0 +1,7 @@
+NanoVDB:
+  Bug Fixes:
+  - The NanoVDB headers compile with NVRTC again. math/Math.h included
+    <type_traits>, which NVRTC cannot open, and used std::is_floating_point,
+    std::decay_t and std::integer_sequence; it now uses NanoVDB's own traits.
+    A new unit test compiles the headers with NVRTC.
+  - util::remove_reference_t removed const instead of the reference.
