@@ -164,7 +164,8 @@ void defineAddBlindData(nb::module_& m)
         },
         "grid"_a, "blindData"_a, "blindClass"_a = nanovdb::GridBlindDataClass::Unknown,
         "semantics"_a = nanovdb::GridBlindDataSemantic::Unknown, "name"_a = "", "stream"_a = 0,
-        (std::string("Copy the device grid with a 1-D CUDA array appended as a new blind-data "
+        (std::string("Copy the device grid with a 1-D CUDA array (float32, float64, int32, int64 or "
+                     "uint32) appended as a new blind-data "
                      "channel, tagged with blindClass, semantics and name. Raises ValueError "
                      "for an invalid class and semantics combination.") + streamDoc).c_str());
 }
@@ -228,6 +229,8 @@ void defineAddBlindDatas(nb::module_& m)
 {
     defineAddBlindData<BuildT, float>(m);
     defineAddBlindData<BuildT, double>(m);
+    defineAddBlindData<BuildT, int32_t>(m);
+    defineAddBlindData<BuildT, int64_t>(m);
     defineAddBlindData<BuildT, uint32_t>(m);
 }
 
