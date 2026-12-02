@@ -257,6 +257,77 @@ void defineGatherBoxStencil(nb::module_& m)
         "VoxelBlockManager built internally. Returns once done.");
 }
 
+// The spokes a gatherBoxStencilColumns call keeps, passed to the kernel by value.
+struct ColumnSpokes
+{
+    int spoke[27];
+};
+
+// out[k, c] = values[the value index of spoke spokes.spoke[c] of the voxel with
+// value index k], for the K chosen spokes.
+template<int Log2BlockWidth, typename T>
+__global__ void gatherBoxStencilColumnsKernel(const nanovdb::NanoGrid<nanovdb::ValueOnIndex>* grid, const uint32_t* firstLeafID,
+                                              const uint64_t* jumpMap, uint64_t firstOffset, const T* values, T* out,
+                                              ColumnSpokes spokes, int K)
+{
+    using VBM = nanovdb::tools::cuda::VoxelBlockManager<Log2BlockWidth>;
+    uint32_t leafIndex;
+    uint16_t voxelOffset;
+    VBM::template decodeInverseMap<nanovdb::ValueOnIndex>(grid, firstLeafID[blockIdx.x], &jumpMap[uint64_t(blockIdx.x) * VBM::JumpMapLength],
+                                                          firstOffset + uint64_t(blockIdx.x) * VBM::BlockWidth, threadIdx.x, leafIndex,
+                                                          voxelOffset);
+    if (leafIndex == VBM::UnusedLeafIndex) return;
+    uint64_t stencil[27];
+    VBM::template computeBoxStencil<nanovdb::ValueOnIndex>(grid, leafIndex, voxelOffset, stencil);
+    const uint64_t center = stencil[13];
+    for (int c = 0; c < K; ++c) out[center * K + c] = values[stencil[spokes.spoke[c]]]; // index 0 reads the background
+}
+
+template<typename T>
+void defineGatherBoxStencilColumns(nb::module_& m)
+{
+    m.def(
+        "gatherBoxStencilColumns",
+        [](const OnIndexDeviceGrid& grid, nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cuda> values,
+           nb::ndarray<T, nb::ndim<2>, nb::c_contig, nb::device::cuda> out,
+           nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> spokes, int log2BlockWidth, uintptr_t stream) {
+            constexpr const char* caller = "gatherBoxStencilColumns";
+            requireLog2BlockWidth(caller, log2BlockWidth);
+            const int K = int(spokes.shape(0));
+            if (K < 1 || K > 27) fail(caller, "spokes must hold 1 to 27 spoke indices");
+            if (out.shape(1) != size_t(K)) fail(caller, "out needs one column per spoke");
+            ColumnSpokes chosen{};
+            for (int c = 0; c < K; ++c) {
+                if (spokes.data()[c] < 0 || spokes.data()[c] >= 27) fail(caller, "each spoke must be in [0, 27)");
+                chosen.spoke[c] = spokes.data()[c];
+            }
+            if (values.device_id() != grid.device || out.device_id() != grid.device) fail(caller, "values and out must be on the grid's device");
+            DeviceGridScope        scope(grid, caller);
+            nb::gil_scoped_release release;
+            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const GridCounts       counts = requireVoxelBlockManagerGrid(caller, grid, s);
+            requireRows(caller, "values", values.shape(0), counts.valueCount);
+            requireRows(caller, "out", out.shape(0), counts.valueCount);
+            dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
+                constexpr int LBW = decltype(width)::value;
+                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
+                if (const auto blocks = vbm.blockCount()) {
+                    gatherBoxStencilColumnsKernel<LBW, T><<<unsigned(blocks), 1 << LBW, 0, s>>>(
+                        grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(),
+                        values.data(), out.data(), chosen, K);
+                }
+                finish(s, caller);
+                return 0;
+            });
+        },
+        "grid"_a, "values"_a, "out"_a, "spokes"_a, "log2BlockWidth"_a = 9, "stream"_a = 0,
+        "Like gatherBoxStencil, but keeps only the chosen spokes, so the table is "
+        "(N, K) instead of (N, 27): out[k, c] is the value at spoke spokes[c] of voxel "
+        "k. spokes is a 1-D host int32 array of 1 to 27 spoke indices in [0, 27), "
+        "where spoke j = (di+1)*9 + (dj+1)*3 + (dk+1) and 13 is the voxel itself. "
+        "Inactive neighbors read values[0]. Returns once done.");
+}
+
 } // namespace
 
 void defineDeviceVoxelBlockManager(nb::module_& m)
@@ -322,6 +393,10 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
     defineGatherBoxStencil<double>(m);
     defineGatherBoxStencil<int32_t>(m);
     defineGatherBoxStencil<uint32_t>(m);
+    defineGatherBoxStencilColumns<float>(m);
+    defineGatherBoxStencilColumns<double>(m);
+    defineGatherBoxStencilColumns<int32_t>(m);
+    defineGatherBoxStencilColumns<uint32_t>(m);
 
     m.def(
         "activeVoxelCoords",
