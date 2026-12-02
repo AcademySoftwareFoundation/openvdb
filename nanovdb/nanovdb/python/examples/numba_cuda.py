@@ -6,8 +6,8 @@ Numba does not parse the C++ NanoVDB header, so it cannot use the
 ``NanoGrid`` accessor types directly the way the CuPy RawKernel example
 (``cupy_rawkernel.py``) does. The realistic Numba pattern is therefore to
 operate on the zero-copy *device arrays* NanoVDB hands back — the whole
-grid buffer (CAI / DLPack on the handle) or the typed per-leaf / blind-data
-buffers — rather than to dereference the ``NanoGrid`` ABI from JIT'd code.
+grid buffer (CAI / DLPack on the handle) or a ``nanovdb.DeviceArray`` —
+rather than to dereference the ``NanoGrid`` ABI from JIT'd code.
 
 Device-pointer ABI recap (see cupy_rawkernel.py for the C++ ABI route):
 
@@ -37,7 +37,7 @@ def main():
               "Skipping.")
         return
     try:
-        from numba import cuda
+        from numba import cuda, uint32
     except ImportError:
         print("This example requires Numba (with CUDA support). Install it "
               "with: pip install numba")
@@ -46,7 +46,7 @@ def main():
         print("Numba reports no CUDA device available. Skipping.")
         return
 
-    # Build a float level-set sphere on the device.
+    # Build a float level-set sphere on the host and upload it to the device.
     handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
     handle.deviceUpload()
     print(f"Device grid buffer: {handle.size()} bytes at "
@@ -60,15 +60,16 @@ def main():
 
     # Trivial per-element kernel over the raw buffer (XOR-fold into a
     # device scalar) just to demonstrate launching JIT'd Numba code on a
-    # NanoVDB-owned device buffer.
+    # NanoVDB-owned device buffer. Numba's atomic xor takes 32- and 64-bit
+    # integers, so each byte widens to uint32.
     @cuda.jit
     def fold_xor(buf, out):
         i = cuda.grid(1)
         if i < buf.size:
-            cuda.atomic.xor(out, 0, buf[i])
+            cuda.atomic.xor(out, 0, uint32(buf[i]))
 
     import numpy as np
-    out = cuda.to_device(np.zeros(1, dtype=np.uint8))
+    out = cuda.to_device(np.zeros(1, dtype=np.uint32))
     threads = 256
     blocks = (dev_bytes.size + threads - 1) // threads
     fold_xor[blocks, threads](dev_bytes, out)

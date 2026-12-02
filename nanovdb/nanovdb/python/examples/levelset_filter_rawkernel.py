@@ -11,40 +11,38 @@ the full file->file filter through the driver:
     python levelset_filter.py rawkernel  input.nvdb output.nvdb [outer_iterations]
 
 Running this file directly executes a stencil-only smoke test (the deform +
-renorm kernels on a sphere, no file I/O and no narrow-band retrack):
+renorm kernels on a sphere, no input files and no narrow-band retrack):
 
     python levelset_filter_rawkernel.py
 
 This is the fastest of the three backends (the gather is fused into the compute,
 no `(n, 27)` array is materialised) and the most code -- compare the kernel-free
 levelset_filter_cupy.py / cuTile levelset_filter_cutile.py for the same math.
-Requires CuPy, a CUDA-capable GPU, and nvcc (CuPy honours the NVCC env var). In
-a dev/source tree, set NANOVDB_INCLUDE to the dir containing nanovdb/NanoVDB.h.
+Requires CuPy, a CUDA-capable GPU, nvcc (CuPy honours the NVCC env var) and
+the NanoVDB headers (``nanovdb.get_include()`` or ``$NANOVDB_INCLUDE``).
 """
 import os
-
-import numpy as np
 
 import nanovdb
 
 import levelset_filter as lsf
 
 
-LOG2_BLOCK_WIDTH = lsf.LOG2_BLOCK_WIDTH       # 9
-BLOCK_WIDTH = 1 << LOG2_BLOCK_WIDTH           # 512
-NN_FACE = lsf.NN_FACE                         # 6-face dilation
+LOG2_BLOCK_WIDTH = lsf.LOG2_BLOCK_WIDTH
+BLOCK_WIDTH = 1 << LOG2_BLOCK_WIDTH
 SENTINEL = lsf.SENTINEL                       # "value not yet known" marker
 
-# computeBoxStencil spoke ids: spoke = (di+1)*9 + (dj+1)*3 + (dk+1).
-#   centre=13;  +x=22 -x=4;  +y=16 -y=10;  +z=14 -z=12
+# The kernels take the block width, the sentinel and the face order from
+# levelset_filter.py through the #define prelude in _source(), so the backends agree.
+# computeBoxStencil spoke ids: spoke = (di+1)*9 + (dj+1)*3 + (dk+1), centre 13.
 KERNEL_SRC = r"""
 #include <nanovdb/tools/cuda/VoxelBlockManager.cuh>
 
 using namespace nanovdb;
-using VBM = nanovdb::tools::cuda::VoxelBlockManager<9>;   // BlockWidth = 512
-static constexpr int BLOCK_WIDTH     = 512;
-static constexpr int JUMP_MAP_LENGTH = BLOCK_WIDTH / 64;  // = 8
-static constexpr float SENTINEL      = 1.0e30f;
+using VBM = nanovdb::tools::cuda::VoxelBlockManager<LOG2_BLOCK_WIDTH>;
+static constexpr int BLOCK_WIDTH     = 1 << LOG2_BLOCK_WIDTH;
+static constexpr int JUMP_MAP_LENGTH = VBM::JumpMapLength;
+static constexpr float SENTINEL      = SENTINEL_VALUE;
 
 __device__ static unsigned long long
 decodeBlock(const NanoGrid<ValueOnIndex>* grid,
@@ -184,7 +182,7 @@ void extrapolate(const NanoGrid<ValueOnIndex>* grid,
     const uint64_t c = st[13];
     const float vc = vin[c];
     if (vc != SENTINEL) { vout[c] = vc; return; }      // already known
-    const int faces[6] = {22, 4, 16, 10, 14, 12};
+    const int faces[6] = {FACE_SPOKES};               // levelset_filter.FACES
     float best = SENTINEL;
     for (int f = 0; f < 6; f++) {
         const uint64_t ni = st[faces[f]];
@@ -198,21 +196,32 @@ void extrapolate(const NanoGrid<ValueOnIndex>* grid,
 """
 
 
-def _include_options():
-    # get_include() comes with the wheel; an in-tree build has no headers to point at.
-    include = nanovdb.get_include() if hasattr(nanovdb, "get_include") else ""
-    # VoxelBlockManager.cuh pulls in device lambdas, which nvcc compiles only with --extended-lambda.
-    opts = ["-I" + include, "-std=c++17", "--extended-lambda"]
-    inc = opts[0][2:]
-    if not os.path.isdir(inc):
-        env = os.environ.get("NANOVDB_INCLUDE")
-        if env and os.path.isdir(os.path.join(env, "nanovdb")):
-            opts[0] = f"-I{env}"
-        else:
-            print(f"NanoVDB headers not found at {inc!r}. In a source tree set "
-                  "NANOVDB_INCLUDE to the dir containing nanovdb/NanoVDB.h.")
-            return None
-    return tuple(opts)
+def _nanovdb_include():
+    """The directory that holds nanovdb/NanoVDB.h, or None (with a message) if there is none."""
+    # An installed wheel provides get_include(); a source tree needs $NANOVDB_INCLUDE.
+    candidates = [nanovdb.get_include()] if hasattr(nanovdb, "get_include") else []
+    candidates.append(os.environ.get("NANOVDB_INCLUDE", ""))
+    for include in candidates:
+        if include and os.path.isfile(os.path.join(include, "nanovdb", "NanoVDB.h")):
+            return include
+    print("NanoVDB headers not found. An installed wheel provides them through "
+          "nanovdb.get_include(); from a source tree, set NANOVDB_INCLUDE to the "
+          "directory that contains nanovdb/NanoVDB.h. Skipping.")
+    return None
+
+
+def _options(include):
+    """nvcc options: the headers, and --extended-lambda, which the device
+    lambdas VoxelBlockManager.cuh pulls in need."""
+    return ("-I" + include, "-std=c++17", "--extended-lambda")
+
+
+def _source():
+    """KERNEL_SRC after a prelude that defines the constants shared with
+    levelset_filter.py (a prelude rather than -D options, which nvcc splits at commas)."""
+    return (f"#define LOG2_BLOCK_WIDTH {LOG2_BLOCK_WIDTH}\n"
+            f"#define SENTINEL_VALUE {SENTINEL!r}f\n"
+            f"#define FACE_SPOKES {', '.join(str(spoke) for spoke in lsf.FACES)}\n" + KERNEL_SRC)
 
 
 def make_backend():
@@ -224,10 +233,10 @@ def make_backend():
     except ImportError:
         print("This backend requires CuPy (plus nvcc on PATH or $NVCC). Skipping.")
         return None
-    options = _include_options()
-    if options is None:
+    include = _nanovdb_include()
+    if include is None:
         return None
-    return Backend(cp, options)
+    return Backend(cp, _options(include))
 
 
 class Backend:
@@ -240,7 +249,7 @@ class Backend:
     def __init__(self, cp, options):
         self.cp = cp
         self.tc = nanovdb.tools.cuda
-        m = cp.RawModule(code=KERNEL_SRC, backend="nvcc", options=options)
+        m = cp.RawModule(code=_source(), backend="nvcc", options=options)
         self.k_decode = m.get_function("decode_coords")
         self.k_laplacian = m.get_function("laplacian_step")
         self.k_godunov = m.get_function("godunov_step")
@@ -259,10 +268,10 @@ class Backend:
         fid, jmp = vbm.firstLeafID().data(), vbm.jumpMap().data()
         coords = cp.zeros((n + 1, 3), dtype=cp.int32)
         self.k_decode((bc,), (BLOCK_WIDTH,),
-                      (grid.data(), fid, jmp, np.uint64(vbm.firstOffset()), coords))
+                      (grid.data(), fid, jmp, cp.uint64(vbm.firstOffset()), coords))
         cp.cuda.runtime.deviceSynchronize()
         return dict(handle=handle, grid=grid, vbm=vbm, n=n, bc=bc,
-                    fo=np.uint64(vbm.firstOffset()),
+                    fo=cp.uint64(vbm.firstOffset()),
                     fid=fid, jmp=jmp, gptr=grid.data(), coords=coords)
 
     def active_coords(self, g):
@@ -275,7 +284,7 @@ class Backend:
         cp = self.cp
         out = cp.empty_like(phi)
         self.k_laplacian((g["bc"],), (BLOCK_WIDTH,),
-                         (*self._vbm(g), np.float32(half_width), phi, out))
+                         (*self._vbm(g), cp.float32(half_width), phi, out))
         out[0] = SENTINEL
         return out
 
@@ -283,8 +292,8 @@ class Backend:
         cp = self.cp
         out = cp.empty_like(phi)
         self.k_godunov((g["bc"],), (BLOCK_WIDTH,),
-                       (*self._vbm(g), np.float32(vx), np.float32(0.3 * vx),
-                        np.float32(half_width), phi, out))
+                       (*self._vbm(g), cp.float32(vx), cp.float32(lsf.CFL * vx),
+                        cp.float32(half_width), phi, out))
         out[0] = SENTINEL
         return out
 
@@ -292,7 +301,7 @@ class Backend:
         cp = self.cp
         out = cp.empty_like(phi)
         self.k_extrapolate((g["bc"],), (BLOCK_WIDTH,),
-                           (*self._vbm(g), np.float32(vx), phi, out))
+                           (*self._vbm(g), cp.float32(vx), phi, out))
         out[0] = SENTINEL
         return out
 

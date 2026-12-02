@@ -12,7 +12,7 @@ full file->file filter through the driver:
     python levelset_filter.py cutile  input.nvdb output.nvdb [outer_iterations]
 
 Running this file directly executes a stencil-only smoke test (the deform +
-renorm kernels on a sphere, no file I/O and no narrow-band retrack):
+renorm kernels on a sphere, no input files and no narrow-band retrack):
 
     python levelset_filter_cutile.py
 
@@ -52,7 +52,7 @@ def make_backend():
 
 
 TILE = 256
-SENTINEL = 1.0e30          # must match levelset_filter.SENTINEL (read inside a kernel)
+SENTINEL = lsf.SENTINEL    # read inside a kernel
 
 
 # ----------------------------- cuTile kernels -----------------------------
@@ -143,7 +143,7 @@ class Backend(lsf.GatherBackend):
 
     def godunov(self, g, phi, vx, half_width):
         return self._apply(godunov_kernel, g, phi, True, half_width,
-                           (float(vx), float(0.3 * vx)))
+                           (float(vx), float(lsf.CFL * vx)))
 
     def extrapolate(self, g, phi, vx):
         return self._apply(extrapolate_kernel, g, phi, False, 0.0, (float(vx),))

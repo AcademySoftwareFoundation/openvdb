@@ -22,11 +22,11 @@ Device-pointer ABI (read this before writing a kernel):
   cannot be mistaken for a device one.
 
 ``nanovdb.get_include()`` is the directory holding the NanoVDB headers.
-It is only physically present in an installed wheel; in an in-source dev
-build tree it resolves but does not exist, so this example falls back to
-a ``NANOVDB_INCLUDE`` env var hint.
+Only an installed wheel provides it; from a source tree, set
+``NANOVDB_INCLUDE`` to the directory that contains ``nanovdb/NanoVDB.h``.
 
-Requires CuPy and a CUDA-capable GPU.
+Requires CuPy, a CUDA-capable GPU and the NanoVDB headers
+(``nanovdb.get_include()`` or ``$NANOVDB_INCLUDE``).
 
 Run with: python cupy_rawkernel.py
 """
@@ -49,22 +49,18 @@ void inspect_float_grid(const nanovdb::NanoGrid<float>* dGrid, float* out)
 """
 
 
-def _include_options():
-    """NVRTC options for the NanoVDB headers, falling back to $NANOVDB_INCLUDE in a dev tree."""
-    # get_include() comes with the wheel; an in-tree build has no headers to point at.
-    include = nanovdb.get_include() if hasattr(nanovdb, "get_include") else ""
-    opts = ["-I" + include, "-std=c++17"]
-    inc_dir = opts[0][2:]  # strip the leading -I
-    if not os.path.isdir(inc_dir):
-        env_inc = os.environ.get("NANOVDB_INCLUDE")
-        if env_inc and os.path.isdir(env_inc):
-            opts[0] = f"-I{env_inc}"
-        else:
-            print(f"NanoVDB headers not found at {inc_dir!r} (expected in an "
-                  "installed wheel). Set NANOVDB_INCLUDE to the dir that "
-                  "contains nanovdb/NanoVDB.h to run from a source tree.")
-            return None
-    return tuple(opts)
+def _nanovdb_include():
+    """The directory that holds nanovdb/NanoVDB.h, or None (with a message) if there is none."""
+    # An installed wheel provides get_include(); a source tree needs $NANOVDB_INCLUDE.
+    candidates = [nanovdb.get_include()] if hasattr(nanovdb, "get_include") else []
+    candidates.append(os.environ.get("NANOVDB_INCLUDE", ""))
+    for include in candidates:
+        if include and os.path.isfile(os.path.join(include, "nanovdb", "NanoVDB.h")):
+            return include
+    print("NanoVDB headers not found. An installed wheel provides them through "
+          "nanovdb.get_include(); from a source tree, set NANOVDB_INCLUDE to the "
+          "directory that contains nanovdb/NanoVDB.h. Skipping.")
+    return None
 
 
 def main():
@@ -78,11 +74,12 @@ def main():
         print("This example requires CuPy. Install it with: pip install cupy")
         return
 
-    options = _include_options()
-    if options is None:
+    include = _nanovdb_include()
+    if include is None:
         return
+    options = ("-I" + include, "-std=c++17")
 
-    # Build a float level-set sphere directly on the device.
+    # Build a float level-set sphere on the host and upload it to the device.
     handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
     handle.deviceUpload()
     deviceGrid = handle.deviceGrid(0)

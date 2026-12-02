@@ -4,8 +4,8 @@
 
 Python port of the device path of ``ex_index_grid_cuda`` (the GPU half
 of ``index_grid_channels.py``). An OnIndex grid stores only topology;
-the per-voxel payload lives in a separate linear array indexed by
-``grid.valueCount()``. ``nanovdb.tools.cuda.indexToGrid`` fuses the two
+the per-voxel payload lives in a separate linear array, indexed by value
+index, with ``grid.valueCount()`` rows. ``nanovdb.tools.cuda.indexToGrid`` fuses the two
 on the device — an index grid plus a value array in, a fully-typed
 value grid out:
 

@@ -25,7 +25,8 @@ NUM_STEPS = 60
 DT = 0.1
 GRAVITY = -9.8
 RADIUS = 100.0
-BAND = 3.0  # narrow-band half-width in world units (default 3 voxels)
+VOXEL_SIZE = 1.0
+BAND = 3.0  # narrow-band half-width in voxels
 
 
 def main():
@@ -40,7 +41,7 @@ def main():
         return
 
     host_handle = nanovdb.tools.createLevelSetSphere(
-        radius=RADIUS, voxelSize=1.0, name="sphere")
+        radius=RADIUS, voxelSize=VOXEL_SIZE, halfWidth=BAND, name="sphere")
     tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
     tmp.close()
     nanovdb.io.writeGrid(tmp.name, host_handle)
@@ -72,7 +73,7 @@ def main():
 
         # A collision is a point inside the surface but still within the
         # meaningful narrow band (deep interior clamps to -background).
-        hit = (values <= 0.0) & (values > -BAND)
+        hit = (values <= 0.0) & (values > -BAND * VOXEL_SIZE)
         collisions = int(hit.sum())
         total_collisions += collisions
 
@@ -95,7 +96,7 @@ def main():
 
     # No particle should end up deep inside the surface.
     nanovdb.tools.cuda.sampleFromVoxels(cp.ascontiguousarray(p), deviceGrid, values)
-    in_band = (values > -BAND) & (values < BAND)
+    in_band = (values > -BAND * VOXEL_SIZE) & (values < BAND * VOXEL_SIZE)
     if bool(in_band.any()):
         worst = float(values[in_band].min())
         print(f"min final SDF among in-band particles: {worst:.3f} world units "
