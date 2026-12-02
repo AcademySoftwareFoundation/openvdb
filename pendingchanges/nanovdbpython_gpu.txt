@@ -8,9 +8,9 @@ NanoVDB:
     refineGrid, pruneGrid and mergeGrids; addBlindData and indexToGrid;
     voxelsToOnIndexGrid, voxelsToIndexGrid and pointsToGrid; meshToGrid; and
     buildVoxelBlockManager with gatherBoxStencil, gatherBoxStencilColumns and
-    activeVoxelCoords. Each
-    runs on the device of its grid or input arrays, takes an optional stream,
-    and returns once its work is done; CUDA errors in the bindings raise.
+    activeVoxelCoords. Each runs on the device of its grid or input arrays,
+    takes an optional stream, and returns once its work is done; CUDA errors in
+    the bindings raise.
   - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through
     __cuda_array_interface__ and __dlpack__, and deviceData() gives its device
     address. Device grids expose data(), their device address, for raw kernels.
