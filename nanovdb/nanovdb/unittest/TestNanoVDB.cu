@@ -5438,3 +5438,55 @@ TEST(TestNanoVDBCUDA, PartitionGrid_ValueOnIndex)
         EXPECT_EQ(0, std::memcmp(hostOutput.data(), hostOutput16.data(), hostOutput.bufferSize()));
     }
 }// PartitionGrid_ValueOnIndex
+
+// PartitionGrid with no labels, and with a single label: no labels must give no outputs, and a single label one output
+// holding every active voxel, byte-identical to PruneGrid with every active voxel selected.
+TEST(TestNanoVDBCUDA, PartitionGrid_TrivialCases)
+{
+    using BuildT  = nanovdb::ValueOnIndex;
+    using BufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::DeviceResource>;
+
+    // Two voxels in one leaf, the others in other leaves and root tiles
+    const std::vector<nanovdb::Coord> points = {{0, 0, 0}, {1, 0, 0}, {100, 5, 7}, {-3, 4096, 2}, {5000, 1, 1}};
+
+    nanovdb::cuda::Buffer<nanovdb::Coord> pointBuffer(cudaStream_t(0), points.size(), nanovdb::cuda::noInit);
+    cudaCheck(cudaMemcpy(pointBuffer.data(), points.data(), pointBuffer.size_bytes(), cudaMemcpyHostToDevice));
+    nanovdb::tools::cuda::PointsToGrid<BuildT> converter;
+    auto inputHandle = converter.getHandle<nanovdb::Coord*, BufferT>(pointBuffer.data(), points.size());
+    const auto* inputGrid = inputHandle.deviceGrid<BuildT>();
+    ASSERT_TRUE(inputGrid);
+    auto hostInput = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(inputHandle, cudaStream_t(0));
+    const auto& inputTree = hostInput.grid<BuildT>()->tree();
+
+    nanovdb::tools::cuda::PartitionGrid<BuildT> partitioner(inputGrid);
+    partitioner.setChecksum(nanovdb::CheckMode::Full);
+
+    // No labels: no outputs, and no labels to read
+    EXPECT_TRUE(partitioner.getHandles<BufferT>(static_cast<const uint32_t*>(nullptr), 0).empty());
+
+    // A single label: every active voxel has label 0; the background slot keeps the all-ones value ConnectedComponents
+    // writes
+    std::vector<uint32_t> hostLabels(hostInput.grid<BuildT>()->valueCount(), 0u);
+    hostLabels[0] = ~0u;
+    nanovdb::cuda::Buffer<uint32_t> labels(cudaStream_t(0), hostLabels.size(), nanovdb::cuda::noInit);
+    cudaCheck(cudaMemcpy(labels.data(), hostLabels.data(), labels.size_bytes(), cudaMemcpyHostToDevice));
+    auto outputs = partitioner.getHandles<BufferT>(labels.data(), 1);
+    ASSERT_EQ(1u, outputs.size());
+    auto hostOutput = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(outputs[0], cudaStream_t(0));
+    const auto* grid = hostOutput.grid<BuildT>();
+    ASSERT_TRUE(grid);
+    auto acc = grid->getAccessor();
+    for (const auto& point : points) EXPECT_TRUE(acc.isActive(point));
+    EXPECT_EQ(points.size(), grid->activeVoxelCount());
+
+    // The output must be byte-identical, checksum included, to PruneGrid with the mask of every active voxel
+    std::vector<nanovdb::Mask<3>> hostMask(inputTree.nodeCount(0));
+    for (uint32_t i = 0; i < hostMask.size(); ++i) hostMask[i] = inputTree.getFirstLeaf()[i].valueMask();
+    nanovdb::cuda::Buffer<nanovdb::Mask<3>> mask(cudaStream_t(0), hostMask.size(), nanovdb::cuda::noInit);
+    cudaCheck(cudaMemcpy(mask.data(), hostMask.data(), mask.size_bytes(), cudaMemcpyHostToDevice));
+    nanovdb::tools::cuda::PruneGrid<BuildT> pruner(inputGrid, mask.data());
+    pruner.setChecksum(nanovdb::CheckMode::Full);
+    auto hostPruned = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(pruner.getHandle(), cudaStream_t(0));
+    ASSERT_EQ(hostPruned.bufferSize(), hostOutput.bufferSize());
+    EXPECT_EQ(0, std::memcmp(hostPruned.data(), hostOutput.data(), hostOutput.bufferSize()));
+}// PartitionGrid_TrivialCases
