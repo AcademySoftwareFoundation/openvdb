@@ -4192,7 +4192,7 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
             for (int mode : {1, 0, 2, 1, 2, 0}) {
                 SCOPED_TRACE(::testing::Message() << "mode=" << mode
                              << ", conservative=" << conservative);
-                auto process = [mode, conservative](auto& sw) {
+                auto process = [mode, conservative](ShrinkWrap<GridT>& sw) {
                     if (mode == 0) sw.process(0.0f, conservative);
                     else if (mode == 1) sw.process(1.5f, conservative);
                     else sw.process(0.0f, 2, conservative);

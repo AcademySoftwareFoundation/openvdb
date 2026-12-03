@@ -613,6 +613,8 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     using TreeT = typename GridType::TreeType;
     using BoolTreeT = typename TreeT::template ValueConverter<bool>::Type;
     using MaskTreeT = typename TreeT::template ValueConverter<ValueMask>::Type;
+    using LeafT = typename TreeT::LeafNodeType;
+    using LeafRangeT = typename tree::LeafManager<TreeT>::LeafRange;
 
     if (!math::isFinite(dx) || !(dx > 0.0f)) {
         OPENVDB_THROW(ValueError, "ShrinkWrap::offset: voxel size must be finite and positive");
@@ -662,7 +664,7 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
         {
             tree::LeafManager<TreeT> leafs(component->tree());
             minNonBarrierCoord = tbb::parallel_reduce(leafs.leafRange(), Coord::max(),
-                [&](const auto& range, Coord minimum) {
+                [&](const LeafRangeT& range, Coord minimum) {
                     for (auto leaf = range.begin(); leaf; ++leaf) {
                         auto* mask = nonBarrierMask.probeLeaf(leaf->origin());
                         OPENVDB_ASSERT(mask); // TopologyCopy creates every leaf.
@@ -702,7 +704,7 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
         // zero crossings occur where the sampled UDF reaches the target offset.
         {
             tree::LeafManager<TreeT> leafs(component->tree());
-            tbb::parallel_for(leafs.leafRange(), [&](const auto& range) {
+            tbb::parallel_for(leafs.leafRange(), [&](const LeafRangeT& range) {
                 for (auto leaf = range.begin(); leaf; ++leaf) {
                     const auto* mask = exteriorMask->probeConstLeaf(leaf->origin());
                     for (auto it = leaf->beginValueOn(); it; ++it) {
@@ -772,7 +774,7 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     // for the subvoxel surface position. Samples in this region are unchanged.
     tools::dilateActiveValues(exteriorMask, math::Ceil(mHalfWidth) + 1,
                               tools::NN_FACE_EDGE_VERTEX, tools::EXPAND_TILES);
-    tracker.leafs().foreach([&](auto& leaf, size_t) {
+    tracker.leafs().foreach([&](LeafT& leaf, size_t) {
         auto interior = leaf.getValueMask();
         if (const auto* mask = exteriorMask.probeConstLeaf(leaf.origin())) {
             interior -= mask->getValueMask();
