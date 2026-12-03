@@ -193,7 +193,7 @@ MergeGrids<BuildT, ResourceT>::getHandle(const BufferT &pool)
 template<typename BuildT, typename ResourceT>
 void MergeGrids<BuildT, ResourceT>::mergeRoot()
 {
-    // Creates a new merged tree root with the merged tiles of the two input root topologies
+    // Creates a new merged tree root with the merged tiles of all input root topologies
 
     int device = 0;
     cudaGetDevice(&device);
@@ -209,20 +209,16 @@ void MergeGrids<BuildT, ResourceT>::mergeRoot()
             (uint64_t(uint32_t(int64_t(ijk[0]) + kOffset) >> 12) << 42); //  x is the upper 21 bits
     };// coordToKey lambda functor
 
-    // Make a host copy of the source root topology RootNode for both inputs
-    // Then, merge tiles of two sources in a sorted container
-
     // Union the root tiles of every (non-null) input into a sorted container.
     // emplace dedups by spatial key, so any number of inputs combine naturally.
     for (size_t i = 0; i < mDeviceSrcGrids.size(); ++i) {
         if (!mSrcTreeData[i].mVoxelCount) continue; // skip null grids
-        // Make a host copy of this input's Root topology. The HostBuffer is
-        // pageable, so the async D2H copy is effectively synchronous and the
-        // host data is safe to read immediately below.
+        // Make a host copy of this input's Root topology
         auto deviceSrcRoot = static_cast<const RootT*>(util::PtrAdd(mDeviceSrcGrids[i], GridT::memUsage() + mSrcTreeData[i].mNodeOffset[3]));
         uint64_t rootSize = mSrcTreeData[i].mNodeOffset[2] - mSrcTreeData[i].mNodeOffset[3];
         auto srcRootBuffer = nanovdb::HostBuffer::create(rootSize);
         cudaCheck(cudaMemcpyAsync(srcRootBuffer.data(), deviceSrcRoot, rootSize, cudaMemcpyDeviceToHost, mStream));
+        cudaCheck(cudaStreamSynchronize(mStream));// required for host access to the root tiles
         auto srcRoot = static_cast<RootT*>(srcRootBuffer.data());
 
         // Add all root tiles, reordering if necessary
