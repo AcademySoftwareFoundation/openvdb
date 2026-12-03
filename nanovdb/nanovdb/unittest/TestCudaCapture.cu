@@ -37,16 +37,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <ostream>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -182,7 +186,9 @@ const KnownStreamMisuse kKnownStreamMisuses[] = {
 ///        the Buffer paths over a synchronous resource. A use is excluded from
 ///        every case if its file, function and call match and the signature
 ///        of the function it is in contains @c signature, which names the
-///        synchronous overload.
+///        synchronous overload. The util/cuda/Util.h entries are the
+///        synchronous fallback that mallocAsync and freeAsync use under
+///        NANOVDB_USE_SYNC_CUDA_MALLOC.
 struct SynchronousByDesign { const char* file; const char* function; const char* call; const char* signature; };
 const SynchronousByDesign kSynchronousByDesign[] = {
     {"cuda/DeviceResource.h",  "allocate",    "cudaMalloc",            "MallocResource::allocate("},
@@ -213,7 +219,8 @@ inline void check(cudaError_t err, const char* call)
 }
 #define NANOVDB_TEST_CHECK(call) ::nanovdb_test::check((call), #call)
 
-/// @brief A created stream, blocking with respect to the legacy default stream.
+/// @brief A created stream, with cudaStreamCreateWithFlags flags: by default
+///        blocking with respect to the legacy default stream.
 struct Stream
 {
     cudaStream_t stream = nullptr;
@@ -831,14 +838,30 @@ inline const char* toString(DeferOutcome outcome)
 
 inline std::ostream& operator<<(std::ostream& os, DeferOutcome outcome) { return os << toString(outcome); }
 
-/// @brief The TIMEOUT of nanovdb_cuda_capture_unit_test in CMakeLists.txt.
-constexpr unsigned long kCtestTimeout = 900;
+#ifndef NANOVDB_TEST_CTEST_TIMEOUT
+#error "NANOVDB_TEST_CTEST_TIMEOUT, the TIMEOUT of nanovdb_cuda_capture_unit_test, must be defined by CMakeLists.txt"
+#endif
+
+/// @brief The TIMEOUT of nanovdb_cuda_capture_unit_test, which bounds the
+///        whole executable.
+constexpr unsigned long kCtestTimeout = NANOVDB_TEST_CTEST_TIMEOUT;
 constexpr unsigned      kDefaultDeferTimeout = 60;
+
+inline unsigned long knownHangs()
+{
+    unsigned long n = 0;
+    for (const auto& k : kKnownDeferFailures) n += k.outcome == DeferOutcome::Hang ? 1 : 0;
+    return n;
+}
+
+/// @brief The largest child timeout for which every known hang, which always
+///        lasts the whole timeout, plus one more, end before kCtestTimeout.
+inline unsigned long maxDeferTimeout() { return (kCtestTimeout - 1) / (1 + knownHangs()); }
 
 /// @brief Seconds a deferred-readback child may take, from the value of
 ///        NANOVDB_TEST_DEFER_TIMEOUT if @c env is not null. Returns 0, with
 ///        @c error set, for a value that is not a whole number of seconds from
-///        1 to below kCtestTimeout.
+///        1 to maxDeferTimeout().
 inline unsigned parseDeferTimeout(const char* env, std::string* error)
 {
     if (!env) return kDefaultDeferTimeout;
@@ -846,9 +869,11 @@ inline unsigned parseDeferTimeout(const char* env, std::string* error)
     char* end = nullptr;
     const unsigned long seconds = std::strtoul(env, &end, 10);
     if (!std::isdigit(static_cast<unsigned char>(env[0])) || *end != '\0' || errno == ERANGE || seconds == 0 ||
-        seconds >= kCtestTimeout) {
+        seconds > maxDeferTimeout()) {
         *error = "NANOVDB_TEST_DEFER_TIMEOUT=\"" + std::string(env) + "\" is not a number of seconds from 1 to " +
-                 std::to_string(kCtestTimeout - 1);
+                 std::to_string(maxDeferTimeout()) + ": the " + std::to_string(knownHangs()) +
+                 " known hang(s), plus one more, must end within the CTest TIMEOUT of " +
+                 std::to_string(kCtestTimeout) + " seconds for the whole run";
         return 0;
     }
     return unsigned(seconds);
@@ -857,11 +882,15 @@ inline unsigned parseDeferTimeout(const char* env, std::string* error)
 TEST(TestCudaDeferTimeout, Parse)
 {
     std::string error;
+    const unsigned long max = maxDeferTimeout();
+    EXPECT_LE(kDefaultDeferTimeout, max);
+    EXPECT_LT(max * (1 + knownHangs()), kCtestTimeout);
     EXPECT_EQ(kDefaultDeferTimeout, parseDeferTimeout(nullptr, &error));
     EXPECT_EQ(1u, parseDeferTimeout("1", &error));
-    EXPECT_EQ(899u, parseDeferTimeout("899", &error));
+    EXPECT_EQ(max, parseDeferTimeout(std::to_string(max).c_str(), &error));
     EXPECT_TRUE(error.empty());
-    for (const char* bad : {"", "0", "900", "-5", " 5", "5s", "abc", "99999999999999999999999"}) {
+    const std::string tooLong = std::to_string(max + 1), ctest = std::to_string(kCtestTimeout);
+    for (const char* bad : {"", "0", tooLong.c_str(), ctest.c_str(), "-5", " 5", "5s", "abc", "99999999999999999999999"}) {
         error.clear();
         EXPECT_EQ(0u, parseDeferTimeout(bad, &error)) << bad;
         EXPECT_FALSE(error.empty()) << bad;
@@ -1047,6 +1076,9 @@ inline Bytes bytesOf(std::initializer_list<std::pair<size_t, uint8_t>> runs)
     return b;
 }
 
+// Some of these tests call the interposer's wrappers by name (memcpySync,
+// memsetSync, freeSync, memsetAsync, streamSynchronize), because the wrappers
+// are what they test, or to pass a call site of their own.
 TEST(TestCudaInterposer, OverlappingCopiesKeepTheirOrder)
 {
     Stream stream;
@@ -1108,8 +1140,6 @@ TEST(TestCudaInterposer, EventsDeliverOnlyWhatPrecedesTheirRecord)
     cudaEventDestroy(after);
 }
 
-// These call the interposer's cudaMemcpy and cudaMemset wrappers by name,
-// because the wrappers are what they test.
 TEST(TestCudaInterposer, SyncCopyOverPendingDestinationWins)
 {
     for (const unsigned flags : {unsigned(cudaStreamDefault), unsigned(cudaStreamNonBlocking)}) {
@@ -1196,7 +1226,8 @@ TEST(TestCudaInterposer, PendingErrorSurvivesInterception)
     ASSERT_EQ(cudaErrorInvalidDevice, cudaSetDevice(-1));
     {
         DeferScope deferring;
-        // cudaMemcpyDefault makes the interposer query the pointers.
+        // cudaMemcpyDefault would make the interposer query the pointers,
+        // which it must skip while an error is pending.
         EXPECT_EQ(cudaSuccess, cudaMemcpyAsync(host.data(), one.data(), kProbeBytes, cudaMemcpyDefault, stream.stream));
         EXPECT_EQ(cudaErrorInvalidDevice, cudaPeekAtLastError());
         EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream.stream));
@@ -1204,7 +1235,8 @@ TEST(TestCudaInterposer, PendingErrorSurvivesInterception)
     }
     {
         AuditScope auditing(stream.stream);
-        // A launch on another stream makes the interposer query the kernel's name.
+        // A launch on another stream would make the interposer query the
+        // kernel's name, which it must skip while an error is pending.
         emptyKernel<<<1, 1, 0, cudaStreamLegacy>>>();
         EXPECT_EQ(cudaErrorInvalidDevice, cudaPeekAtLastError());
     }

@@ -15,7 +15,9 @@
 ///          cudaMalloc, cudaFree, cudaMallocHost and cudaFreeHost), the
 ///          per-thread default stream, any other stream, and
 ///          cudaDeviceSynchronize. Kernel launches are seen through
-///          CudaLaunchShim.cpp, which calls onKernelLaunch().
+///          CudaLaunchShim.cpp, which calls nanovdb_test_on_kernel_launch():
+///          the including file must define it and forward to
+///          onKernelLaunch().
 ///
 ///        Include this header after every CCCL header and before every
 ///        NanoVDB header, in one translation unit of the executable: the macros at the
@@ -23,20 +25,26 @@
 ///        guards keep them out of CCCL. The calls CCCL makes itself are
 ///        therefore not seen, apart from its kernel launches. The state is
 ///        global and not locked, so only one thread may make CUDA calls while
-///        a watch is on. Stream 0 is taken to be the legacy default stream,
-///        i.e. the code is not compiled with --default-stream per-thread.
+///        a watch is on, and watch scopes do not nest. Stream 0 is taken to be
+///        the legacy default stream, so compiling with --default-stream
+///        per-thread is an error.
 ///
 ///        The diagnostic queries that the wrappers make keep the caller's
 ///        error state: cudaPointerGetAttributes and cudaFuncGetName are
-///        skipped while a CUDA error is pending, and a query's own error is
-///        cleared only when none was pending. A pointer query that fails with
-///        an error of its own is a harness error; one that reports an earlier
+///        skipped while a CUDA error is pending, and cudaStreamGetFlags, which
+///        is made even then (see isBlocking), clears its own error only when
+///        none was pending. A pointer query that fails with an error of its
+///        own is a harness error; one that reports an earlier, sticky
 ///        asynchronous error leaves it for the forwarded call to report.
 
 #ifndef NANOVDB_UNITTEST_CUDAINTERPOSER_H_HAS_BEEN_INCLUDED
 #define NANOVDB_UNITTEST_CUDAINTERPOSER_H_HAS_BEEN_INCLUDED
 
 #include <cuda_runtime.h>
+
+#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+#error "CudaInterposer.h assumes that stream 0 is the legacy default stream; do not compile with --default-stream per-thread"
+#endif
 
 #include <cxxabi.h>
 #include <unistd.h>
@@ -118,8 +126,10 @@ struct Interposer
 {
     Watch watch = Watch::Off;
 
-    // Defer: a device-to-host copy (into pageable or pinned memory) goes to a
-    // pinned staging buffer, its destination is filled with kPoisonByte at
+    // Defer: a cudaMemcpyAsync that isReadback() accepts (one of kind
+    // cudaMemcpyDeviceToHost, whatever its destination, managed memory
+    // included, or of kind cudaMemcpyDefault from device or managed memory
+    // into pageable or pinned host memory) goes to a pinned staging buffer, its destination is filled with kPoisonByte at
     // once, and the bytes reach the destination only when a call that the
     // CUDA documentation says synchronizes guarantees that the copy has
     // completed:
@@ -146,7 +156,9 @@ struct Interposer
     // next scope, after the device is idle, since a superseded staging copy
     // may still be running.
     // Not checked: kernels that read pinned host memory a deferred copy is
-    // filling, and work that CCCL issues itself, apart from kernel launches.
+    // filling, work that CCCL issues itself, apart from kernel launches, and
+    // cudaMemPrefetchAsync (util/cuda/Util.h), which is neither wrapped nor
+    // audited.
     struct Deferred
     {
         char*        dst;
@@ -216,26 +228,30 @@ inline bool isBlocking(cudaStream_t stream, bool known)
     return (flags & cudaStreamNonBlocking) == 0;
 }
 
-enum class Memory { Host, Device, Managed, Unknown };
+enum class Memory { Pageable, Pinned, Device, Managed, Unknown };
 
-/// @brief Whether @c p is host memory (pageable or pinned), device memory or
+inline bool isHost(Memory m) { return m == Memory::Pageable || m == Memory::Pinned; }
+
+/// @brief Whether @c p is pageable or pinned host memory, device memory or
 ///        managed memory. Unknown while an error is pending, or if the query
-///        reports an earlier asynchronous error, which is left for the
-///        forwarded call to report. A failure of the query's own, with one of
-///        the errors it documents, is a harness error.
+///        reports an earlier asynchronous error, which is sticky and left for
+///        the forwarded call to report. A failure of the query's own is a
+///        harness error.
 inline Memory memoryOf(const Site& site, const void* p)
 {
     if (!noErrorPending()) return Memory::Unknown;
     cudaPointerAttributes attributes{};
     const cudaError_t result = (::cudaPointerGetAttributes)(&attributes, p);
-    if (result == cudaErrorInvalidValue || result == cudaErrorInvalidDevice) {
+    if (result != cudaSuccess) {
+        (::cudaGetLastError)(); // none was pending: clears the query's own error
+        if ((::cudaPeekAtLastError)() != cudaSuccess) return Memory::Unknown; // sticky
         harnessFailure(site, std::string("cudaPointerGetAttributes failed with ") + cudaGetErrorName(result));
     }
-    if (result != cudaSuccess) return Memory::Unknown;
     switch (attributes.type) {
     case cudaMemoryTypeDevice:  return Memory::Device;
     case cudaMemoryTypeManaged: return Memory::Managed;
-    default:                    return Memory::Host;
+    case cudaMemoryTypeHost:    return Memory::Pinned;
+    default:                    return Memory::Pageable;
     }
 }
 
@@ -416,7 +432,7 @@ inline bool isReadback(const Site& site, void* dst, const void* src, cudaMemcpyK
     if (kind == cudaMemcpyDeviceToHost) return true;
     if (kind != cudaMemcpyDefault) return false;
     const Memory from = memoryOf(site, src);
-    return memoryOf(site, dst) == Memory::Host && (from == Memory::Device || from == Memory::Managed);
+    return isHost(memoryOf(site, dst)) && (from == Memory::Device || from == Memory::Managed);
 }
 
 /// @brief True unless the synchronous copy is between device (or managed)
@@ -472,7 +488,7 @@ inline cudaError_t memsetSync(const Site& site, void* ptr, int value, size_t byt
     auditStream(site, "cudaMemset", cudaStreamLegacy);
     if (!deferring()) return (::cudaMemset)(ptr, value, bytes);
     const Clock clock = nextClock(cudaStreamLegacy);
-    const bool synchronizing = memoryOf(site, ptr) == Memory::Host;
+    const bool synchronizing = memoryOf(site, ptr) == Memory::Pinned;
     const cudaError_t result = (::cudaMemset)(ptr, value, bytes);
     if (result != cudaSuccess) return result;
     commit(cudaStreamLegacy, clock);
@@ -712,10 +728,11 @@ struct DeferScope
     DeferScope()
     {
         Interposer& ip = interposer();
+        const Site site{__FILE__, __LINE__, __func__, __PRETTY_FUNCTION__};
+        if (ip.watch != Watch::Off) harnessFailure(site, "watch scopes do not nest");
         if (!ip.staging && (::cudaMallocHost)(&ip.staging, Interposer::kStagingBytes) != cudaSuccess) {
             ip.staging = nullptr;
-            harnessFailure(Site{__FILE__, __LINE__, __func__, __PRETTY_FUNCTION__},
-                           "cudaMallocHost failed for the deferred-readback staging buffer");
+            harnessFailure(site, "cudaMallocHost failed for the deferred-readback staging buffer");
         }
         reset();
         ip.watch = Watch::Defer;
@@ -749,6 +766,9 @@ struct AuditScope
     explicit AuditScope(cudaStream_t callerStream)
     {
         Interposer& ip = interposer();
+        if (ip.watch != Watch::Off) {
+            harnessFailure(Site{__FILE__, __LINE__, __func__, __PRETTY_FUNCTION__}, "watch scopes do not nest");
+        }
         ip.uses.clear();
         ip.launches = 0;
         ip.callerStream = callerStream;
