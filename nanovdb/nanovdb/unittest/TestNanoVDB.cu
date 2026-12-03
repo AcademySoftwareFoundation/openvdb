@@ -3601,6 +3601,16 @@ TEST(TestNanoVDBCUDA, SignedFloodFillConstructionStaysOnItsStream)
     ASSERT_EQ(cudaStreamDestroy(s), cudaSuccess);
 }// SignedFloodFillConstructionStaysOnItsStream
 
+TEST(TestNanoVDBCUDA, SignedFloodFillRejectsNullGrid)
+{
+    cudaStream_t s = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&s), cudaSuccess);
+    nanovdb::tools::cuda::SignedFloodFill<float> sff(false, s);
+    EXPECT_THROW(sff(nullptr), std::invalid_argument);
+    EXPECT_THROW(nanovdb::tools::cuda::signedFloodFill<float>(nullptr, false, s), std::invalid_argument);
+    ASSERT_EQ(cudaStreamDestroy(s), cudaSuccess);
+}// SignedFloodFillRejectsNullGrid
+
 __global__ void bufferFillKernel(unsigned char *p, size_t n, unsigned char v)
 {
     for (size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x*blockDim.x) p[i] = v;
