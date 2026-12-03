@@ -168,39 +168,57 @@ struct KnownStreamMisuse
 };
 const KnownStreamMisuse kKnownStreamMisuses[] = {
     {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"MeshToGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"MeshToGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",      "buildRasterizedRoot", "cudaMemcpy",      kLegacyStream, 1, "#2464"},
     {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"DilateGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"DilateGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"CoarsenGrid",     "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"CoarsenGrid",     "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"RefineGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"RefineGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"PruneGrid",       "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"PruneGrid",       "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
+    {"MergeGrids",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
+    {"MergeGrids",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
     {"SignedFloodFill", "util/cuda/Timer.h",              "Timer",               "cudaEventRecord", kLegacyStream, 1, "#2459"},
     {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh", "processRoot",         "cudaMemcpy",      kLegacyStream, 3, "#2464"},
+    {"SignedFloodFill", "cuda/ManagedResource.h",         "allocate",            "cudaMallocManaged", kLegacyStream, 1, "#2464"},
+    {"SignedFloodFill", "cuda/ManagedResource.h",         "deallocate",          "cudaFree",        kLegacyStream, 1, "#2464"},
+    {"SignedFloodFill", "cuda/Buffer.h",                  "resize",              "cudaMemcpy",      kLegacyStream, 1, "#2464"},
     {"IsValid",         "util/cuda/Util.h",               "mallocAsync",         "cudaMallocAsync", kLegacyStream, 1, "#2456"},
     {"IsValid",         "util/cuda/Util.h",               "freeAsync",           "cudaFreeAsync",   kLegacyStream, 1, "#2456"},
     {"IsValid",         "tools/cuda/GridChecksum.cuh",    "validateChecksum",    "cudaMemcpyAsync", kLegacyStream, 1, "#2456"},
 };
 
 /// @brief Synchronous calls that are the design, not a defect: the
-///        synchronous resource tier, which a caller chooses explicitly, and
-///        the Buffer paths over a synchronous resource. A use is excluded from
-///        every case if its file, function and call match and the signature
-///        of the function it is in contains @c signature, which names the
-///        synchronous overload. The util/cuda/Util.h entries are the
-///        synchronous fallback that mallocAsync and freeAsync use under
-///        NANOVDB_USE_SYNC_CUDA_MALLOC.
-struct SynchronousByDesign { const char* file; const char* function; const char* call; const char* signature; };
+///        synchronous resources that a case's own code chooses, and the
+///        synchronous fallback that util::cuda::mallocAsync and freeAsync use
+///        under NANOVDB_USE_SYNC_CUDA_MALLOC, which the build chooses. A use
+///        is excluded from the case named, or from every case if @c name is
+///        null, if its file, function and call match and the signature of the
+///        function it is in contains @c signature. A tool that takes a stream
+///        and allocates from a synchronous resource itself is a defect (#2464)
+///        and is listed in kKnownStreamMisuses instead.
+struct SynchronousByDesign
+{
+    const char* name;
+    const char* file;
+    const char* function;
+    const char* call;
+    const char* signature;
+};
 const SynchronousByDesign kSynchronousByDesign[] = {
-    {"cuda/DeviceResource.h",  "allocate",    "cudaMalloc",            "MallocResource::allocate("},
-    {"cuda/DeviceResource.h",  "deallocate",  "cudaFree",              "MallocResource::deallocate("},
-    {"cuda/DeviceResource.h",  "allocate",    "cudaStreamSynchronize", "DeviceResource::allocate("},
-    {"cuda/ManagedResource.h", "deallocate",  "cudaFree",              "ManagedResource::deallocate("},
-    {"cuda/PinnedResource.h",  "allocate",    "cudaMallocHost",        "PinnedResource::allocate("},
-    {"cuda/PinnedResource.h",  "deallocate",  "cudaFreeHost",          "PinnedResource::deallocate("},
-    {"cuda/Buffer.h",          "copy",        "cudaMemcpy",            "(! nanovdb::cuda::is_async_resource<"},
-    {"cuda/Buffer.h",          "resize",      "cudaMemcpy",            "::resize(size_t)"},
-    {"util/cuda/Util.h",       "mallocAsync", "cudaMalloc",            "util::cuda::mallocAsync("}, // NANOVDB_USE_SYNC_CUDA_MALLOC
-    {"util/cuda/Util.h",       "freeAsync",   "cudaFree",              "util::cuda::freeAsync("},   // NANOVDB_USE_SYNC_CUDA_MALLOC
+    {"AsyncFromSync",         "cuda/DeviceResource.h", "allocate",    "cudaMalloc",     "MallocResource::allocate("},
+    {"AsyncFromSync",         "cuda/DeviceResource.h", "deallocate",  "cudaFree",       "MallocResource::deallocate("},
+    {"CopyTo_DeviceToPinned", "cuda/PinnedResource.h", "allocate",    "cudaMallocHost", "PinnedResource::allocate("},
+    {nullptr,                 "util/cuda/Util.h",      "mallocAsync", "cudaMalloc",     "util::cuda::mallocAsync("},
+    {nullptr,                 "util/cuda/Util.h",      "freeAsync",   "cudaFree",       "util::cuda::freeAsync("},
 };
 
 //======================================================================
@@ -707,6 +725,9 @@ TEST(TestCudaKnownLists, NameExistingCases)
     for (const auto& k : kKnownStreamMisuses) {
         EXPECT_NE(nullptr, find(k.name)) << "kKnownStreamMisuses names no case " << k.name;
         EXPECT_GT(k.sites, 0) << "kKnownStreamMisuses lists " << k.name << " with no sites";
+    }
+    for (const auto& d : kSynchronousByDesign) {
+        if (d.name) EXPECT_NE(nullptr, find(d.name)) << "kSynchronousByDesign names no case " << d.name;
     }
     for (const auto& name : kCapturable) {
         const Case* c = find(name.c_str());
@@ -1330,6 +1351,7 @@ inline StreamUses auditStreamUse(Case& c, cudaStream_t s)
     }
     NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
     for (const auto& d : kSynchronousByDesign) {
+        if (d.name && c.name != d.name) continue;
         const auto it = uses.find(UseKey(d.file, d.function, d.call, kLegacyStream));
         if (it == uses.end()) continue;
         for (auto line = it->second.begin(); line != it->second.end();) {
