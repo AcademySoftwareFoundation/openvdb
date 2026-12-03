@@ -485,7 +485,7 @@ private:
 
     // Reads of a voxel outside the 27 regions, from the parent node of the bound region
     // or with a search from the root
-    OPENVDB_NO_INLINE const ValueType& farValue(Index offset, int dx, int dy, int dz) const
+    const ValueType& farValue(Index offset, int dx, int dy, int dz) const
     {
         const Coord xyz = this->farCoord(offset, dx, dy, dz);
         if (const ParentRegion* parent = this->farParent(xyz)) {
@@ -494,7 +494,7 @@ private:
         return mTree->root().getValue(xyz);
     }
 
-    OPENVDB_NO_INLINE bool farIsValueOn(Index offset, int dx, int dy, int dz) const
+    bool farIsValueOn(Index offset, int dx, int dy, int dz) const
     {
         const Coord xyz = this->farCoord(offset, dx, dy, dz);
         if (const ParentRegion* parent = this->farParent(xyz)) {
@@ -503,7 +503,7 @@ private:
         return mTree->root().isValueOn(xyz);
     }
 
-    OPENVDB_NO_INLINE bool
+    bool
     farProbeValue(Index offset, int dx, int dy, int dz, ValueType& value) const
     {
         const Coord xyz = this->farCoord(offset, dx, dy, dz);
@@ -529,12 +529,11 @@ private:
         }
     }
 
-    // Bind to the region at @a origin and fill its cached data. Not inlined, since a
-    // move to a new region is rare and moveTo() is inlined at every call.
-    OPENVDB_NO_INLINE void bind(const Coord& origin);
+    // Bind to the region at @a origin and fill its cached data
+    void bind(const Coord& origin);
 
     // Fill a neighbor region on its first use
-    OPENVDB_NO_INLINE void fillNeighbor(int regionIndex) const;
+    void fillNeighbor(int regionIndex) const;
 
     // Return the parent region at @a origin, which searches the root if it is not
     // in entry @a parentIndex. A region stays cached until another region needs its
