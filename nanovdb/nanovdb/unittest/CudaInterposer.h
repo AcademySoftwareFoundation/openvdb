@@ -210,7 +210,7 @@ inline cudaError_t freeSync(const char* file, int line, const char* function, vo
 }
 
 inline cudaError_t memcpyAsync(const char* file, int line, const char* function, void* dst, const void* src,
-                               size_t bytes, cudaMemcpyKind kind, cudaStream_t stream = 0)
+                               size_t bytes, cudaMemcpyKind kind, cudaStream_t stream)
 {
     Interposer& ip = interposer();
     auditStream(file, line, function, "cudaMemcpyAsync", stream);
@@ -232,7 +232,7 @@ inline cudaError_t memcpyAsync(const char* file, int line, const char* function,
 }
 
 inline cudaError_t memsetAsync(const char* file, int line, const char* function,
-                               void* ptr, int value, size_t bytes, cudaStream_t stream = 0)
+                               void* ptr, int value, size_t bytes, cudaStream_t stream)
 {
     auditStream(file, line, function, "cudaMemsetAsync", stream);
     return (::cudaMemsetAsync)(ptr, value, bytes, stream);
@@ -251,7 +251,7 @@ inline cudaError_t freeAsync(const char* file, int line, const char* function, v
     return (::cudaFreeAsync)(ptr, stream);
 }
 
-inline cudaError_t eventRecord(const char* file, int line, const char* function, cudaEvent_t event, cudaStream_t stream = 0)
+inline cudaError_t eventRecord(const char* file, int line, const char* function, cudaEvent_t event, cudaStream_t stream)
 {
     auditStream(file, line, function, "cudaEventRecord", stream);
     return (::cudaEventRecord)(event, stream);
