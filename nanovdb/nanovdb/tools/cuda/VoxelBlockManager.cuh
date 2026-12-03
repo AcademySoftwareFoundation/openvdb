@@ -40,6 +40,8 @@
 #include <nanovdb/tools/VoxelBlockManager.h>
 #include <nanovdb/cuda/HandleStorage.h>
 #include <cstddef> // for std::byte
+#include <stdexcept> // for std::runtime_error
+#include <utility> // for std::move
 
 namespace nanovdb {
 

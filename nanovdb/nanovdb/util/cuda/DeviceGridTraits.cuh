@@ -16,6 +16,9 @@
 #define NANOVDB_UTIL_CUDA_DEVICEGRIDTRAITS_CUH_HAS_BEEN_INCLUDED
 
 #include <nanovdb/NanoVDB.h>
+#include <nanovdb/util/cuda/Util.h>
+
+#include <cstddef> // for std::size_t, offsetof
 
 namespace nanovdb::util {
 
@@ -26,7 +29,9 @@ namespace cuda {
 /// @details Each probe copies on @c stream and then synchronizes it, so the value it returns
 ///          reflects all work previously issued to @c stream, including on streams created
 ///          with cudaStreamNonBlocking, which a copy on the legacy default stream would not wait for.
-///          The stream has no default: pass 0 explicitly to use the legacy default stream.
+///          The stream has no default: pass 0 for the default stream as configured for the
+///          build (the per-thread stream under --default-stream per-thread), or cudaStreamLegacy
+///          for the legacy default stream.
 /// @tparam BuildT Build type for the grid
 template <typename BuildT>
 struct DeviceGridTraits
