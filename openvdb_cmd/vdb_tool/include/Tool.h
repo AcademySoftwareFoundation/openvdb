@@ -2838,15 +2838,10 @@ inline void Tool::shrinkWrap()
 
   Spinner spin, *progress = mParser.verbose ? &spin : nullptr;
 
-  // Reject invalid parameters while the input geometry is still intact. Once
-  // shrinkWrap is called, the mesh has been consumed when keep=false, so remove
-  // it even if a later step throws.
-  if (useThresholdSeed) {
-    ShrinkWrap<GridT>::validateParameters(closingThreshold);
-  } else {
-    ShrinkWrap<GridT>::validateParameters(closingThreshold, maxErodeIterations);
-  }
   // The vector overload returns the hierarchy finest first, matching "levels".
+  // It validates its parameters before taking ownership of the mesh, so those
+  // errors leave the input geometry intact. With keep=false, remove the mesh
+  // once it has been consumed, even if shrinkWrap or a later step throws.
   auto consumeMesh = [&](){ if (!keep) mGeom.erase(std::next(it).base()); };
   std::vector<GridT::Ptr> grids;
   try {
@@ -2854,7 +2849,7 @@ inline void Tool::shrinkWrap()
         mesh->bbox(), voxel, closingThreshold, maxErodeIterations,
         useConservativeOffset, useThresholdSeed, width, progress);
   } catch (...) {
-    consumeMesh();
+    if (mesh->vtx().empty()) consumeMesh();// moved-from, i.e. ownership was taken
     throw;
   }
   consumeMesh();
