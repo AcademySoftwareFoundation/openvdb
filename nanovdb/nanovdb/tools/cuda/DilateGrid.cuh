@@ -210,6 +210,7 @@ void DilateGrid<BuildT, ResourceT>::dilateRoot()
         uint64_t rootAndUpperSize = mSrcTreeData.mNodeOffset[1] - mSrcTreeData.mNodeOffset[3];
         auto srcRootAndUpperBuffer = nanovdb::HostBuffer::create(rootAndUpperSize);
         cudaCheck(cudaMemcpyAsync(srcRootAndUpperBuffer.data(), deviceSrcRoot, rootAndUpperSize, cudaMemcpyDeviceToHost, mStream));
+        cudaCheck(cudaStreamSynchronize(mStream));// required for host access to the root tiles
         auto srcRootAndUpper = static_cast<RootT*>(srcRootAndUpperBuffer.data());
 
         // For each original root tile, consider adding those tiles in its 26-connected neighborhood

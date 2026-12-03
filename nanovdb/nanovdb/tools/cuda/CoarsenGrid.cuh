@@ -197,6 +197,7 @@ void CoarsenGrid<BuildT, ResourceT>::coarsenRoot()
         uint64_t rootSize = mSrcTreeData.mNodeOffset[2] - mSrcTreeData.mNodeOffset[3];
         auto srcRootBuffer = nanovdb::HostBuffer::create(rootSize);
         cudaCheck(cudaMemcpyAsync(srcRootBuffer.data(), deviceSrcRoot, rootSize, cudaMemcpyDeviceToHost, mStream));
+        cudaCheck(cudaStreamSynchronize(mStream));// required for host access to the root tiles
         auto srcRoot = static_cast<RootT*>(srcRootBuffer.data());
 
         // Add all root tiles, reordering if necessary
