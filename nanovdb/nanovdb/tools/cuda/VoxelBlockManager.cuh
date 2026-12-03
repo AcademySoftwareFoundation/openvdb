@@ -342,7 +342,8 @@ struct BuildVoxelBlockManagerFunctor
 /// @tparam Log2BlockWidth  Log2 of the number of active voxels per VBM block
 /// @tparam BufferT         Device buffer type (deduced from handle)
 /// @param d_grid  Device-side grid pointer passed to the build kernel; lowerCount
-///                is read from device memory via DeviceGridTraits
+///                is read from device memory via DeviceGridTraits, ordered after prior
+///                work on @c stream (which is synchronized for the read)
 /// @param handle  Pre-allocated handle (blockCount/firstOffset/lastOffset already set)
 /// @param stream  CUDA stream (default 0)
 template<int Log2BlockWidth, typename BufferT>
@@ -362,7 +363,7 @@ void buildVoxelBlockManager(
         handle.blockCount() * JumpMapLength * sizeof(uint64_t), stream));
 
     using Traits = util::cuda::DeviceGridTraits<ValueOnIndex>;
-    const uint32_t lowerCount = Traits::getTreeData(d_grid).mNodeCount[1];
+    const uint32_t lowerCount = Traits::getTreeData(d_grid, stream).mNodeCount[1];
     using Op = BuildVoxelBlockManagerFunctor<Log2BlockWidth>;
     util::cuda::operatorKernel<Op>
         <<<dim3(lowerCount, Op::SlicesPerLowerNode, 1), Op::MaxThreadsPerBlock, 0, stream>>>(
@@ -373,7 +374,8 @@ void buildVoxelBlockManager(
 
 /// @brief Allocate device buffers and build a VoxelBlockManager on the device.
 ///        Returns a fully-constructed VoxelBlockManagerHandle backed by device memory.
-///        Grid dimensions (when not supplied) are read from device memory via DeviceGridTraits.
+///        Grid dimensions (when not supplied) are read from device memory via DeviceGridTraits,
+///        ordered after prior work on @c stream (which is synchronized for the read).
 /// @tparam Log2BlockWidth  Log2 of the number of active voxels per VBM block
 /// @tparam BufferT         Device buffer type (default: nanovdb::cuda::Buffer<std::byte>)
 /// @param d_grid       Device-side grid pointer
@@ -402,7 +404,7 @@ buildVoxelBlockManager(
 
     using Traits = util::cuda::DeviceGridTraits<ValueOnIndex>;
     if (!firstOffset) firstOffset = 1;
-    if (!lastOffset)  lastOffset  = Traits::getActiveVoxelCount(d_grid);
+    if (!lastOffset)  lastOffset  = Traits::getActiveVoxelCount(d_grid, stream);
     if (lastOffset < firstOffset) {// empty grid: an empty handle, through the pool's resource when one is needed
         if constexpr (BufferIsDefaultConstructible<BufferT>::value) {
             return nanovdb::tools::VoxelBlockManagerHandle<BufferT>{};
