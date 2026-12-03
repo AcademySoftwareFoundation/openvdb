@@ -58,7 +58,7 @@ public:
     ///        must outlive this instance (defaults to the per-type default resource)
     SignedFloodFill(bool verbose = false, cudaStream_t stream = 0,
                     ResourceT& resource = nanovdb::cuda::default_resource<ResourceT>())
-        : mStream(stream), mVerbose(verbose), mResource(&resource) {}
+        : mStream(stream), mTimer(stream), mVerbose(verbose), mResource(&resource) {}
 
     /// @brief Toggle on and off verbose mode
     /// @param on if true verbose is turned on
@@ -223,6 +223,7 @@ void SignedFloodFill<BuildT, ResourceT>::operator()(NanoGrid<BuildT> *d_grid)
     kernels::cpyNodeCountKernel<BuildT><<<1, 1, 0, mStream>>>(d_grid, d_count);
     cudaCheckError();
     cudaCheck(cudaMemcpyAsync(&count, d_count, 4*sizeof(uint64_t), cudaMemcpyDeviceToHost, mStream));
+    cudaCheck(cudaStreamSynchronize(mStream));// count sets the launch sizes below
     countBuf.destroy(mStream);
 
     static const int threadsPerBlock = 128;
