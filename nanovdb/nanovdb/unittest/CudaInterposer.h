@@ -9,21 +9,23 @@
 ///        it:
 ///        - Defer: make device-to-host copies truly asynchronous (see
 ///          Interposer).
-///        - Audit: record every use of a stream other than the one the
-///          caller passed: the legacy default stream (a stream argument of 0
-///          or cudaStreamLegacy, and the synchronous cudaMemcpy, cudaMemset,
-///          cudaMalloc, cudaFree, cudaMallocManaged, cudaMallocHost and
-///          cudaFreeHost), the
+///        - Audit: record every use, by a wrapped call or a kernel launch, of
+///          a stream other than the one the caller passed: the legacy default
+///          stream (a stream argument of 0 or cudaStreamLegacy, and the
+///          synchronous cudaMemcpy, cudaMemset, cudaMalloc, cudaFree,
+///          cudaMallocManaged, cudaMallocHost and cudaFreeHost), the
 ///          per-thread default stream, any other stream, and
 ///          cudaDeviceSynchronize. Kernel launches are seen through
 ///          CudaLaunchShim.cpp, which calls nanovdb_test_on_kernel_launch():
-///          the including file must define it and forward to
-///          onKernelLaunch().
+///          the test file must define it and forward to onKernelLaunch().
 ///
-///        Include this header after every CCCL header and before every
-///        NanoVDB header, in one translation unit of the executable: the macros at the
-///        end rename the calls in everything that follows, and CCCL's include
-///        guards keep them out of CCCL. The calls CCCL makes itself are
+///        In the test file, include this header after every CCCL header and
+///        before every NanoVDB header: the macros at the end rename the calls
+///        in everything that follows, and CCCL's include guards keep them out
+///        of CCCL. The state lives in inline functions, so it is shared by
+///        every translation unit that includes the header; CudaLaunchShim.cpp
+///        includes it only for kHarnessError and kHarnessExit, and makes no
+///        wrapped call. The calls CCCL makes itself are
 ///        therefore not seen, apart from its kernel launches. The state is
 ///        global and not locked, so only one thread may make CUDA calls while
 ///        a watch is on, and watch scopes do not nest. Stream 0 is taken to be
@@ -130,17 +132,18 @@ struct Interposer
     // Defer: a cudaMemcpyAsync that isReadback() accepts (one of kind
     // cudaMemcpyDeviceToHost, whatever its destination, managed memory
     // included, or of kind cudaMemcpyDefault from device or managed memory
-    // into pageable or pinned host memory) goes to a pinned staging buffer, its destination is filled with kPoisonByte at
-    // once, and the bytes reach the destination only when a call that the
-    // CUDA documentation says synchronizes guarantees that the copy has
-    // completed:
+    // into pageable or pinned host memory) goes to a pinned staging buffer,
+    // its destination is filled with kPoisonByte at once, and the bytes reach
+    // the destination only when a call that the CUDA documentation says
+    // synchronizes guarantees that the copy has completed:
     // - cudaStreamSynchronize(s), or a successful cudaStreamQuery(s), delivers
     //   the copies that stream order puts before that point of s;
     // - cudaEventSynchronize(e), or a successful cudaEventQuery(e), delivers
     //   the copies that stream order puts before the last record of e;
     // - a cudaMemcpy other than between device (or managed) memory, and a
     //   cudaMemset of pinned host memory, deliver the copies before that point
-    //   of the legacy default stream;
+    //   of the legacy default stream; memory that cannot be queried counts as
+    //   host memory for both;
     // - cudaDeviceSynchronize delivers everything.
     // cudaFree and cudaFreeHost deliver nothing, since their synchronization is
     // not guaranteed; cudaFreeHost drops the pending copies into the block it
@@ -157,9 +160,7 @@ struct Interposer
     // next scope, after the device is idle, since a superseded staging copy
     // may still be running.
     // Not checked: kernels that read pinned host memory a deferred copy is
-    // filling, work that CCCL issues itself, apart from kernel launches, and
-    // cudaMemPrefetchAsync (util/cuda/Util.h), which is neither wrapped nor
-    // audited.
+    // filling, and work that CCCL issues itself, apart from kernel launches.
     struct Deferred
     {
         char*        dst;
@@ -193,8 +194,9 @@ inline Interposer& interposer()
     return instance;
 }
 
-/// @brief Path relative to the nanovdb include root, e.g. "tools/cuda/GridStats.cuh",
-///        whichever include directory the file was found through.
+/// @brief Path relative to the nanovdb include root, e.g.
+///        "tools/cuda/GridStats.cuh", whichever include directory the file
+///        was found through.
 inline std::string includePath(const char* file)
 {
     const std::string path(file);
@@ -330,12 +332,14 @@ inline Clock nextClock(cudaStream_t stream)
     Clock clock = found == ip.streams.end() ? Clock() : found->second.clock;
     const bool blocking = isBlocking(s, found == ip.streams.end() || found->second.blocking);
     if (s == cudaStreamLegacy) {
-        // Legacy-stream work waits for the work issued on every blocking stream.
+        // Legacy-stream work waits for the work issued on every blocking
+        // stream.
         for (const auto& other : ip.streams) {
             if (other.first != s && other.second.blocking) join(clock, other.second.clock);
         }
     } else if (blocking) {
-        // Work on a blocking stream waits for the work issued on the legacy stream.
+        // Work on a blocking stream waits for the work issued on the legacy
+        // stream.
         const auto legacy = ip.streams.find(cudaStreamLegacy);
         if (legacy != ip.streams.end()) join(clock, legacy->second.clock);
     }
@@ -428,7 +432,10 @@ inline void supersede(const void* p, size_t bytes)
     ip.deferred.swap(kept);
 }
 
-/// @brief True if the copy writes host memory from device or managed memory.
+/// @brief True for every copy of kind cudaMemcpyDeviceToHost, whatever its
+///        destination (managed memory included), and for a copy of kind
+///        cudaMemcpyDefault from device or managed memory into pageable or
+///        pinned host memory.
 inline bool isReadback(const Site& site, void* dst, const void* src, cudaMemcpyKind kind)
 {
     if (kind == cudaMemcpyDeviceToHost) return true;
@@ -484,13 +491,18 @@ inline cudaError_t memcpySync(const Site& site, void* dst, const void* src, size
     return result;
 }
 
-/// @brief cudaMemset synchronizes the host only for pinned host memory.
+/// @brief cudaMemset synchronizes the host only for pinned host memory. The
+///        CUDA 11 documentation also named Unified Memory; the CUDA 12 and
+///        13 documentation does not, so a memset of managed memory delivers
+///        nothing. As in synchronizesHost, memory that cannot be queried
+///        counts as host memory.
 inline cudaError_t memsetSync(const Site& site, void* ptr, int value, size_t bytes)
 {
     auditStream(site, "cudaMemset", cudaStreamLegacy);
     if (!deferring()) return (::cudaMemset)(ptr, value, bytes);
     const Clock clock = nextClock(cudaStreamLegacy);
-    const bool synchronizing = memoryOf(site, ptr) == Memory::Pinned;
+    const Memory memory = memoryOf(site, ptr);
+    const bool synchronizing = memory == Memory::Pinned || memory == Memory::Unknown;
     const cudaError_t result = (::cudaMemset)(ptr, value, bytes);
     if (result != cudaSuccess) return result;
     commit(cudaStreamLegacy, clock);
@@ -593,6 +605,32 @@ inline cudaError_t memsetAsync(const Site& site, void* ptr, int value, size_t by
     }
     return result;
 }
+
+/// @brief Prefetching moves managed memory and writes none, so it is only
+///        ordered on its stream. CUDA 13 replaced the device argument with a
+///        cudaMemLocation and flags.
+#if CUDART_VERSION < 13000
+inline cudaError_t memPrefetchAsync(const Site& site, const void* ptr, size_t bytes, int device, cudaStream_t stream)
+{
+    auditStream(site, "cudaMemPrefetchAsync", stream);
+    if (!deferring()) return (::cudaMemPrefetchAsync)(ptr, bytes, device, stream);
+    const Clock clock = nextClock(stream);
+    const cudaError_t result = (::cudaMemPrefetchAsync)(ptr, bytes, device, stream);
+    if (result == cudaSuccess) commit(stream, clock);
+    return result;
+}
+#else
+inline cudaError_t memPrefetchAsync(const Site& site, const void* ptr, size_t bytes, cudaMemLocation location,
+                                    unsigned int flags, cudaStream_t stream)
+{
+    auditStream(site, "cudaMemPrefetchAsync", stream);
+    if (!deferring()) return (::cudaMemPrefetchAsync)(ptr, bytes, location, flags, stream);
+    const Clock clock = nextClock(stream);
+    const cudaError_t result = (::cudaMemPrefetchAsync)(ptr, bytes, location, flags, stream);
+    if (result == cudaSuccess) commit(stream, clock);
+    return result;
+}
+#endif
 
 template<typename T>
 cudaError_t mallocAsync(const Site& site, T** ptr, size_t bytes, cudaStream_t stream)
@@ -813,6 +851,7 @@ struct AuditScope
 #define cudaFreeHost(...)          ::nanovdb_test::freeHost(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMemcpyAsync(...)       ::nanovdb_test::memcpyAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMemsetAsync(...)       ::nanovdb_test::memsetAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
+#define cudaMemPrefetchAsync(...)  ::nanovdb_test::memPrefetchAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMallocAsync(...)       ::nanovdb_test::mallocAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaFreeAsync(...)         ::nanovdb_test::freeAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaEventRecord(...)       ::nanovdb_test::eventRecord(NANOVDB_TEST_SITE, __VA_ARGS__)
