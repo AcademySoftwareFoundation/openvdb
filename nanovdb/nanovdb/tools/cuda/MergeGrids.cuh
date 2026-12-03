@@ -193,7 +193,7 @@ MergeGrids<BuildT, ResourceT>::getHandle(const BufferT &pool)
 template<typename BuildT, typename ResourceT>
 void MergeGrids<BuildT, ResourceT>::mergeRoot()
 {
-    // Creates a new merged tree root with the merged tiles of the two input root topologies
+    // Creates a new merged tree root with the merged tiles of all input root topologies
 
     int device = 0;
     cudaGetDevice(&device);
@@ -208,9 +208,6 @@ void MergeGrids<BuildT, ResourceT>::mergeRoot()
             (uint64_t(uint32_t(int64_t(ijk[1]) + kOffset) >> 12) << 21) | // y is the middle 21 bits
             (uint64_t(uint32_t(int64_t(ijk[0]) + kOffset) >> 12) << 42); //  x is the upper 21 bits
     };// coordToKey lambda functor
-
-    // Make a host copy of the source root topology RootNode for both inputs
-    // Then, merge tiles of two sources in a sorted container
 
     // Union the root tiles of every (non-null) input into a sorted container.
     // emplace dedups by spatial key, so any number of inputs combine naturally.
