@@ -1188,13 +1188,13 @@ const auto* dstGrid = dilatedH.deviceGrid<OnIdx>();
 // 1) Move overlapping values: oldSidecar -> newSidecar (sized to new count).
 const float* oldSidecar = nullptr;   // your old per-active-voxel data
 float*       newSidecar = nullptr;   // fresh alloc, size = new activeVoxelCount(+1)
-auto srcLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(srcGrid).mNodeCount[0];
+auto srcLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(srcGrid, cudaStream_t(0)).mNodeCount[0];
 nanovdb::util::cuda::operatorKernel<
     nanovdb::util::cuda::InjectGridDataFunctor<OnIdx, float>>
     <<<srcLeaves, 256>>>(srcGrid, dstGrid, oldSidecar, newSidecar);
 
 // 2) Find the new voxels: per-leaf overlap mask; new = dstMask & ~overlap.
-auto dstLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(dstGrid).mNodeCount[0];
+auto dstLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(dstGrid, cudaStream_t(0)).mNodeCount[0];
 nanovdb::cuda::Buffer<nanovdb::Mask<3>> maskBuf(cudaStream_t(0), dstLeaves, nanovdb::cuda::noInit);
 nanovdb::Mask<3>* overlap = maskBuf.data();      // device memory, one Mask per leaf
 unsigned nthreads = 128, nblocks = (dstLeaves + nthreads - 1) / nthreads;
@@ -1574,7 +1574,7 @@ static void launchBoxStencil()
     auto vbmH  = nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid);
 
     // Active-voxel count via the device tree data; one VBM block per BlockWidth.
-    auto td = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(grid);
+    auto td = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(grid, cudaStream_t(0));
     const std::size_t nBlocks =
         (td.mVoxelCount + VBM::BlockWidth - 1) >> Log2BlockWidth;
 

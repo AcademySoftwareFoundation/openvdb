@@ -40,6 +40,9 @@
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <algorithm>// for std::sort
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <unordered_set>
 #include <iomanip> // for std::setw, std::setfill
 #include <thread> // for std::thread
@@ -3439,7 +3442,7 @@ TEST(TestNanoVDBCUDA, DilateInjectPrune_ValueOnIndex)
     auto dilatedHandle = dilator.getHandle(SingleBufT());
     auto dilatedGrid = dilatedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(dilatedGrid);
-    auto dilatedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dilatedGrid);
+    auto dilatedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dilatedGrid, cudaStream_t(0));
     EXPECT_EQ(dilatedTreeData.mNodeCount[0], 13);
     EXPECT_EQ(dilatedTreeData.mNodeCount[1], 12);
     EXPECT_EQ(dilatedTreeData.mNodeCount[2], 5);
@@ -3514,7 +3517,7 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamDilate_ValueOnIndex)
         dilator.setVerbose(0);
         auto handle = dilator.getHandle(SingleBufT());
         cudaCheck(cudaStreamSynchronize(stream));
-        const auto treeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(handle.deviceGrid<BuildT>());
+        const auto treeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(handle.deviceGrid<BuildT>(), stream);
         auto hostHandle = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(handle, stream);
         return std::make_pair(treeData.mVoxelCount, hostHandle.grid<BuildT>()->mChecksum.full());
     };
@@ -3580,6 +3583,134 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamSignedFloodFill)
     cudaCheck(cudaStreamDestroy(nb));
     EXPECT_EQ(reference, candidate);
 }// NonBlockingStreamSignedFloodFill
+
+// Holds back the work queued on a stream after it until it opens: a host function on the
+// stream waits for the gate. A helper thread opens it on release() or after a timeout, so a
+// host thread that blocks on the stream while the gate is closed cannot deadlock. The
+// destructor releases the gate and synchronizes the stream.
+class StreamGate
+{
+public:
+    StreamGate(cudaStream_t stream, std::chrono::milliseconds timeout) : mStream(stream)
+    {// start the opener first, so the host function is never queued without one
+        mOpener = std::thread([this, timeout] {
+            std::unique_lock<std::mutex> lock(mMutex);
+            mCondition.wait_for(lock, timeout, [this] { return mReleased; });
+            mOpen = true;
+            mCondition.notify_all();
+        });
+        cudaCheck(cudaLaunchHostFunc(mStream, &StreamGate::wait, this));
+    }
+    StreamGate(const StreamGate&) = delete;
+    StreamGate& operator=(const StreamGate&) = delete;
+    ~StreamGate()
+    {
+        this->release();
+        cudaCheck(cudaStreamSynchronize(mStream));
+    }
+    /// @brief Opens the gate now, unless the timeout already has.
+    void release()
+    {
+        if (!mOpener.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mReleased = true;
+        }
+        mCondition.notify_all();
+        mOpener.join();
+    }
+
+private:
+    static void CUDART_CB wait(void *gate)
+    {
+        auto *self = static_cast<StreamGate*>(gate);
+        std::unique_lock<std::mutex> lock(self->mMutex);
+        self->mCondition.wait(lock, [self] { return self->mOpen; });
+    }
+
+    cudaStream_t            mStream;
+    std::mutex              mMutex;
+    std::condition_variable mCondition;
+    bool                    mReleased = false, mOpen = false;
+    std::thread             mOpener;
+};// StreamGate
+
+// buildVoxelBlockManager must read the grid's counts in order on the stream it is given.
+// A one-voxel grid sits in a device buffer. On a non-blocking stream, a StreamGate holds back
+// a copy that replaces it with a grid spanning 16 lower nodes, and each VBM build is called
+// while the gate is closed. A count read that does not wait for the stream returns before the
+// gate opens and sees the one-voxel grid: the allocating build sizes its handle for one voxel,
+// and the in-place build launches over one lower node and leaves most firstLeafID entries
+// unwritten. A read that waits for the stream blocks until the gate's timeout opens it, and
+// sees the 16-node grid.
+TEST(TestNanoVDBCUDA, NonBlockingStreamVoxelBlockManager)
+{
+    using BuildT = nanovdb::ValueOnIndex;
+    using Traits = nanovdb::util::cuda::DeviceGridTraits<BuildT>;
+    static constexpr int Log2BlockWidth = 7;
+    static constexpr int JumpMapLength = nanovdb::tools::VoxelBlockManagerBase<Log2BlockWidth>::JumpMapLength;
+    cudaStream_t nb = nullptr;
+    cudaCheck(cudaStreamCreateWithFlags(&nb, cudaStreamNonBlocking));
+    {// the buffers and handles free on nb, so they go before it does
+        auto makeGrid = [nb](const std::vector<nanovdb::Coord>& voxels) {
+            nanovdb::cuda::Buffer<nanovdb::Coord> buf(nb, voxels.size(), nanovdb::cuda::noInit);
+            cudaCheck(cudaMemcpyAsync(buf.data(), voxels.data(), voxels.size() * sizeof(nanovdb::Coord), cudaMemcpyHostToDevice, nb));
+            auto handle = nanovdb::tools::cuda::voxelsToGrid<BuildT>(buf.data(), voxels.size(), 1.0, nb);
+            cudaCheck(cudaStreamSynchronize(nb));
+            return handle;
+        };
+        std::vector<nanovdb::Coord> smallVoxels{nanovdb::Coord(0)}, largeVoxels;
+        const auto box = nanovdb::CoordBBox::createCube(0, int(nanovdb::NanoLeaf<BuildT>::DIM) - 1);
+        for (int n = 0; n < 16; ++n)// one leaf-sized box in each of 16 lower nodes
+            for (auto it = box.begin(); it; ++it)
+                largeVoxels.push_back(*it + nanovdb::Coord(n * int(nanovdb::NanoLower<BuildT>::DIM), 0, 0));
+        auto smallHandle = makeGrid(smallVoxels), largeHandle = makeGrid(largeVoxels);
+        auto *smallGrid = smallHandle.deviceGrid<BuildT>(), *largeGrid = largeHandle.deviceGrid<BuildT>();
+        EXPECT_TRUE(smallGrid && largeGrid);
+        EXPECT_EQ(1u,  Traits::getTreeData(smallGrid, nb).mNodeCount[1]);
+        EXPECT_EQ(16u, Traits::getTreeData(largeGrid, nb).mNodeCount[1]);
+
+        auto download = [nb](const auto& vbm) {
+            std::vector<uint32_t> firstLeafID(vbm.blockCount());
+            std::vector<uint64_t> jumpMap(vbm.blockCount() * JumpMapLength);
+            cudaCheck(cudaMemcpyAsync(firstLeafID.data(), vbm.deviceFirstLeafID(), firstLeafID.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, nb));
+            cudaCheck(cudaMemcpyAsync(jumpMap.data(), vbm.deviceJumpMap(), jumpMap.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost, nb));
+            cudaCheck(cudaStreamSynchronize(nb));
+            return std::make_pair(firstLeafID, jumpMap);
+        };
+        auto reference = nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(largeGrid, 0, 0, 0, nb);
+        EXPECT_EQ(largeVoxels.size() >> Log2BlockWidth, reference.blockCount());
+        const auto referenceData = download(reference);
+
+        nanovdb::cuda::Buffer<std::byte> gridBuffer(nb, std::max(smallHandle.bufferSize(), largeHandle.bufferSize()), nanovdb::cuda::noInit);
+        auto *grid = reinterpret_cast<nanovdb::NanoGrid<BuildT>*>(gridBuffer.data());
+        // Puts the one-voxel grid in the buffer and queues the copy of the 16-node grid over it
+        // behind a closed gate, then calls build. The gate opens when build returns, or after
+        // the timeout if build waits for nb, and nb is synchronized before this returns.
+        auto buildBehindGatedSwap = [&](auto&& build) {
+            cudaCheck(cudaMemcpyAsync(grid, smallGrid, smallHandle.bufferSize(), cudaMemcpyDeviceToDevice, nb));
+            cudaCheck(cudaStreamSynchronize(nb));
+            StreamGate gate(nb, std::chrono::seconds(2));
+            cudaCheck(cudaMemcpyAsync(grid, largeGrid, largeHandle.bufferSize(), cudaMemcpyDeviceToDevice, nb));
+            return build();
+        };
+
+        auto allocated = buildBehindGatedSwap([&] {
+            return nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid, 0, 0, 0, nb);
+        });
+        EXPECT_EQ(reference.blockCount(), allocated.blockCount());
+        EXPECT_EQ(reference.lastOffset(), allocated.lastOffset());
+        if (allocated.blockCount() == reference.blockCount()) EXPECT_TRUE(download(allocated) == referenceData);
+
+        auto inPlace = nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(largeGrid, 0, 0, 0, nb);
+        cudaCheck(cudaMemsetAsync(inPlace.deviceFirstLeafID(), 0xFF, inPlace.blockCount() * sizeof(uint32_t), nb));
+        buildBehindGatedSwap([&] {
+            nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid, inPlace, nb);
+        });
+        EXPECT_TRUE(download(inPlace) == referenceData);
+    }
+    cudaCheck(cudaStreamDestroy(nb));
+}// NonBlockingStreamVoxelBlockManager
 
 __global__ void bufferFillKernel(unsigned char *p, size_t n, unsigned char v)
 {
@@ -3758,7 +3889,7 @@ TEST(TestNanoVDBCUDA, RefineCoarsen_ValueOnIndex)
     auto refinedHandle = refiner.getHandle(SingleBufT());
     auto refinedGrid = refinedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(refinedGrid);
-    auto refinedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(refinedGrid);
+    auto refinedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(refinedGrid, cudaStream_t(0));
     EXPECT_EQ(refinedTreeData.mNodeCount[0], 4);
     EXPECT_EQ(refinedTreeData.mNodeCount[1], 3);
     EXPECT_EQ(refinedTreeData.mNodeCount[2], 2);
@@ -3817,7 +3948,7 @@ TEST(TestNanoVDBCUDA, MergeGrids_ValueOnIndex)
     auto mergedHandle = merger.getHandle();
     auto mergedGrid = mergedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(mergedGrid);
-    auto mergedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(mergedGrid);
+    auto mergedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(mergedGrid, cudaStream_t(0));
     EXPECT_EQ(mergedTreeData.mNodeCount[0], 21);
     EXPECT_EQ(mergedTreeData.mNodeCount[1], 14);
     EXPECT_EQ(mergedTreeData.mNodeCount[2], 6);
@@ -3830,7 +3961,7 @@ TEST(TestNanoVDBCUDA, MergeGridsNary_ValueOnIndex)
     using nanovdb::Coord;
     using GridT = nanovdb::NanoGrid<BuildT>;
     auto treeData = [](const GridT* g) {
-        return nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(g);
+        return nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(g, cudaStream_t(0));
     };
 
     // Three inputs: A and B overlap (12 shared voxels, as in the binary test),
