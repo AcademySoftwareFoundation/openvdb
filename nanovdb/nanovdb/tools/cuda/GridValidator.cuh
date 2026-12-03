@@ -19,27 +19,34 @@
 #include <nanovdb/tools/cuda/GridChecksum.cuh>
 #include <nanovdb/util/cuda/Util.h>
 
+#include <iostream> // for std::cerr
+#include <array> // for std::array
+#include <ostream> // for std::endl
+
 namespace nanovdb {
 
 namespace tools::cuda {
 
-/// @brief Return true if the specified grid passes several validation tests.
+/// @brief Return true if the specified device grid passes several validation tests.
 ///
-/// @param grid Grid to validate
-/// @param detailed If true the validation test is detailed and relatively slow.
+/// @param d_grid Device pointer to the grid to validate
+/// @param mode Defines how thorough the validation is, including the mode used to validate the checksum
 /// @param verbose If true information about the first failed test is printed to std::cerr
+/// @param stream CUDA stream on which the validation runs. The call synchronizes this stream before returning.
 template <typename ValueT>
 bool isValid(const NanoGrid<ValueT> *d_grid, CheckMode mode, bool verbose = false, cudaStream_t stream = 0)
 {
-    static const int size = 100;
-    std::unique_ptr<char[]> strUP(new char[size]);
-    util::cuda::unique_ptr<char> d_strUP(size);
-    char *str = strUP.get(), *d_str = d_strUP.get();
+    std::array<char, 100> msg{};
+    util::cuda::unique_ptr<char> d_strUP(msg.size(), stream);
+    char *str = msg.data(), *d_str = d_strUP.get();
 
     util::cuda::lambdaKernel<<<1, 1, 0, stream>>>(1, [=] __device__(size_t) {nanovdb::tools::checkGrid(d_grid, d_str, mode);});
-    cudaMemcpyAsync(str, d_str, size, cudaMemcpyDeviceToHost, stream);
+    cudaCheckError();
+    cudaCheck(cudaMemcpyAsync(str, d_str, msg.size(), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
+    msg.back() = '\0';
 
-    if (util::empty(str) && !cuda::validateChecksum(d_grid, mode)) util::strcpy(str, "Mis-matching checksum");
+    if (util::empty(str) && !cuda::validateChecksum(d_grid, mode, stream)) util::strcpy(str, "Mis-matching checksum");
     if (verbose && !util::empty(str)) std::cerr << "Validation failed: " << str << std::endl;
 
     return util::empty(str);
