@@ -30,6 +30,9 @@
 #include <nanovdb/util/cuda/Util.h>
 #include <nanovdb/tools/cuda/GridChecksum.cuh>
 #include <nanovdb/io/IO.h>// debugging needs io of Coord
+#include <algorithm> // for std::sort
+#include <cstddef> // for std::byte
+#include <stdexcept> // for std::runtime_error and std::invalid_argument
 
 namespace nanovdb {
 
@@ -41,6 +44,7 @@ namespace tools::cuda {
 /// @param d_grid Non-const device pointer to the grid that will be flood-filled
 /// @param verbose If true timing information will be printed to the terminal
 /// @param stream optional cuda stream
+/// @throw std::invalid_argument if @c d_grid is null
 template<typename BuildT, typename ResourceT = nanovdb::cuda::DeviceResource>
 typename util::enable_if<BuildTraits<BuildT>::is_float, void>::type
 signedFloodFill(NanoGrid<BuildT> *d_grid, bool verbose = false, cudaStream_t stream = 0);
@@ -64,6 +68,8 @@ public:
     /// @param on if true verbose is turned on
     void setVerbose(bool on = true) {mVerbose = on;}
 
+    /// @brief Signed flood-fill @c d_grid in place on this instance's stream
+    /// @throw std::invalid_argument if @c d_grid is null
     void operator()(NanoGrid<BuildT> *d_grid);
 
 private:
@@ -226,7 +232,7 @@ template <typename BuildT, typename ResourceT>
 void SignedFloodFill<BuildT, ResourceT>::operator()(NanoGrid<BuildT> *d_grid)
 {
     static_assert(BuildTraits<BuildT>::is_float, "cuda::SignedFloodFill only works on float grids");
-    NANOVDB_ASSERT(d_grid);
+    if (!d_grid) throw std::invalid_argument("SignedFloodFill: null device grid");
     uint64_t count[4];
     BufT<uint64_t> countBuf(mStream, this->ref(), 4, nanovdb::cuda::noInit);
     uint64_t *d_count = countBuf.data();
