@@ -3647,8 +3647,8 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamVoxelBlockManager)
 {
     using BuildT = nanovdb::ValueOnIndex;
     using Traits = nanovdb::util::cuda::DeviceGridTraits<BuildT>;
-    constexpr int Log2BlockWidth = 7;
-    constexpr int JumpMapLength = nanovdb::tools::VoxelBlockManagerBase<Log2BlockWidth>::JumpMapLength;
+    static constexpr int Log2BlockWidth = 7;
+    static constexpr int JumpMapLength = nanovdb::tools::VoxelBlockManagerBase<Log2BlockWidth>::JumpMapLength;
     cudaStream_t nb = nullptr;
     cudaCheck(cudaStreamCreateWithFlags(&nb, cudaStreamNonBlocking));
     {// the buffers and handles free on nb, so they go before it does
