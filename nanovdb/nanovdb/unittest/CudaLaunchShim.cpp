@@ -6,8 +6,9 @@
 /// @brief Interposes the CUDA runtime's kernel launch entry points so that
 ///        TestCudaCapture.cu sees the stream of every kernel launch, including
 ///        <<<>>> launches and the ones CUB makes. Each definition here takes
-///        precedence over the shared CUDA runtime's, then forwards to it, so
-///        the executable must link the shared runtime and libdl.
+///        precedence over the shared CUDA runtime's, forwards to it, and then
+///        reports the launch with its result, so the executable must link the
+///        shared runtime and libdl.
 ///        Not intercepted: the per-thread-default-stream variants (_ptsz),
 ///        used when compiling with --default-stream per-thread, and
 ///        cudaLaunchCooperativeKernel. TestCudaLaunchShim checks that plain
@@ -19,7 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t stream);
+extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t stream, cudaError_t result);
 
 namespace {
 
@@ -39,14 +40,16 @@ extern "C" cudaError_t cudaLaunchKernel(const void* func, dim3 grid, dim3 block,
 {
     using Fn = cudaError_t (*)(const void*, dim3, dim3, void**, size_t, cudaStream_t);
     static const Fn real = reinterpret_cast<Fn>(realFunction("cudaLaunchKernel"));
-    nanovdb_test_on_kernel_launch(func, stream);
-    return real(func, grid, block, args, sharedMem, stream);
+    const cudaError_t result = real(func, grid, block, args, sharedMem, stream);
+    nanovdb_test_on_kernel_launch(func, stream, result);
+    return result;
 }
 
 extern "C" cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t* config, const void* func, void** args)
 {
     using Fn = cudaError_t (*)(const cudaLaunchConfig_t*, const void*, void**);
     static const Fn real = reinterpret_cast<Fn>(realFunction("cudaLaunchKernelExC"));
-    nanovdb_test_on_kernel_launch(func, config ? config->stream : cudaStream_t(0));
-    return real(config, func, args);
+    const cudaError_t result = real(config, func, args);
+    nanovdb_test_on_kernel_launch(func, config ? config->stream : cudaStream_t(0), result);
+    return result;
 }

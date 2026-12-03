@@ -128,8 +128,9 @@ if(NANOVDB_USE_CUDA)
     target_link_libraries(nanovdb_test_cuda_capture PRIVATE nanovdb GTest::GTest GTest::Main ${CMAKE_DL_LIBS})
     set_target_properties(nanovdb_test_cuda_capture PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
     add_test(nanovdb_cuda_capture_unit_test nanovdb_test_cuda_capture)
-    # Each deferred-readback case runs in a child that an alarm ends after
-    # NANOVDB_TEST_DEFER_TIMEOUT seconds (60 by default); this bounds the rest.
+    # Each deferred-readback case runs in a child that a watchdog ends, whole,
+    # after NANOVDB_TEST_DEFER_TIMEOUT seconds (60 by default, and less than
+    # this TIMEOUT, which kCtestTimeout in TestCudaCapture.cu must match).
     set_tests_properties(nanovdb_cuda_capture_unit_test PROPERTIES TIMEOUT 900)
   endif()
 endif()
