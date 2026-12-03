@@ -14,11 +14,12 @@
 ///        cudaLaunchCooperativeKernel. TestCudaLaunchShim checks that plain
 ///        launches are seen.
 
-#include <cuda_runtime_api.h>
+#include "CudaInterposer.h" // for kHarnessError and kHarnessExit
+
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <cstdio>
-#include <cstdlib>
 
 extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t stream, cudaError_t result);
 
@@ -28,8 +29,10 @@ void* realFunction(const char* name)
 {
     void* f = dlsym(RTLD_NEXT, name);
     if (!f) {
-        std::fprintf(stderr, "CudaLaunchShim: dlsym(RTLD_NEXT, \"%s\") failed: %s\n", name, dlerror());
-        std::abort();
+        std::fprintf(stderr, "%sCudaLaunchShim: dlsym(RTLD_NEXT, \"%s\") failed: %s\n", nanovdb_test::kHarnessError, name,
+                     dlerror());
+        std::fflush(stderr);
+        _exit(nanovdb_test::kHarnessExit);
     }
     return f;
 }

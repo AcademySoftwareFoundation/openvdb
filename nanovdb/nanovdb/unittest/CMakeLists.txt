@@ -129,9 +129,13 @@ if(NANOVDB_USE_CUDA)
     set_target_properties(nanovdb_test_cuda_capture PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
     add_test(nanovdb_cuda_capture_unit_test nanovdb_test_cuda_capture)
     # Each deferred-readback case runs in a child that a watchdog ends, whole,
-    # after NANOVDB_TEST_DEFER_TIMEOUT seconds (60 by default, and less than
-    # this TIMEOUT, which kCtestTimeout in TestCudaCapture.cu must match).
-    set_tests_properties(nanovdb_cuda_capture_unit_test PROPERTIES TIMEOUT 900)
+    # after NANOVDB_TEST_DEFER_TIMEOUT seconds (60 by default). A known hang
+    # always uses that time, so the test rejects a value for which the known
+    # hangs plus one more could outlast this TIMEOUT, which bounds the whole
+    # executable and is passed to it.
+    set(NANOVDB_CAPTURE_TEST_TIMEOUT 900)
+    target_compile_definitions(nanovdb_test_cuda_capture PRIVATE NANOVDB_TEST_CTEST_TIMEOUT=${NANOVDB_CAPTURE_TEST_TIMEOUT})
+    set_tests_properties(nanovdb_cuda_capture_unit_test PROPERTIES TIMEOUT ${NANOVDB_CAPTURE_TEST_TIMEOUT})
   endif()
 endif()
 
