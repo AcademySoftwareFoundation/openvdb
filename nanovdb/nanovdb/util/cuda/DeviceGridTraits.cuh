@@ -26,6 +26,7 @@ namespace cuda {
 /// @details Each probe copies on @c stream and then synchronizes it, so the value it returns
 ///          reflects all work previously issued to @c stream, including on streams created
 ///          with cudaStreamNonBlocking, which a copy on the legacy default stream would not wait for.
+///          The stream has no default: pass 0 explicitly to use the legacy default stream.
 /// @tparam BuildT Build type for the grid
 template <typename BuildT>
 struct DeviceGridTraits
@@ -35,7 +36,7 @@ struct DeviceGridTraits
     using RootT = typename nanovdb::NanoRoot<BuildT>;
     using TreeDataT = typename TreeT::DataType;
 
-    static TreeDataT getTreeData(const GridT *d_grid, cudaStream_t stream = 0)
+    static TreeDataT getTreeData(const GridT *d_grid, cudaStream_t stream)
     {
         TreeDataT treeData;
         std::size_t offset = GridT::memUsage();
@@ -44,7 +45,7 @@ struct DeviceGridTraits
         return treeData;
     }
 
-    static uint64_t getActiveVoxelCount(const GridT *d_grid, cudaStream_t stream = 0)
+    static uint64_t getActiveVoxelCount(const GridT *d_grid, cudaStream_t stream)
     {
         uint64_t activeVoxelCount = 0;
         std::size_t offset = GridT::memUsage() + offsetof(TreeT, mVoxelCount);
@@ -53,7 +54,7 @@ struct DeviceGridTraits
         return activeVoxelCount;
     }
 
-    static uint64_t getValueCount(const GridT *d_grid, cudaStream_t stream = 0)
+    static uint64_t getValueCount(const GridT *d_grid, cudaStream_t stream)
     {
         uint64_t valueCount = 0;
         std::size_t offset = offsetof(GridT, mData1);
@@ -62,7 +63,7 @@ struct DeviceGridTraits
         return valueCount;
     }
 
-    static uint64_t getGridSize(const GridT *d_grid, cudaStream_t stream = 0)
+    static uint64_t getGridSize(const GridT *d_grid, cudaStream_t stream)
     {
         uint64_t gridSize = 0;
         std::size_t offset = offsetof(GridT, mGridSize);
@@ -71,7 +72,7 @@ struct DeviceGridTraits
         return gridSize;
     }
 
-    static CoordBBox getIndexBBox(const GridT *d_grid, const TreeDataT &h_treeData, cudaStream_t stream = 0)
+    static CoordBBox getIndexBBox(const GridT *d_grid, const TreeDataT &h_treeData, cudaStream_t stream)
     {
         CoordBBox box;
         std::size_t offset = GridT::memUsage() + h_treeData.mNodeOffset[3] + offsetof(RootT, mBBox);
@@ -80,7 +81,7 @@ struct DeviceGridTraits
         return box;
     }
 
-    static uint32_t getRootTableSize(const GridT *d_grid, const TreeDataT &h_treeData, cudaStream_t stream = 0)
+    static uint32_t getRootTableSize(const GridT *d_grid, const TreeDataT &h_treeData, cudaStream_t stream)
     {
         uint32_t tableSize;
         std::size_t offset = GridT::memUsage() + h_treeData.mNodeOffset[3] + offsetof(RootT, mTableSize);

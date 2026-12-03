@@ -389,13 +389,13 @@ const float* oldSidecar = nullptr;
 float*       newSidecar = nullptr;                   // size = new activeVoxelCount(+1)
 
 // Copy overlapping values (non-overlap dst voxels left untouched):
-auto srcLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(srcGrid).mNodeCount[0];
+auto srcLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(srcGrid, cudaStream_t(0)).mNodeCount[0];
 nanovdb::util::cuda::operatorKernel<
     nanovdb::util::cuda::InjectGridDataFunctor<OnIdx, float>>
     <<<srcLeaves, 256>>>(srcGrid, dstGrid, oldSidecar, newSidecar);
 
 // Per-leaf overlap mask (new voxels = dstMask & ~overlap):
-auto dstLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(dstGrid).mNodeCount[0];
+auto dstLeaves = nanovdb::util::cuda::DeviceGridTraits<OnIdx>::getTreeData(dstGrid, cudaStream_t(0)).mNodeCount[0];
 nanovdb::cuda::Buffer<nanovdb::Mask<3>> maskBuf(cudaStream_t(0), dstLeaves, nanovdb::cuda::noInit);
 nanovdb::Mask<3>* overlap = maskBuf.data();          // device memory
 unsigned nt = 128, nb = (dstLeaves + nt - 1) / nt;

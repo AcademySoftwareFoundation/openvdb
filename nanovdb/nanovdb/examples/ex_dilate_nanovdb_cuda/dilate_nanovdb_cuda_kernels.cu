@@ -50,7 +50,7 @@ void mainDilateGrid(
         gpuTimer.stop();
     }
 
-    uint32_t dstLeafCount = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dstGrid).mNodeCount[0];
+    uint32_t dstLeafCount = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dstGrid, cudaStream_t(0)).mNodeCount[0];
     nanovdb::cuda::Buffer<nanovdb::Mask<3>> dstLeafMaskBuffer;
     nanovdb::Mask<3>* dstLeafMasks = nullptr;
     if (dstLeafCount) {

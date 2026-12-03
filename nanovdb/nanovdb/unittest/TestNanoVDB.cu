@@ -3439,7 +3439,7 @@ TEST(TestNanoVDBCUDA, DilateInjectPrune_ValueOnIndex)
     auto dilatedHandle = dilator.getHandle(SingleBufT());
     auto dilatedGrid = dilatedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(dilatedGrid);
-    auto dilatedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dilatedGrid);
+    auto dilatedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(dilatedGrid, cudaStream_t(0));
     EXPECT_EQ(dilatedTreeData.mNodeCount[0], 13);
     EXPECT_EQ(dilatedTreeData.mNodeCount[1], 12);
     EXPECT_EQ(dilatedTreeData.mNodeCount[2], 5);
@@ -3514,7 +3514,7 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamDilate_ValueOnIndex)
         dilator.setVerbose(0);
         auto handle = dilator.getHandle(SingleBufT());
         cudaCheck(cudaStreamSynchronize(stream));
-        const auto treeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(handle.deviceGrid<BuildT>());
+        const auto treeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(handle.deviceGrid<BuildT>(), stream);
         auto hostHandle = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(handle, stream);
         return std::make_pair(treeData.mVoxelCount, hostHandle.grid<BuildT>()->mChecksum.full());
     };
@@ -3606,8 +3606,8 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamVoxelBlockManager)
     auto smallHandle = makeGrid(smallVoxels), largeHandle = makeGrid(largeVoxels);
     auto *smallGrid = smallHandle.deviceGrid<BuildT>(), *largeGrid = largeHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(smallGrid && largeGrid);
-    EXPECT_EQ(1u,  nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(smallGrid).mNodeCount[1]);
-    EXPECT_EQ(16u, nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(largeGrid).mNodeCount[1]);
+    EXPECT_EQ(1u,  nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(smallGrid, cudaStream_t(0)).mNodeCount[1]);
+    EXPECT_EQ(16u, nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(largeGrid, cudaStream_t(0)).mNodeCount[1]);
 
     auto download = [](const auto& vbm) {
         std::vector<uint32_t> firstLeafID(vbm.blockCount());
@@ -3830,7 +3830,7 @@ TEST(TestNanoVDBCUDA, RefineCoarsen_ValueOnIndex)
     auto refinedHandle = refiner.getHandle(SingleBufT());
     auto refinedGrid = refinedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(refinedGrid);
-    auto refinedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(refinedGrid);
+    auto refinedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(refinedGrid, cudaStream_t(0));
     EXPECT_EQ(refinedTreeData.mNodeCount[0], 4);
     EXPECT_EQ(refinedTreeData.mNodeCount[1], 3);
     EXPECT_EQ(refinedTreeData.mNodeCount[2], 2);
@@ -3889,7 +3889,7 @@ TEST(TestNanoVDBCUDA, MergeGrids_ValueOnIndex)
     auto mergedHandle = merger.getHandle();
     auto mergedGrid = mergedHandle.deviceGrid<BuildT>();
     EXPECT_TRUE(mergedGrid);
-    auto mergedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(mergedGrid);
+    auto mergedTreeData = nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(mergedGrid, cudaStream_t(0));
     EXPECT_EQ(mergedTreeData.mNodeCount[0], 21);
     EXPECT_EQ(mergedTreeData.mNodeCount[1], 14);
     EXPECT_EQ(mergedTreeData.mNodeCount[2], 6);
@@ -3902,7 +3902,7 @@ TEST(TestNanoVDBCUDA, MergeGridsNary_ValueOnIndex)
     using nanovdb::Coord;
     using GridT = nanovdb::NanoGrid<BuildT>;
     auto treeData = [](const GridT* g) {
-        return nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(g);
+        return nanovdb::util::cuda::DeviceGridTraits<BuildT>::getTreeData(g, cudaStream_t(0));
     };
 
     // Three inputs: A and B overlap (12 shared voxels, as in the binary test),
