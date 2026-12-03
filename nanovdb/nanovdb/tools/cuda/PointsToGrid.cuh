@@ -856,6 +856,7 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
             uint32_t *points_per_tile = new uint32_t[mData.nodeCount[2]];
             cudaCheck(cudaMemcpyAsync(points_per_tile, d_points_per_tile, mData.nodeCount[2]*sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
             pointsPerTileScratch.destroy(); d_points_per_tile = nullptr;
+            cudaCheck(cudaStreamSynchronize(mStream));// the per-tile counts below are launch sizes
             for (uint32_t id = 0, offset = 0; id < mData.nodeCount[2]; ++id) {
                 const uint32_t count = points_per_tile[id];
                 util::cuda::offsetLambdaKernel<<<numBlocks(count), mNumThreads, 0, mStream>>>(count, offset, VoxelKeyFunctor<BuildT, PtrT>(), mDeviceData, points, id, d_keys, d_indx);
@@ -940,13 +941,16 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
         cudaCheck(cudaEventSynchronize(copyEvent));
         CALL_CUBS(DeviceReduce::Max, mData.pointsPerLeaf, d_maxPointsPerLeaf, mData.nodeCount[0]);
         cudaCheck(cudaMemcpyAsync(&mMaxPointsPerLeaf, d_maxPointsPerLeaf, sizeof(uint32_t), cudaMemcpyDeviceToHost, mStream));
+        cudaCheck(cudaEventRecord(copyEvent, mStream));
+    }
+
+    cudaCheck(cudaEventSynchronize(copyEvent));// leaf count, and for Point grids the max points per leaf
+    if constexpr(util::is_same<BuildT, Point>::value) {
         //printf("\n Leaf count = %u, max points per leaf = %u\n", mData.nodeCount[0], mMaxPointsPerLeaf);
-        if (mMaxPointsPerLeaf > std::numeric_limits<uint16_t>::max()) {
+        if (mMaxPointsPerLeaf > std::numeric_limits<typename NanoLeaf<Point>::DataType::ArrayType>::max()) {
             throw std::runtime_error("Too many points per leaf: "+std::to_string(mMaxPointsPerLeaf));
         }
     }
-
-    cudaCheck(cudaEventSynchronize(copyEvent));
     mPointsPerLeafPrefixBuf = BufT<uint32_t>(mStream, this->ref(), mData.nodeCount[0], nanovdb::cuda::noInit);
     mData.pointsPerLeafPrefix = mPointsPerLeafPrefixBuf.data();
     CALL_CUBS(DeviceScan::ExclusiveSum, mData.pointsPerLeaf, mData.pointsPerLeafPrefix, mData.nodeCount[0]);

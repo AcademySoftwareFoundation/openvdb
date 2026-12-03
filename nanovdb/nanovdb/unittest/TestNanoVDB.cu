@@ -43,6 +43,7 @@
 #include <unordered_set>
 #include <iomanip> // for std::setw, std::setfill
 #include <thread> // for std::thread
+#include <limits> // for std::numeric_limits
 #include <type_traits>
 #include <utility> // for std::declval
 
@@ -1447,6 +1448,36 @@ TEST(TestNanoVDBCUDA, ThreePointsToGrid)
     EXPECT_EQ(nanovdb::Coord(1,2,3), acc.root().bbox()[1]);
     //timer.stop();
 }// ThreePointsToGrid
+
+// A Point grid stores per-leaf point offsets in its leaf's ArrayType, so PointsToGrid
+// must throw when one leaf would hold more points than ArrayType can count, and
+// accept exactly that many.
+TEST(TestNanoVDBCUDA, MaxPointsPerLeaf_CudaPointsToGrid)
+{
+    using BuildT = nanovdb::Point;
+    using Vec3T  = nanovdb::Vec3f;
+    using ArrayT = nanovdb::NanoLeaf<BuildT>::DataType::ArrayType;
+    const size_t maxCount = std::numeric_limits<ArrayT>::max();
+    const std::vector<Vec3T> points(maxCount + 1, Vec3T(1, 2, 3));// all points in one voxel
+    cudaStream_t stream = nullptr;
+    cudaCheck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    {
+        nanovdb::cuda::Buffer<Vec3T> pointsBuf(stream, points.size(), nanovdb::cuda::noInit);
+        cudaCheck(cudaMemcpyAsync(pointsBuf.data(), points.data(), points.size() * sizeof(Vec3T), cudaMemcpyHostToDevice, stream));// CPU -> GPU
+        {// at the limit
+            nanovdb::tools::cuda::PointsToGrid<BuildT> converter(1.0, nanovdb::Vec3d(0.0), stream);
+            auto handle = converter.getHandle(pointsBuf.data(), maxCount, SingleBufT());
+            EXPECT_TRUE(handle.deviceData());
+            EXPECT_EQ(maxCount, converter.maxPointsPerLeaf());
+        }
+        {// one past the limit
+            nanovdb::tools::cuda::PointsToGrid<BuildT> converter(1.0, nanovdb::Vec3d(0.0), stream);
+            EXPECT_THROW(converter.getHandle(pointsBuf.data(), points.size(), SingleBufT()), std::runtime_error);
+        }
+        cudaCheck(cudaStreamSynchronize(stream));
+    }
+    cudaCheck(cudaStreamDestroy(stream));
+}// MaxPointsPerLeaf_CudaPointsToGrid
 
 TEST(TestNanoVDBCUDA, EightVoxelsToFloatGrid)
 {
