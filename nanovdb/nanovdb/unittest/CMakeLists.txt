@@ -120,6 +120,15 @@ if(NANOVDB_USE_CUDA)
   target_link_libraries(nanovdb_test_cuda_buffer PRIVATE nanovdb GTest::GTest GTest::Main)
   set_target_properties(nanovdb_test_cuda_buffer PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
   add_test(nanovdb_cuda_buffer_unit_test nanovdb_test_cuda_buffer)
+
+  # Graph capture, deferred readbacks and legacy-stream use. The launch shim
+  # interposes cudaLaunchKernel, which needs the shared CUDA runtime and dlsym.
+  if(UNIX)
+    add_executable(nanovdb_test_cuda_capture "TestCudaCapture.cu" "CudaLaunchShim.cpp")
+    target_link_libraries(nanovdb_test_cuda_capture PRIVATE nanovdb GTest::GTest GTest::Main ${CMAKE_DL_LIBS})
+    set_target_properties(nanovdb_test_cuda_capture PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+    add_test(nanovdb_cuda_capture_unit_test nanovdb_test_cuda_capture)
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------
