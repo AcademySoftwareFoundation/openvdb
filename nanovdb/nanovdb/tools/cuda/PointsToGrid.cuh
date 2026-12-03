@@ -947,7 +947,7 @@ void PointsToGrid<BuildT, ResourceT>::countNodes(const PtrT points, size_t point
     cudaCheck(cudaEventSynchronize(copyEvent));// leaf count, and for Point grids the max points per leaf
     if constexpr(util::is_same<BuildT, Point>::value) {
         //printf("\n Leaf count = %u, max points per leaf = %u\n", mData.nodeCount[0], mMaxPointsPerLeaf);
-        if (mMaxPointsPerLeaf > std::numeric_limits<uint16_t>::max()) {
+        if (mMaxPointsPerLeaf > std::numeric_limits<typename NanoLeaf<Point>::DataType::ArrayType>::max()) {
             throw std::runtime_error("Too many points per leaf: "+std::to_string(mMaxPointsPerLeaf));
         }
     }
