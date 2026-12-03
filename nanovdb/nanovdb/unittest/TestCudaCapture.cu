@@ -134,14 +134,14 @@ const KnownDeferFailure kKnownDeferFailures[] = {
 struct KnownStream0Use { const char* name; const char* file; const char* function; const char* call; int sites; const char* issue; };
 const KnownStream0Use kKnownStream0Uses[] = {
     {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
-    {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",       "buildRasterizedRoot", "cudaMemcpy",      1, "TBD"},
+    {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",       "buildRasterizedRoot", "cudaMemcpy",      1, "#2464"},
     {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
     {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
     {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
     {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
     {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
     {"SignedFloodFill", "util/cuda/Timer.h",               "Timer",               "cudaEventRecord", 1, "#2459"},
-    {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh",  "processRoot",         "cudaMemcpy",      3, "TBD"},
+    {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh",  "processRoot",         "cudaMemcpy",      3, "#2464"},
     {"IsValid",         "util/cuda/Util.h",                "mallocAsync",         "cudaMallocAsync", 1, "#2456"},
     {"IsValid",         "util/cuda/Util.h",                "freeAsync",           "cudaFreeAsync",   1, "#2456"},
     {"IsValid",         "tools/cuda/GridChecksum.cuh",     "validateChecksum",    "cudaMemcpyAsync", 1, "#2456"},
