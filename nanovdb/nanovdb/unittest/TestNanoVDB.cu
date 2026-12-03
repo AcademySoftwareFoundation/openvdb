@@ -1448,6 +1448,31 @@ TEST(TestNanoVDBCUDA, ThreePointsToGrid)
     //timer.stop();
 }// ThreePointsToGrid
 
+// A Point grid stores per-leaf point offsets as uint16_t, so PointsToGrid must
+// throw when one leaf would hold more than 65535 points, and accept exactly 65535.
+TEST(TestNanoVDBCUDA, MaxPointsPerLeaf_CudaPointsToGrid)
+{
+    using BuildT = nanovdb::Point;
+    using Vec3T  = nanovdb::Vec3f;
+    const size_t maxCount = std::numeric_limits<uint16_t>::max();
+    const std::vector<Vec3T> points(maxCount + 1, Vec3T(1, 2, 3));// all points in one voxel
+    Vec3T *d_points = nullptr;
+    cudaCheck(cudaMalloc(&d_points, points.size() * sizeof(Vec3T)));
+    cudaCheck(cudaMemcpy(d_points, points.data(), points.size() * sizeof(Vec3T), cudaMemcpyHostToDevice));// CPU -> GPU
+
+    {// at the limit
+        nanovdb::tools::cuda::PointsToGrid<BuildT> converter;
+        auto handle = converter.getHandle(d_points, maxCount, SingleBufT());
+        EXPECT_TRUE(handle.deviceData());
+        EXPECT_EQ(maxCount, converter.maxPointsPerLeaf());
+    }
+    {// one past the limit
+        nanovdb::tools::cuda::PointsToGrid<BuildT> converter;
+        EXPECT_THROW(converter.getHandle(d_points, points.size(), SingleBufT()), std::runtime_error);
+    }
+    cudaCheck(cudaFree(d_points));
+}// MaxPointsPerLeaf_CudaPointsToGrid
+
 TEST(TestNanoVDBCUDA, EightVoxelsToFloatGrid)
 {
     using BuildT = float;
