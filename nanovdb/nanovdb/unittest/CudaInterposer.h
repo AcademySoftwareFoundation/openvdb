@@ -12,7 +12,8 @@
 ///        - Audit: record every use of a stream other than the one the
 ///          caller passed: the legacy default stream (a stream argument of 0
 ///          or cudaStreamLegacy, and the synchronous cudaMemcpy, cudaMemset,
-///          cudaMalloc, cudaFree, cudaMallocHost and cudaFreeHost), the
+///          cudaMalloc, cudaFree, cudaMallocManaged, cudaMallocHost and
+///          cudaFreeHost), the
 ///          per-thread default stream, any other stream, and
 ///          cudaDeviceSynchronize. Kernel launches are seen through
 ///          CudaLaunchShim.cpp, which calls nanovdb_test_on_kernel_launch():
@@ -33,9 +34,9 @@
 ///        error state: cudaPointerGetAttributes and cudaFuncGetName are
 ///        skipped while a CUDA error is pending, and cudaStreamGetFlags, which
 ///        is made even then (see isBlocking), clears its own error only when
-///        none was pending. A pointer query that fails with an error of its
-///        own is a harness error; one that reports an earlier, sticky
-///        asynchronous error leaves it for the forwarded call to report.
+///        none was pending. A pointer query that fails with one of its own
+///        documented errors is a harness error; any other error it reports
+///        is left untouched for the forwarded call to report.
 
 #ifndef NANOVDB_UNITTEST_CUDAINTERPOSER_H_HAS_BEEN_INCLUDED
 #define NANOVDB_UNITTEST_CUDAINTERPOSER_H_HAS_BEEN_INCLUDED
@@ -234,19 +235,20 @@ inline bool isHost(Memory m) { return m == Memory::Pageable || m == Memory::Pinn
 
 /// @brief Whether @c p is pageable or pinned host memory, device memory or
 ///        managed memory. Unknown while an error is pending, or if the query
-///        reports an earlier asynchronous error, which is sticky and left for
-///        the forwarded call to report. A failure of the query's own is a
-///        harness error.
+///        reports any error other than its own documented ones: that is an
+///        earlier asynchronous error, left for the forwarded call to report.
+///        cudaErrorInvalidValue and cudaErrorInvalidDevice are the query's
+///        own, and are cleared and reported as a harness error.
 inline Memory memoryOf(const Site& site, const void* p)
 {
     if (!noErrorPending()) return Memory::Unknown;
     cudaPointerAttributes attributes{};
     const cudaError_t result = (::cudaPointerGetAttributes)(&attributes, p);
-    if (result != cudaSuccess) {
+    if (result == cudaErrorInvalidValue || result == cudaErrorInvalidDevice) {
         (::cudaGetLastError)(); // none was pending: clears the query's own error
-        if ((::cudaPeekAtLastError)() != cudaSuccess) return Memory::Unknown; // sticky
         harnessFailure(site, std::string("cudaPointerGetAttributes failed with ") + cudaGetErrorName(result));
     }
+    if (result != cudaSuccess) return Memory::Unknown; // an earlier asynchronous error
     switch (attributes.type) {
     case cudaMemoryTypeDevice:  return Memory::Device;
     case cudaMemoryTypeManaged: return Memory::Managed;
@@ -508,6 +510,19 @@ inline cudaError_t freeSync(const Site& site, void* ptr)
 {
     auditStream(site, "cudaFree", cudaStreamLegacy);
     return (::cudaFree)(ptr);
+}
+
+template<typename T>
+cudaError_t mallocManaged(const Site& site, T** ptr, size_t bytes, unsigned int flags)
+{
+    auditStream(site, "cudaMallocManaged", cudaStreamLegacy);
+    return (::cudaMallocManaged)(reinterpret_cast<void**>(ptr), bytes, flags);
+}
+
+template<typename T>
+cudaError_t mallocManaged(const Site& site, T** ptr, size_t bytes)
+{
+    return mallocManaged(site, ptr, bytes, cudaMemAttachGlobal);
 }
 
 template<typename T>
@@ -793,6 +808,7 @@ struct AuditScope
 #define cudaMemset(...)            ::nanovdb_test::memsetSync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMalloc(...)            ::nanovdb_test::mallocSync(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaFree(...)              ::nanovdb_test::freeSync(NANOVDB_TEST_SITE, __VA_ARGS__)
+#define cudaMallocManaged(...)     ::nanovdb_test::mallocManaged(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMallocHost(...)        ::nanovdb_test::mallocHost(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaFreeHost(...)          ::nanovdb_test::freeHost(NANOVDB_TEST_SITE, __VA_ARGS__)
 #define cudaMemcpyAsync(...)       ::nanovdb_test::memcpyAsync(NANOVDB_TEST_SITE, __VA_ARGS__)
