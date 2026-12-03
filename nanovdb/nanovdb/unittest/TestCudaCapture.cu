@@ -8,22 +8,20 @@
 ///        - TestCudaCapture: operations that capture today are captured on a
 ///          created stream, instantiated, launched twice, and give the eager
 ///          result each time.
-///        - TestCudaDeferredReadback: device-to-host copies into pageable
-///          memory are made truly asynchronous, so a tool that uses such a
-///          copy before synchronizing gives a different result than a normal
-///          run, or fails.
-///        - TestCudaStream0: a tool run on a created stream issues nothing on
-///          the legacy default stream, kernel launches included.
+///        - TestCudaDeferredReadbackDeathTest: device-to-host copies into
+///          pageable memory are made truly asynchronous, so a tool that uses
+///          such a copy before synchronizing gives a different result than a
+///          normal run, or fails. Each case runs in a child process.
+///        - TestCudaStream0: a tool run on a created stream does nothing on
+///          the legacy default stream, kernel launches and synchronous calls
+///          included.
 ///
-///        The CUDA runtime calls in the NanoVDB headers are wrapped by macros
-///        that are defined after the CCCL headers and before the NanoVDB
-///        headers, so the wrappers see NanoVDB's calls, with their source
-///        location, but not CCCL's. Kernel launches are seen through
-///        CudaLaunchShim.cpp. Both are why these tests are an executable of
-///        their own.
+///        CudaInterposer.h wraps the CUDA calls in the NanoVDB headers and
+///        CudaLaunchShim.cpp intercepts kernel launches; both are why these
+///        tests are an executable of their own.
 
-// CCCL first: its include guards keep the macros below out of it. This must
-// cover every CCCL header that the NanoVDB headers included below include.
+// CCCL first: its include guards keep the interposer's macros out of it. This
+// must cover every CCCL header that the NanoVDB headers below include.
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <cub/util_type.cuh>
@@ -34,206 +32,25 @@
 
 #include <gtest/gtest.h>
 
-#include <cxxabi.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <map>
 #include <memory>
+#include <ostream>
 #include <random>
-#include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-// Named rather than anonymous: gtest marks each test class's static test_info_
-// [[maybe_unused]], an attribute the CUDA front end ignores. Under internal
-// linkage it proves the member unreferenced and reports #177, which
-// NANOVDB_CUDA_WERROR promotes to an error.
-namespace nanovdb_test {
-
-//======================================================================
-// Interposition of the CUDA runtime calls made by NanoVDB
-//======================================================================
-
-/// @brief What the wrappers do besides forwarding the call.
-enum class Watch { Off, Defer, Audit };
-
-/// @brief Calls on the legacy default stream, keyed by (file, call) for a
-///        library call or by ("kernel", name) for a kernel launch. The value
-///        holds the file:line of each site, for the failure message.
-using LegacyUses = std::map<std::pair<std::string, std::string>, std::set<std::string>>;
-
-struct Interposer
-{
-    Watch watch = Watch::Off;
-
-    // Defer: a device-to-host copy into pageable memory goes to a pinned
-    // staging buffer, its destination is filled with garbage at once, and the
-    // bytes reach the destination at the next synchronizing call. Every
-    // synchronizing call delivers everything, which can only hide a missing
-    // synchronize, never invent one.
-    struct Deferred { void* dst; const void* staging; size_t bytes; };
-    static constexpr size_t kStagingBytes = size_t(64) << 20;
-    char*                 staging = nullptr;
-    size_t                stagingUsed = 0;
-    std::vector<Deferred> deferred;
-
-    // Audit
-    LegacyUses legacy;
-    int        launches = 0;
-};
-
-inline Interposer& interposer()
-{
-    static Interposer instance;
-    return instance;
-}
-
-/// @brief Calls made by this file are not audited.
-inline bool isTestFile(const char* file) { return std::strcmp(file, __FILE__) == 0; }
-
-/// @brief Path relative to the nanovdb include root, e.g. "tools/cuda/GridStats.cuh",
-///        whichever include directory the header was found through.
-inline std::string includePath(const char* file)
-{
-    const std::string path(file);
-    const size_t root = path.rfind("nanovdb/");
-    return root == std::string::npos ? path : path.substr(root + std::strlen("nanovdb/"));
-}
-
-inline bool isLegacy(cudaStream_t stream) { return stream == nullptr || stream == cudaStreamLegacy; }
-
-inline void deliverDeferred()
-{
-    Interposer& ip = interposer();
-    if (ip.deferred.empty()) return;
-    // The synchronizing call that triggers a delivery need not cover every
-    // staging copy, so wait for all of them.
-    (::cudaDeviceSynchronize)();
-    for (const auto& d : ip.deferred) std::memcpy(d.dst, d.staging, d.bytes);
-    ip.deferred.clear();
-    ip.stagingUsed = 0;
-}
-
-inline void auditStream(const char* call, const char* file, int line, cudaStream_t stream)
-{
-    Interposer& ip = interposer();
-    if (ip.watch != Watch::Audit || !isLegacy(stream) || isTestFile(file)) return;
-    ip.legacy[{includePath(file), call}].insert(includePath(file) + ":" + std::to_string(line));
-}
-
-/// @brief Wraps a call that synchronizes with the device.
-template<typename R>
-R afterSynchronizing(R result)
-{
-    if (interposer().watch == Watch::Defer) deliverDeferred();
-    return result;
-}
-
-inline cudaError_t memcpyAsync(const char* file, int line, void* dst, const void* src, size_t bytes,
-                               cudaMemcpyKind kind, cudaStream_t stream = 0)
-{
-    Interposer& ip = interposer();
-    auditStream("cudaMemcpyAsync", file, line, stream);
-    if (ip.watch == Watch::Defer && (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDefault)) {
-        cudaPointerAttributes d{}, s{};
-        const bool dstKnown = (::cudaPointerGetAttributes)(&d, dst) == cudaSuccess;
-        const bool srcKnown = (::cudaPointerGetAttributes)(&s, src) == cudaSuccess;
-        (::cudaGetLastError)();
-        const bool srcDevice = srcKnown && (s.type == cudaMemoryTypeDevice || s.type == cudaMemoryTypeManaged);
-        const bool pageable = dstKnown && d.type == cudaMemoryTypeUnregistered &&
-                              (kind == cudaMemcpyDeviceToHost || srcDevice);
-        if (pageable && ip.stagingUsed + bytes <= Interposer::kStagingBytes) {
-            char* stage = ip.staging + ip.stagingUsed;
-            ip.stagingUsed += (bytes + 255) & ~size_t(255);
-            const cudaError_t result = (::cudaMemcpyAsync)(stage, src, bytes, cudaMemcpyDeviceToHost, stream);
-            std::memset(dst, 0xA5, bytes);
-            ip.deferred.push_back({dst, stage, bytes});
-            return result;
-        }
-    }
-    return (::cudaMemcpyAsync)(dst, src, bytes, kind, stream);
-}
-
-inline cudaError_t memsetAsync(const char* file, int line, void* ptr, int value, size_t bytes, cudaStream_t stream = 0)
-{
-    auditStream("cudaMemsetAsync", file, line, stream);
-    return (::cudaMemsetAsync)(ptr, value, bytes, stream);
-}
-
-template<typename T>
-cudaError_t mallocAsync(const char* file, int line, T** ptr, size_t bytes, cudaStream_t stream)
-{
-    auditStream("cudaMallocAsync", file, line, stream);
-    return (::cudaMallocAsync)(reinterpret_cast<void**>(ptr), bytes, stream);
-}
-
-inline cudaError_t freeAsync(const char* file, int line, void* ptr, cudaStream_t stream)
-{
-    auditStream("cudaFreeAsync", file, line, stream);
-    return (::cudaFreeAsync)(ptr, stream);
-}
-
-inline cudaError_t eventRecord(const char* file, int line, cudaEvent_t event, cudaStream_t stream = 0)
-{
-    auditStream("cudaEventRecord", file, line, stream);
-    return (::cudaEventRecord)(event, stream);
-}
-
-inline cudaError_t streamWaitEvent(const char* file, int line, cudaStream_t stream, cudaEvent_t event, unsigned flags = 0)
-{
-    auditStream("cudaStreamWaitEvent", file, line, stream);
-    return (::cudaStreamWaitEvent)(stream, event, flags);
-}
-
-} // namespace nanovdb_test
-
-/// @brief Called by CudaLaunchShim.cpp for every kernel launch.
-extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t stream)
-{
-    nanovdb_test::Interposer& ip = nanovdb_test::interposer();
-    if (ip.watch != nanovdb_test::Watch::Audit) return;
-    ++ip.launches;
-    if (!nanovdb_test::isLegacy(stream)) return;
-    std::string kernel = "unknown kernel";
-#if CUDART_VERSION >= 12030
-    const char* name = nullptr;
-    if (cudaFuncGetName(&name, func) == cudaSuccess && name) {
-        int status = 0;
-        char* demangled = abi::__cxa_demangle(name, nullptr, nullptr, &status);
-        kernel = status == 0 && demangled ? demangled : name;
-        std::free(demangled);
-        const size_t paren = kernel.find('(');
-        if (paren != std::string::npos) kernel.resize(paren);
-    }
-    cudaGetLastError();
-#else
-    (void)func;
-#endif
-    ip.legacy[{"kernel", kernel}].insert("kernel " + kernel);
-}
-
-#define NANOVDB_TEST_SYNCHRONIZING(fn, ...) ::nanovdb_test::afterSynchronizing((::fn)(__VA_ARGS__))
-#define cudaStreamSynchronize(...) NANOVDB_TEST_SYNCHRONIZING(cudaStreamSynchronize, __VA_ARGS__)
-#define cudaDeviceSynchronize(...) NANOVDB_TEST_SYNCHRONIZING(cudaDeviceSynchronize, __VA_ARGS__)
-#define cudaEventSynchronize(...)  NANOVDB_TEST_SYNCHRONIZING(cudaEventSynchronize, __VA_ARGS__)
-#define cudaMemcpy(...)            NANOVDB_TEST_SYNCHRONIZING(cudaMemcpy, __VA_ARGS__)
-#define cudaMemset(...)            NANOVDB_TEST_SYNCHRONIZING(cudaMemset, __VA_ARGS__)
-#define cudaFree(...)              NANOVDB_TEST_SYNCHRONIZING(cudaFree, __VA_ARGS__)
-#define cudaMemcpyAsync(...)       ::nanovdb_test::memcpyAsync(__FILE__, __LINE__, __VA_ARGS__)
-#define cudaMemsetAsync(...)       ::nanovdb_test::memsetAsync(__FILE__, __LINE__, __VA_ARGS__)
-#define cudaMallocAsync(...)       ::nanovdb_test::mallocAsync(__FILE__, __LINE__, __VA_ARGS__)
-#define cudaFreeAsync(...)         ::nanovdb_test::freeAsync(__FILE__, __LINE__, __VA_ARGS__)
-#define cudaEventRecord(...)       ::nanovdb_test::eventRecord(__FILE__, __LINE__, __VA_ARGS__)
-#define cudaStreamWaitEvent(...)   ::nanovdb_test::streamWaitEvent(__FILE__, __LINE__, __VA_ARGS__)
+#include "CudaInterposer.h"
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/HostBuffer.h>
@@ -258,6 +75,10 @@ extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t str
 #include <nanovdb/tools/cuda/RefineGrid.cuh>
 #include <nanovdb/tools/cuda/SignedFloodFill.cuh>
 
+// Named rather than anonymous: gtest marks each test class's static test_info_
+// [[maybe_unused]], an attribute the CUDA front end ignores. Under internal
+// linkage it proves the member unreferenced and reports #177, which
+// NANOVDB_CUDA_WERROR promotes to an error.
 namespace nanovdb_test {
 
 namespace ncu = nanovdb::cuda;
@@ -268,39 +89,77 @@ namespace ntc = nanovdb::tools::cuda;
 //======================================================================
 //
 // GoogleTest has no expected-failure state. A known entry therefore inverts
-// its test: the test passes while the defect is still there, and fails once
-// it is gone, asking the author of the fix to remove the entry. A case or
-// site that is not listed here must be clean.
+// its test: the test passes while the defect shows exactly as recorded, and
+// fails once it is gone, asking the author of the fix to remove the entry.
+// It also fails if the defect shows differently, so the entry stays accurate.
+// A case or site that is not listed here must be clean.
 
-/// @brief Cases whose result changes, or which fail, when readbacks are
-///        deferred. Some need fixes from two issues before they pass.
-struct KnownDeferFailure { const char* name; const char* issues; };
-const KnownDeferFailure kKnownDeferFailures[] = {
-    {"VoxelsToGrid",    "#2458"},
-    {"PointsToGrid",    "#2458"},
-    {"MeshToGrid",      "#2457"},
-    {"DilateGrid",      "#2457"},
-    {"CoarsenGrid",     "#2457"},
-    {"RefineGrid",      "#2457"},
-    {"PruneGrid",       "#2457"},
-    {"MergeGrids",      "#2457"},
-    {"IndexToGrid",     "#2459 and #2456"},
-    {"AddBlindData",    "#2459"},
-    {"SignedFloodFill", "#2459 and #2456"},
-    {"UpdateGridStats", "#2459"},
-    {"UpdateChecksum",  "#2456"},
-    {"EvalChecksum",    "#2456"},
-    {"IsValid",         "#2456"},
+/// @brief How a case ends when its readbacks are deferred.
+enum class DeferOutcome {
+    Same,        // the result matches the normal run
+    Different,   // the result differs
+    Threw,       // the deferred run threw
+    CudaError,   // the process exited nonzero, normally through cudaCheck
+    Crash,       // the process died of a signal
+    Hang,        // the alarm ended the deferred run
+    SetupFailed, // the process ended before the deferred run started
+    HarnessError // the staging buffer ran out
 };
 
-/// @brief Calls on the legacy default stream made by a case run on a created
-///        stream, by include path of the file and call.
-struct KnownStream0Use { const char* name; const char* file; const char* call; const char* issue; };
+/// @brief Cases that fail when readbacks are deferred, with how they fail.
+///        Some need fixes from two issues before they pass.
+struct KnownDeferFailure { const char* name; DeferOutcome outcome; const char* issues; };
+const KnownDeferFailure kKnownDeferFailures[] = {
+    {"VoxelsToGrid",    DeferOutcome::CudaError, "#2458"},
+    {"PointsToGrid",    DeferOutcome::CudaError, "#2458"},
+    {"MeshToGrid",      DeferOutcome::Crash,     "#2457"},
+    {"DilateGrid",      DeferOutcome::Crash,     "#2457"},
+    {"CoarsenGrid",     DeferOutcome::Hang,      "#2457"},
+    {"RefineGrid",      DeferOutcome::Crash,     "#2457"},
+    {"PruneGrid",       DeferOutcome::Crash,     "#2457"},
+    {"MergeGrids",      DeferOutcome::Crash,     "#2457"},
+    {"IndexToGrid",     DeferOutcome::CudaError, "#2459 and #2456"},
+    {"AddBlindData",    DeferOutcome::Threw,     "#2459"},
+    {"SignedFloodFill", DeferOutcome::CudaError, "#2459 and #2456"},
+    {"UpdateGridStats", DeferOutcome::CudaError, "#2459"},
+    {"UpdateChecksum",  DeferOutcome::CudaError, "#2456"},
+    {"EvalChecksum",    DeferOutcome::CudaError, "#2456"},
+    {"IsValid",         DeferOutcome::Different, "#2456"},
+};
+
+/// @brief Legacy-stream uses by a case run on a created stream: the call, in
+///        a function of a file relative to the nanovdb include root, and how
+///        many call sites it has there. A new site in the same function
+///        changes the count and fails the test.
+struct KnownStream0Use { const char* name; const char* file; const char* function; const char* call; int sites; const char* issue; };
 const KnownStream0Use kKnownStream0Uses[] = {
-    {"SignedFloodFill", "util/cuda/Timer.h",           "cudaEventRecord", "#2459"},
-    {"IsValid",         "util/cuda/Util.h",            "cudaMallocAsync", "#2456"},
-    {"IsValid",         "util/cuda/Util.h",            "cudaFreeAsync",   "#2456"},
-    {"IsValid",         "tools/cuda/GridChecksum.cuh", "cudaMemcpyAsync", "#2456"},
+    {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",       "buildRasterizedRoot", "cudaMemcpy",      1, "TBD"},
+    {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh",  "getTreeData",         "cudaMemcpy",      1, "#2460"},
+    {"SignedFloodFill", "util/cuda/Timer.h",               "Timer",               "cudaEventRecord", 1, "#2459"},
+    {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh",  "processRoot",         "cudaMemcpy",      3, "TBD"},
+    {"IsValid",         "util/cuda/Util.h",                "mallocAsync",         "cudaMallocAsync", 1, "#2456"},
+    {"IsValid",         "util/cuda/Util.h",                "freeAsync",           "cudaFreeAsync",   1, "#2456"},
+    {"IsValid",         "tools/cuda/GridChecksum.cuh",     "validateChecksum",    "cudaMemcpyAsync", 1, "#2456"},
+};
+
+/// @brief Synchronous calls that are the design, not a defect: the
+///        synchronous resource tier, which a caller chooses explicitly, and
+///        the Buffer paths over a synchronous resource. They are excluded by
+///        site from every case.
+struct SynchronousByDesign { const char* file; const char* function; const char* call; };
+const SynchronousByDesign kSynchronousByDesign[] = {
+    {"cuda/DeviceResource.h", "allocate",    "cudaMalloc"}, // MallocResource
+    {"cuda/DeviceResource.h", "deallocate",  "cudaFree"},   // MallocResource
+    {"cuda/ManagedResource.h", "deallocate", "cudaFree"},
+    {"cuda/Buffer.h",         "copy",        "cudaMemcpy"}, // over a synchronous resource
+    {"cuda/Buffer.h",         "resize",      "cudaMemcpy"}, // over a synchronous resource
+    {"util/cuda/Util.h",      "mallocAsync", "cudaMalloc"}, // NANOVDB_USE_SYNC_CUDA_MALLOC
+    {"util/cuda/Util.h",      "freeAsync",   "cudaFree"},   // NANOVDB_USE_SYNC_CUDA_MALLOC
 };
 
 //======================================================================
@@ -392,22 +251,6 @@ Handle buildGrid(unsigned seed, cudaStream_t stream)
     return handle;
 }
 
-/// @brief Fills recently freed heap blocks with garbage, so that a host read
-///        of memory a captured copy has not filled yet cannot see stale values
-///        from the eager run and pass by luck.
-inline void poisonHeap()
-{
-    std::vector<void*> blocks;
-    for (size_t n = 8; n <= 16384; n += 8) {
-        for (int i = 0; i < 4; ++i) {
-            void* p = std::malloc(n);
-            std::memset(p, 0xA5, n);
-            blocks.push_back(p);
-        }
-    }
-    for (void* p : blocks) std::free(p);
-}
-
 //======================================================================
 // Cases
 //======================================================================
@@ -421,6 +264,8 @@ struct Case
     std::function<void(cudaStream_t)>      setup; // runs once, before any run
     std::function<void(cudaStream_t, int)> run;
     std::function<Bytes(int)>              snap;
+    std::function<void(int)>               poison = nullptr; // fills a result with garbage; capture cases only
+    bool                                   resultInGraphMemory = false; // allocated by the run
 };
 
 /// @brief Two device scratch slots that a case copies its result into, so a
@@ -432,6 +277,7 @@ struct Slots
     void*  operator[](int k) const { return slot[k]->ptr; }
     size_t bytes() const { return slot[0]->bytes; }
     Bytes  snap(int k) const { return toHost(slot[k]->ptr, slot[k]->bytes); }
+    void   poison(int k) const { NANOVDB_TEST_CHECK(cudaMemset(slot[k]->ptr, 0xA5, slot[k]->bytes)); }
 };
 
 /// @brief A case whose result is a device grid handle.
@@ -441,7 +287,12 @@ inline Case handleCase(std::string name, std::function<void(cudaStream_t)> setup
     auto out = std::make_shared<std::vector<Handle>>(2);
     return {std::move(name), std::move(setup),
             [=](cudaStream_t s, int k) { (*out)[k] = make(s); },
-            [=](int k) { return snapHandle((*out)[k]); }};
+            [=](int k) { return snapHandle((*out)[k]); },
+            [=](int k) {
+                Handle& h = (*out)[k];
+                if (h.bufferSize()) NANOVDB_TEST_CHECK(cudaMemset(h.buffer().data(), 0xA5, h.bufferSize()));
+            },
+            true};
 }
 
 /// @brief A case that runs a tool in place on a copy of a float grid.
@@ -470,7 +321,8 @@ Case bufferCase(std::string name, std::function<BufferT(cudaStream_t)> make)
                 NANOVDB_TEST_CHECK(cudaMemsetAsync(b.data(), 0x5A, b.size(), s));
                 NANOVDB_TEST_CHECK(cudaMemcpyAsync((*out)[k], b.data(), out->bytes(), cudaMemcpyDeviceToDevice, s));
             },
-            [=](int k) { return out->snap(k); }};
+            [=](int k) { return out->snap(k); },
+            [=](int k) { out->poison(k); }};
 }
 
 inline std::vector<Case> makeCases()
@@ -498,7 +350,8 @@ inline std::vector<Case> makeCases()
                 NANOVDB_TEST_CHECK(cudaMemsetAsync(b.data(), 0x3C, b.size(), s));
                 NANOVDB_TEST_CHECK(cudaMemcpyAsync((*out)[k], b.data(), out->bytes(), cudaMemcpyDeviceToDevice, s));
             },
-            [=](int k) { return out->snap(k); }});
+            [=](int k) { return out->snap(k); },
+            [=](int k) { out->poison(k); }});
     }
     {
         using RefBuf = ncu::Buffer<std::byte, ncu::ResourceRef<ncu::DeviceResource>>;
@@ -529,7 +382,8 @@ inline std::vector<Case> makeCases()
                 NANOVDB_TEST_CHECK(cudaMemsetAsync(pool.data(), 0x22, pool.size(), s));
                 NANOVDB_TEST_CHECK(cudaMemcpyAsync((*out)[k], pool.data(), out->bytes(), cudaMemcpyDeviceToDevice, s));
             },
-            [=](int k) { return out->snap(k); }});
+            [=](int k) { return out->snap(k); },
+            [=](int k) { out->poison(k); }});
     }
     {
         using SyncBuf = ncu::Buffer<std::byte, ncu::AsyncFromSync<ncu::MallocResource>>;
@@ -775,6 +629,14 @@ struct CaseName
     std::string operator()(const ::testing::TestParamInfo<ParamT>& info) const { return info.param; }
 };
 
+TEST(TestCudaKnownLists, NameExistingCases)
+{
+    const std::vector<std::string> names = allCaseNames();
+    auto exists = [&](const char* name) { return std::find(names.begin(), names.end(), name) != names.end(); };
+    for (const auto& k : kKnownDeferFailures) EXPECT_TRUE(exists(k.name)) << "kKnownDeferFailures names no case " << k.name;
+    for (const auto& k : kKnownStream0Uses) EXPECT_TRUE(exists(k.name)) << "kKnownStream0Uses names no case " << k.name;
+}
+
 //======================================================================
 // Capture
 //======================================================================
@@ -783,6 +645,25 @@ struct CaseName
 const std::vector<std::string> kCapturable = {"Buffer_AllocateFree", "Buffer_ResizeNew", "ResourceRef",
                                               "TempPool_GrowEmpty", "CopyTo_DeviceToDevice",
                                               "CopyTo_HostToDevice", "GridHandle_Adopt"};
+
+/// @brief Fills recently freed heap blocks and a stretch of stack below the
+///        caller with garbage. A host read of memory that a captured copy has
+///        not filled yet is then unlikely to see stale values from the eager
+///        run and pass by luck.
+__attribute__((noinline)) inline void poisonHostMemory()
+{
+    std::vector<void*> blocks;
+    for (size_t n = 8; n <= 16384; n += 8) {
+        for (int i = 0; i < 4; ++i) {
+            void* p = std::malloc(n);
+            std::memset(p, 0xA5, n);
+            blocks.push_back(p);
+        }
+    }
+    for (void* p : blocks) std::free(p);
+    volatile unsigned char stack[64 * 1024];
+    for (size_t i = 0; i < sizeof(stack); ++i) stack[i] = 0xA5;
+}
 
 class TestCudaCapture : public ::testing::TestWithParam<std::tuple<std::string, cudaStreamCaptureMode>> {};
 
@@ -801,7 +682,7 @@ TEST_P(TestCudaCapture, ReplayMatchesEagerRun)
     NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
     const Bytes eager = c.snap(0);
 
-    poisonHeap();
+    poisonHostMemory();
     ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(s, mode));
     try {
         c.run(s, 1);
@@ -813,12 +694,18 @@ TEST_P(TestCudaCapture, ReplayMatchesEagerRun)
     }
     cudaGraph_t graph = nullptr;
     ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(s, &graph));
+    size_t nodes = 0;
+    EXPECT_EQ(cudaSuccess, cudaGraphGetNodes(graph, nullptr, &nodes));
     cudaGraphExec_t exec = nullptr;
     const cudaError_t instantiated = cudaGraphInstantiateWithFlags(&exec, graph, cudaGraphInstantiateFlagAutoFreeOnLaunch);
     cudaGraphDestroy(graph);
     ASSERT_EQ(cudaSuccess, instantiated);
+    ASSERT_GT(nodes, 0u) << "the capture recorded no work";
 
     for (int launch = 1; launch <= 2; ++launch) {
+        // Garbage in the result first, so a match proves this launch wrote it.
+        // A result in graph-allocated memory exists only after a launch.
+        if (!c.resultInGraphMemory || launch > 1) c.poison(1);
         ASSERT_EQ(cudaSuccess, cudaGraphLaunch(exec, s));
         ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(s));
         EXPECT_TRUE(c.snap(1) == eager) << "launch " << launch << " differs from the eager result";
@@ -840,120 +727,167 @@ INSTANTIATE_TEST_SUITE_P(, TestCudaCapture,
 // Deferred readbacks
 //======================================================================
 
-enum DeferOutcome : int { kSameResult = 0, kDifferentResult = 1, kThrew = 2 };
-
-/// @brief Written to stderr once the normal run has finished, so a known
-///        failure counts only if it happened in the deferred run.
+/// @brief Written by the child to stderr when its normal run has finished and
+///        its deferred run starts, then the deferred run's result.
 constexpr const char* kDeferredRunStarted = "deferred run started";
+constexpr const char* kResultSame         = "deferred result: same";
+constexpr const char* kResultDifferent    = "deferred result: different";
+constexpr const char* kResultThrew        = "deferred result: threw";
 
-/// @brief Runs a case normally, then again with deferred readbacks, and
-///        compares the results. Only an exception from the deferred run is
-///        an outcome; one from the setup or the normal run propagates. In a
-///        death-test child, it marks the start of the deferred run and bounds
-///        the deferred run with an alarm.
-inline DeferOutcome runDeferred(Case& c, cudaStream_t s, std::string* error, bool inChild = false)
+inline const char* toString(DeferOutcome outcome)
 {
-    Interposer& ip = interposer();
-    if (!ip.staging) NANOVDB_TEST_CHECK(cudaMallocHost(&ip.staging, Interposer::kStagingBytes));
-    c.setup(s);
-    NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
-    c.run(s, 0);
-    NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
-    const Bytes normal = c.snap(0);
-
-    if (inChild) {
-        std::fprintf(stderr, "%s\n", kDeferredRunStarted);
-        std::fflush(stderr);
-        alarm(10);
+    switch (outcome) {
+    case DeferOutcome::Same:         return "the same result";
+    case DeferOutcome::Different:    return "a different result";
+    case DeferOutcome::Threw:        return "an exception";
+    case DeferOutcome::CudaError:    return "a nonzero exit, normally a CUDA error through cudaCheck";
+    case DeferOutcome::Crash:        return "a crash";
+    case DeferOutcome::Hang:         return "a hang, ended by the alarm";
+    case DeferOutcome::SetupFailed:  return "a failure before the deferred run";
+    case DeferOutcome::HarnessError: return "an exhausted staging buffer";
     }
-    ip.watch = Watch::Defer;
-    try {
-        c.run(s, 1);
-    } catch (const std::exception& e) {
-        // Unwinding may have ended the lifetime of pending destinations, so
-        // drop the pending deliveries instead of making them.
-        ip.watch = Watch::Off;
-        cudaStreamSynchronize(s);
-        ip.deferred.clear();
-        ip.stagingUsed = 0;
-        if (error) *error = e.what();
-        return kThrew;
-    }
-    NANOVDB_TEST_CHECK(cudaStreamSynchronize(s)); // delivers what the case left deferred
-    ip.watch = Watch::Off;
-    return c.snap(1) == normal ? kSameResult : kDifferentResult;
+    return "?";
 }
 
-class TestCudaDeferredReadback : public ::testing::TestWithParam<std::string> {};
+inline std::ostream& operator<<(std::ostream& os, DeferOutcome outcome) { return os << toString(outcome); }
 
-TEST_P(TestCudaDeferredReadback, MatchesNormalRun)
+/// @brief Seconds the deferred run may take before the alarm ends it, from
+///        NANOVDB_TEST_DEFER_TIMEOUT if set.
+inline unsigned deferTimeout()
 {
-    const std::string name = GetParam();
-    const KnownDeferFailure* known = nullptr;
-    for (const auto& k : kKnownDeferFailures) if (name == k.name) known = &k;
+    const char* env = std::getenv("NANOVDB_TEST_DEFER_TIMEOUT");
+    const int seconds = env ? std::atoi(env) : 0;
+    return seconds > 0 ? unsigned(seconds) : 60u;
+}
 
-    if (!known) {
+/// @brief The child process: runs a case normally, then again with deferred
+///        readbacks, and reports on stderr how the deferred run went.
+[[noreturn]] inline void runDeferredChild(const std::string& name)
+{
+    try {
         Stream stream;
         Cases cases;
-        std::string error;
-        const DeferOutcome outcome = runDeferred(cases[name], stream.stream, &error);
-        EXPECT_NE(kThrew, outcome) << "threw with deferred readbacks: " << error;
-        EXPECT_NE(kDifferentResult, outcome) << "gives a different result with deferred readbacks: "
-                                                "it uses a device-to-host copy before synchronizing";
-        return;
+        Case& c = cases[name];
+        const cudaStream_t s = stream.stream;
+        c.setup(s);
+        NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
+        c.run(s, 0);
+        NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
+        const Bytes normal = c.snap(0);
+
+        std::fprintf(stderr, "%s\n", kDeferredRunStarted);
+        std::fflush(stderr);
+        alarm(deferTimeout());
+        const char* result = kResultThrew;
+        try {
+            DeferScope deferring;
+            c.run(s, 1);
+            NANOVDB_TEST_CHECK(cudaStreamSynchronize(s)); // delivers what the case left pending
+            result = nullptr;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+        } catch (...) {
+        }
+        alarm(0);
+        if (!result) result = c.snap(1) == normal ? kResultSame : kResultDifferent;
+        std::fprintf(stderr, "%s\n", result);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
     }
-    // A known defect can crash, fault a kernel, exit() through cudaCheck, or
-    // loop over garbage on the host, so it runs in a child process that an
-    // alarm ends. "threadsafe" re-executes this binary instead of forking a
-    // process that already holds a CUDA context. The child must fail after
-    // it has written kDeferredRunStarted; a failure before that is not the
-    // known defect, and fails this test.
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        {
-            int outcome = kThrew;
-            try {
-                Stream stream;
-                Cases cases;
-                outcome = runDeferred(cases[name], stream.stream, nullptr, true);
-            } catch (...) {}
-            std::fflush(nullptr);
-            _exit(outcome);
-        },
-        [](int status) { return !(WIFEXITED(status) && WEXITSTATUS(status) == kSameResult); }, kDeferredRunStarted)
-        << name << " now gives the same result with deferred readbacks, so " << known->issues
-        << " looks fixed: remove its entry from kKnownDeferFailures in " << __FILE__;
+    std::fflush(nullptr);
+    _exit(0);
 }
 
-INSTANTIATE_TEST_SUITE_P(, TestCudaDeferredReadback, ::testing::ValuesIn(allCaseNames()), CaseName());
+inline DeferOutcome classify(int status, const std::string& err)
+{
+    if (err.find(kStagingExhausted) != std::string::npos) return DeferOutcome::HarnessError;
+    if (err.find(kDeferredRunStarted) == std::string::npos) return DeferOutcome::SetupFailed;
+    if (WIFSIGNALED(status)) return WTERMSIG(status) == SIGALRM ? DeferOutcome::Hang : DeferOutcome::Crash;
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) return DeferOutcome::CudaError;
+    if (err.find(kResultSame) != std::string::npos) return DeferOutcome::Same;
+    if (err.find(kResultDifferent) != std::string::npos) return DeferOutcome::Different;
+    if (err.find(kResultThrew) != std::string::npos) return DeferOutcome::Threw;
+    return DeferOutcome::SetupFailed;
+}
+
+/// @brief Accepts any child output and keeps it for classify().
+class KeepOutput : public ::testing::MatcherInterface<const std::string&>
+{
+public:
+    explicit KeepOutput(std::string* out) : mOut(out) {}
+    bool MatchAndExplain(const std::string& s, ::testing::MatchResultListener*) const override
+    {
+        *mOut = s;
+        return true;
+    }
+    void DescribeTo(std::ostream* os) const override { *os << "any output"; }
+
+private:
+    std::string* mOut;
+};
+
+/// @brief Every case runs in a child process, because a defect can crash,
+///        fault a kernel, exit() through cudaCheck, corrupt the heap, or loop
+///        on garbage, which the alarm ends. The "threadsafe" style re-executes
+///        this binary instead of forking a process that holds a CUDA context.
+class TestCudaDeferredReadbackDeathTest : public ::testing::TestWithParam<std::string>
+{
+protected:
+    void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+};
+
+TEST_P(TestCudaDeferredReadbackDeathTest, MatchesNormalRun)
+{
+    const std::string name = GetParam();
+    int status = 0;
+    std::string err;
+    EXPECT_EXIT(runDeferredChild(name), [&status](int s) { status = s; return true; },
+                ::testing::MakeMatcher(new KeepOutput(&err)));
+    const DeferOutcome outcome = classify(status, err);
+
+    const KnownDeferFailure* known = nullptr;
+    for (const auto& k : kKnownDeferFailures) if (name == k.name) known = &k;
+    const std::string output = "\nChild output:\n" + err;
+    if (outcome == DeferOutcome::SetupFailed || outcome == DeferOutcome::HarnessError) {
+        ADD_FAILURE() << "the test itself failed, with " << outcome << output;
+    } else if (!known) {
+        EXPECT_EQ(DeferOutcome::Same, outcome)
+            << "deferred readbacks give " << outcome << ": the case uses a device-to-host copy before synchronizing"
+            << output;
+    } else if (outcome == DeferOutcome::Same) {
+        ADD_FAILURE() << name << " now gives the same result with deferred readbacks, so " << known->issues
+                      << " looks fixed: remove its entry from kKnownDeferFailures in " << __FILE__;
+    } else {
+        EXPECT_EQ(known->outcome, outcome)
+            << name << " fails differently with deferred readbacks than its entry in kKnownDeferFailures ("
+            << known->issues << ") says: update the entry" << output;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(, TestCudaDeferredReadbackDeathTest, ::testing::ValuesIn(allCaseNames()), CaseName());
 
 //======================================================================
 // Legacy default stream
 //======================================================================
 
 /// @brief Runs a case on a created stream and returns its uses of the legacy
-///        default stream. A first run is not audited, so one-time
-///        initialization is left out.
+///        default stream, without the synchronous calls that are the design.
+///        A first run is not audited, so one-time initialization is left out.
 inline LegacyUses auditLegacyStream(Case& c, cudaStream_t s)
 {
-    Interposer& ip = interposer();
     c.setup(s);
     NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
     c.run(s, 0);
     NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
-
-    ip.legacy.clear();
-    ip.launches = 0;
-    ip.watch = Watch::Audit;
-    try {
+    LegacyUses uses;
+    {
+        AuditScope auditing;
         c.run(s, 1);
-    } catch (...) {
-        ip.watch = Watch::Off;
-        throw;
+        uses = interposer().legacy;
     }
-    ip.watch = Watch::Off;
     NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
-    return ip.legacy;
+    for (const auto& d : kSynchronousByDesign) uses.erase(SiteKey(d.file, d.function, d.call));
+    return uses;
 }
 
 __global__ void emptyKernel() {}
@@ -963,17 +897,19 @@ __global__ void emptyKernel() {}
 TEST(TestCudaLaunchShim, SeesKernelLaunches)
 {
     Stream stream;
-    Interposer& ip = interposer();
-    ip.legacy.clear();
-    ip.launches = 0;
-    ip.watch = Watch::Audit;
-    emptyKernel<<<1, 1, 0, stream.stream>>>();
-    emptyKernel<<<1, 1>>>();
-    ip.watch = Watch::Off;
+    LegacyUses uses;
+    int launches = 0;
+    {
+        AuditScope auditing;
+        emptyKernel<<<1, 1, 0, stream.stream>>>();
+        emptyKernel<<<1, 1>>>();
+        uses = interposer().legacy;
+        launches = interposer().launches;
+    }
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    EXPECT_EQ(2, ip.launches);
-    ASSERT_EQ(1u, ip.legacy.size());
-    EXPECT_EQ("kernel", ip.legacy.begin()->first.first);
+    EXPECT_EQ(2, launches);
+    ASSERT_EQ(1u, uses.size());
+    EXPECT_EQ("kernel", std::get<0>(uses.begin()->first));
 }
 
 class TestCudaStream0 : public ::testing::TestWithParam<std::string> {};
@@ -986,13 +922,24 @@ TEST_P(TestCudaStream0, NoLegacyStreamUse)
     LegacyUses uses = auditLegacyStream(cases[name], stream.stream);
     for (const auto& k : kKnownStream0Uses) {
         if (name != k.name) continue;
-        if (uses.erase({k.file, k.call}) == 0) {
-            ADD_FAILURE() << k.call << " in " << k.file << " no longer uses the legacy default stream, so " << k.issue
+        const auto it = uses.find(SiteKey(k.file, k.function, k.call));
+        const int sites = it == uses.end() ? 0 : int(it->second.size());
+        if (sites == 0) {
+            ADD_FAILURE() << k.call << " in " << k.function << " in " << k.file
+                          << " no longer uses the legacy default stream, so " << k.issue
                           << " looks fixed: remove its entry from kKnownStream0Uses in " << __FILE__;
+        } else if (sites != k.sites) {
+            ADD_FAILURE() << k.call << " in " << k.function << " in " << k.file << " uses the legacy default stream at "
+                          << sites << " sites, not " << k.sites << " as its entry in kKnownStream0Uses (" << k.issue
+                          << ") says: update the entry";
         }
+        if (it != uses.end()) uses.erase(it);
     }
     for (const auto& u : uses) {
-        for (const auto& site : u.second) ADD_FAILURE() << u.first.second << " on the legacy default stream at " << site;
+        std::string lines;
+        for (const int line : u.second) lines += (lines.empty() ? ":" : ",") + std::to_string(line);
+        ADD_FAILURE() << std::get<2>(u.first) << " on the legacy default stream in " << std::get<1>(u.first)
+                      << " at " << std::get<0>(u.first) << lines;
     }
 }
 
