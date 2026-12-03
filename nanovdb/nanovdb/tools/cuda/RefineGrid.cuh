@@ -188,7 +188,7 @@ void RefineGrid<BuildT, ResourceT>::refineRoot()
         uint64_t rootAndUpperSize = mSrcTreeData.mNodeOffset[1] - mSrcTreeData.mNodeOffset[3];
         auto srcRootAndUpperBuffer = nanovdb::HostBuffer::create(rootAndUpperSize);
         cudaCheck(cudaMemcpyAsync(srcRootAndUpperBuffer.data(), deviceSrcRoot, rootAndUpperSize, cudaMemcpyDeviceToHost, mStream));
-        cudaCheck(cudaStreamSynchronize(mStream));// required for host access to the root tiles
+        cudaCheck(cudaStreamSynchronize(mStream));// required for host access to the root tiles and upper nodes
         auto srcRootAndUpper = static_cast<RootT*>(srcRootAndUpperBuffer.data());
 
         for (uint32_t t = 0; t < srcRootAndUpper->tileCount(); t++) {
