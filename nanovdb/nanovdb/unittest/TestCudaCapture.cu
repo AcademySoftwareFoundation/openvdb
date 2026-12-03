@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -64,6 +65,7 @@
 #include <nanovdb/HostBuffer.h>
 #include <nanovdb/cuda/Buffer.h>
 #include <nanovdb/cuda/DeviceResource.h>
+#include <nanovdb/cuda/ManagedResource.h>
 #include <nanovdb/cuda/PinnedResource.h>
 #include <nanovdb/cuda/TempPool.h>
 #include <nanovdb/cuda/GridHandle.cuh>
@@ -133,7 +135,7 @@ struct KnownDeferFailure
     const char*  where;
     const char*  issues;
 };
-const KnownDeferFailure kKnownDeferFailures[] = {
+constexpr KnownDeferFailure kKnownDeferFailures[] = {
     {"VoxelsToGrid",    DeferOutcome::CudaError, "CUDA error 700: an illegal memory access", "nanovdb/tools/cuda/PointsToGrid.cuh:",    "#2458"},
     {"PointsToGrid",    DeferOutcome::CudaError, "CUDA error 700: an illegal memory access", "nanovdb/tools/cuda/PointsToGrid.cuh:",    "#2458"},
     {"MeshToGrid",      DeferOutcome::Crash,     "terminated by signal 11",                  nullptr,                                  "#2457"},
@@ -167,33 +169,33 @@ struct KnownStreamMisuse
     const char* issue;
 };
 const KnownStreamMisuse kKnownStreamMisuses[] = {
-    {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"MeshToGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"MeshToGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",      "buildRasterizedRoot", "cudaMemcpy",      kLegacyStream, 1, "#2464"},
-    {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"DilateGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"DilateGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"CoarsenGrid",     "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"CoarsenGrid",     "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"RefineGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"RefineGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"PruneGrid",       "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"PruneGrid",       "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",      kLegacyStream, 1, "#2460"},
-    {"MergeGrids",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",  kLegacyStream, 1, "#2464"},
-    {"MergeGrids",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",    kLegacyStream, 1, "#2464"},
-    {"SignedFloodFill", "util/cuda/Timer.h",              "Timer",               "cudaEventRecord", kLegacyStream, 1, "#2459"},
-    {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh", "processRoot",         "cudaMemcpy",      kLegacyStream, 3, "#2464"},
+    {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"MeshToGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"MeshToGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",      "buildRasterizedRoot", "cudaMemcpy",        kLegacyStream, 1, "#2464"},
+    {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"DilateGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"DilateGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"CoarsenGrid",     "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"CoarsenGrid",     "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"RefineGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"RefineGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"PruneGrid",       "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"PruneGrid",       "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
+    {"MergeGrids",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
+    {"MergeGrids",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
+    {"SignedFloodFill", "util/cuda/Timer.h",              "Timer",               "cudaEventRecord",   kLegacyStream, 1, "#2459"},
+    {"SignedFloodFill", "tools/cuda/SignedFloodFill.cuh", "processRoot",         "cudaMemcpy",        kLegacyStream, 3, "#2464"},
     {"SignedFloodFill", "cuda/ManagedResource.h",         "allocate",            "cudaMallocManaged", kLegacyStream, 1, "#2464"},
-    {"SignedFloodFill", "cuda/ManagedResource.h",         "deallocate",          "cudaFree",        kLegacyStream, 1, "#2464"},
-    {"SignedFloodFill", "cuda/Buffer.h",                  "resize",              "cudaMemcpy",      kLegacyStream, 1, "#2464"},
-    {"IsValid",         "util/cuda/Util.h",               "mallocAsync",         "cudaMallocAsync", kLegacyStream, 1, "#2456"},
-    {"IsValid",         "util/cuda/Util.h",               "freeAsync",           "cudaFreeAsync",   kLegacyStream, 1, "#2456"},
-    {"IsValid",         "tools/cuda/GridChecksum.cuh",    "validateChecksum",    "cudaMemcpyAsync", kLegacyStream, 1, "#2456"},
+    {"SignedFloodFill", "cuda/ManagedResource.h",         "deallocate",          "cudaFree",          kLegacyStream, 1, "#2464"},
+    {"SignedFloodFill", "cuda/Buffer.h",                  "resize",              "cudaMemcpy",        kLegacyStream, 1, "#2464"},
+    {"IsValid",         "util/cuda/Util.h",               "mallocAsync",         "cudaMallocAsync",   kLegacyStream, 1, "#2456"},
+    {"IsValid",         "util/cuda/Util.h",               "freeAsync",           "cudaFreeAsync",     kLegacyStream, 1, "#2456"},
+    {"IsValid",         "tools/cuda/GridChecksum.cuh",    "validateChecksum",    "cudaMemcpyAsync",   kLegacyStream, 1, "#2456"},
 };
 
 /// @brief Synchronous calls that are the design, not a defect: the
@@ -868,7 +870,7 @@ inline std::ostream& operator<<(std::ostream& os, DeferOutcome outcome) { return
 constexpr unsigned long kCtestTimeout = NANOVDB_TEST_CTEST_TIMEOUT;
 constexpr unsigned      kDefaultDeferTimeout = 60;
 
-inline unsigned long knownHangs()
+constexpr unsigned long knownHangs()
 {
     unsigned long n = 0;
     for (const auto& k : kKnownDeferFailures) n += k.outcome == DeferOutcome::Hang ? 1 : 0;
@@ -877,7 +879,10 @@ inline unsigned long knownHangs()
 
 /// @brief The largest child timeout for which every known hang, which always
 ///        lasts the whole timeout, plus one more, end before kCtestTimeout.
-inline unsigned long maxDeferTimeout() { return (kCtestTimeout - 1) / (1 + knownHangs()); }
+constexpr unsigned long maxDeferTimeout() { return (kCtestTimeout - 1) / (1 + knownHangs()); }
+static_assert(kCtestTimeout > 0, "NANOVDB_TEST_CTEST_TIMEOUT must be positive");
+static_assert(kDefaultDeferTimeout <= maxDeferTimeout(),
+              "the default child timeout is too long for the known hangs to end within the CTest TIMEOUT");
 
 /// @brief Seconds a deferred-readback child may take, from the value of
 ///        NANOVDB_TEST_DEFER_TIMEOUT if @c env is not null. Returns 0, with
@@ -1217,6 +1222,23 @@ TEST(TestCudaInterposer, FreesDeliverNothing)
     pinned.reset();
     EXPECT_EQ(Bytes(kProbeBytes, kPoisonByte), host);
     EXPECT_EQ(1u, interposer().deferred.size());
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.stream));
+    EXPECT_EQ(Bytes(kProbeBytes, 1), host);
+}
+
+// The CUDA 12 and 13 documentation says a synchronous cudaMemset synchronizes
+// the host only for pinned host memory, so one of managed memory delivers
+// nothing.
+TEST(TestCudaInterposer, SyncMemsetOfManagedMemoryDeliversNothing)
+{
+    Stream stream;
+    DevBuf one = filled(stream.stream, 1);
+    ncu::Buffer<std::byte, ncu::ManagedResource> managed(kProbeBytes, ncu::noInit);
+    Bytes host(kProbeBytes, 0);
+    DeferScope deferring;
+    ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(host.data(), one.data(), kProbeBytes, cudaMemcpyDeviceToHost, stream.stream));
+    ASSERT_EQ(cudaSuccess, memsetSync(NANOVDB_TEST_SITE, managed.data(), 0, kProbeBytes));
+    EXPECT_EQ(Bytes(kProbeBytes, kPoisonByte), host);
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.stream));
     EXPECT_EQ(Bytes(kProbeBytes, 1), host);
 }

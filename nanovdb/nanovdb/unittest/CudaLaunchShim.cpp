@@ -10,7 +10,8 @@
 ///        reports the launch with its result, so the executable must link the
 ///        shared runtime and libdl.
 ///        Not intercepted: the per-thread-default-stream variants (_ptsz),
-///        used when compiling with --default-stream per-thread, and
+///        used only by a build with --default-stream per-thread, which
+///        CudaInterposer.h rejects with #error, and
 ///        cudaLaunchCooperativeKernel. TestCudaLaunchShim checks that plain
 ///        launches are seen.
 
