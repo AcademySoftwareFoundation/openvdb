@@ -159,12 +159,6 @@ jobs:
         -DVCPKG_TARGET_TRIPLET=${VCPKG_DEFAULT_TRIPLET}
         -DCMAKE_TOOLCHAIN_FILE=\"${VCPKG_INSTALLATION_ROOT}\\scripts\\buildsystems\\vcpkg.cmake\"
         \'
-        2>&1 | tee build.log
-    - name: report_build_errors
-      # TEMPORARY: surface MSVC errors as annotations (readable without signing in)
-      if: failure()
-      run: |
-        grep -E "error (C|LNK)[0-9]{4}|fatal error" build.log | sort -u | head -40 | sed 's/^/::error::/' || true
     - name: size
       # Print the build directy size (monitor if we're hitting runner limits)
       run: du -h build

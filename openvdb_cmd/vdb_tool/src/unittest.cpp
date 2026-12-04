@@ -4216,16 +4216,16 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
         const auto previous = reused.grids();
         EXPECT_THROW(reused.process(-1.0f), openvdb::ValueError);
         EXPECT_THROW(reused.process(0.0f, 0), openvdb::ValueError);
-        EXPECT_EQ(reused.grids(), previous);
+        EXPECT_TRUE(reused.grids() == previous);
         auto failDuringRefinement = [](const std::string& message) {
             if (message.find("Shrink wrap iteration=") == 0) {
                 throw std::runtime_error("test progress callback failure");
             }
         };
         EXPECT_THROW(reused.process(1.5f, false, &failDuringRefinement), std::runtime_error);
-        EXPECT_EQ(reused.grids(), previous);
+        EXPECT_TRUE(reused.grids() == previous);
         EXPECT_THROW(reused.process(0.0f, 2, false, &failDuringRefinement), std::runtime_error);
-        EXPECT_EQ(reused.grids(), previous);
+        EXPECT_TRUE(reused.grids() == previous);
         reused.process();
         ShrinkWrap<GridT> fresh(makeCubeSoup(), dx);
         fresh.process();
