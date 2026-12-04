@@ -1,0 +1,42 @@
+vdb_tool:
+  Improvements:
+  - New shrink wrap algorithm in ShrinkWrap.h. Offsets are built from unsigned
+    distances and an exterior flood fill, so they don't depend on normals or
+    surface orientation, and enclosed cavities are filled. By default the
+    starting offset is chosen from the closing threshold, followed by one
+    erosion-and-union step per finer voxel size. Optionally, erosion-and-union
+    steps are repeated at each level until the field converges or an iteration
+    limit is reached.
+  - The vdb_tool unit tests only print std::clog and std::cerr output for
+    failing tests.
+
+  API Changes:
+  - -shrinkwrap: removed the mode option. erode is now the maximum number of
+    erosion iterations per level (default 128) and thres is the target gap
+    size in world units. Added barrier (use a conservative sqrt(3) voxel
+    offset radius) and thresSeed (choose the starting offset from thres,
+    default true).
+  - -mesh2offset: replaced the mode option with barrier.
+  - ShrinkWrap.h: removed ShrinkWrapLimit, the dim-based constructor and
+    shrinkWrap overloads, and the experimental offset_mode parameter. The
+    ShrinkWrap constructor takes the finest voxel size, and shrinkWrap and
+    ShrinkWrap::process take closingThreshold, maxErodeIterations,
+    useConservativeOffset and useThresholdSeed. Invalid parameters now throw
+    ValueError.
+
+  Bug Fixes:
+  - Removed spurious active distance samples left by enclosed geometry deep
+    inside shrink-wrap offsets, while preserving the existing normalization
+    near the outer surface.
+  - Fixed geomCount reporting the number of grids instead of geometries.
+  - Invalid shrink-wrap thresholds and erosion iteration limits are rejected
+    before consuming the input geometry, both by the shrinkWrap free functions
+    and by the -shrinkwrap action. Later -shrinkwrap failures with keep=false
+    no longer leave an emptied mesh on the geometry stack.
+  - Repeated ShrinkWrap::process calls replace the previous hierarchy, preserving
+    the last successful result if processing fails.
+  - Fixed a data race in ShrinkWrap's parallel bounding-box reduction by starting
+    split accumulators with empty bounds.
+  - Fractional narrow-band half-widths are now rounded up when setting the
+    renormalization count, so the whole band is renormalized.
+  - Tool::ax() is now inline, like the other out-of-line definitions in Tool.h.
