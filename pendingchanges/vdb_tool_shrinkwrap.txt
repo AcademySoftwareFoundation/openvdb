@@ -29,10 +29,11 @@ vdb_tool:
     inside shrink-wrap offsets, while preserving the existing normalization
     near the outer surface.
   - Fixed geomCount reporting the number of grids instead of geometries.
-  - Invalid shrink-wrap thresholds and erosion iteration limits are rejected
-    before consuming the input geometry, both by the shrinkWrap free functions
-    and by the -shrinkwrap action. Later -shrinkwrap failures with keep=false
-    no longer leave an emptied mesh on the geometry stack.
+  - Invalid shrink-wrap voxel sizes, half-widths, thresholds and erosion
+    iteration limits are rejected before consuming the input geometry, by the
+    ShrinkWrap constructor, the shrinkWrap free functions and the -shrinkwrap
+    action. Later -shrinkwrap failures with keep=false no longer leave an
+    emptied mesh on the geometry stack.
   - Repeated ShrinkWrap::process calls replace the previous hierarchy, preserving
     the last successful result if processing fails.
   - Fixed a data race in ShrinkWrap's parallel bounding-box reduction by starting

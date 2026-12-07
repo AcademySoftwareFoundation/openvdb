@@ -100,8 +100,9 @@ shrinkWrap(PolySoup &&poly,
 ///         and does not require a closed surface.
 ///
 /// @note   This function takes ownership of the contents of vtx, tri, and quad.
-///         Invalid closingThreshold or maxErodeIterations values throw ValueError
-///         before ownership is taken; later failures leave the vectors moved-from.
+///         Invalid minVoxelSize, halfWidth, closingThreshold or maxErodeIterations
+///         values throw ValueError before ownership is taken; later failures leave
+///         the vectors moved-from.
 ///
 /// @param vtx                   Vector of world-space vertex positions.
 /// @param tri                   Vector of triangle indices.
@@ -185,6 +186,11 @@ public:
     /// @param maxErodeIterations Must be at least one.
     static void validateParameters(float closingThreshold, int maxErodeIterations);
 
+    /// @brief Throws ValueError unless the constructor's grid parameters are valid.
+    /// @param minVoxelSize Must be finite and positive.
+    /// @param halfWidth    Must be finite and positive.
+    static void validateGridParameters(float minVoxelSize, float halfWidth);
+
     /// @brief Number of shrink wrap grids generated, i.e. depth of the LOD hierarchy.
     size_t gridCount() const {return mGrids.size();}
 
@@ -255,18 +261,13 @@ private:
 
 template<typename GridType>
 ShrinkWrap<GridType>::ShrinkWrap(PolySoup &&poly, float minVoxelSize, float width):
-    mPoly(std::move(poly)),
+    // Validate before taking ownership, so invalid parameters leave poly intact.
+    mPoly((validateGridParameters(minVoxelSize, width), std::move(poly))),
     mMinVoxelSize(minVoxelSize),
     mHalfWidth(width)
 {
     if constexpr(!std::is_floating_point<typename GridType::ValueType>::value) {
         OPENVDB_THROW(TypeError, "ShrinkWrap: supported only for scalar floating-point grids");
-    }
-    if (!math::isFinite(mHalfWidth) || !(mHalfWidth > 0.0f)) {
-        OPENVDB_THROW(ValueError, "ShrinkWrap: halfWidth must be finite and positive");
-    }
-    if (!math::isFinite(mMinVoxelSize) || !(mMinVoxelSize > 0.0f)) {
-        OPENVDB_THROW(ValueError, "ShrinkWrap: minVoxelSize must be finite and positive");
     }
     if (!mPoly.bbox) mPoly.bbox = ShrinkWrap::getBBox(mPoly.vtx);
     // Require the input's bounding box to have nonzero size in at least one
@@ -282,6 +283,17 @@ ShrinkWrap<GridType>::ShrinkWrap(PolySoup &&poly, float minVoxelSize, float widt
 }// vdb_tool::ShrinkWrap::ShrinkWrap()
 
 //////////////////////////////////////////////////////////////////////////
+
+template<typename GridType>
+void ShrinkWrap<GridType>::validateGridParameters(float minVoxelSize, float halfWidth)
+{
+    if (!math::isFinite(halfWidth) || !(halfWidth > 0.0f)) {
+        OPENVDB_THROW(ValueError, "ShrinkWrap: halfWidth must be finite and positive");
+    }
+    if (!math::isFinite(minVoxelSize) || !(minVoxelSize > 0.0f)) {
+        OPENVDB_THROW(ValueError, "ShrinkWrap: minVoxelSize must be finite and positive");
+    }
+}
 
 template<typename GridType>
 void ShrinkWrap<GridType>::validateParameters(float closingThreshold)
@@ -731,10 +743,18 @@ auto ShrinkWrap<GridType>::offset(float dx, bool useConservativeOffset)
     // This inference relies on the separated UDF bands, consistent signs,
     // and the assumption that the filled volumes are nested or disjoint.
     const size_t count = components.size();
+    // Outside its active bounding box a component holds only positive exterior
+    // background values, so a seed outside that box cannot be inside it. This
+    // rejects most pairs without a tree lookup.
+    std::vector<CoordBBox> activeBBoxes(count);
+    for (size_t j = 0; j < count; ++j) {
+        components[j]->tree().evalActiveVoxelBoundingBox(activeBBoxes[j]);
+    }
     std::vector<bool> nested(count, false);
     for (size_t i = 0; i < count; ++i) {
         for (size_t j = 0; j < count; ++j) {
-            if (i != j && components[j]->tree().getValue(exteriorSeeds[i]) < ValueT(0)) {
+            if (i == j || !activeBBoxes[j].isInside(exteriorSeeds[i])) continue;
+            if (components[j]->tree().getValue(exteriorSeeds[i]) < ValueT(0)) {
                 nested[i] = true;
                 break;
             }
@@ -797,11 +817,6 @@ auto ShrinkWrap<GridType>::upsample(const GridType &grid,
                                     const GridType &fineOffset,
                                     double upsampleFactor)
 {
-#if 0
-    auto outGrid = createLevelSet<GridType>(fineOffset.voxelSize()[0], mHalfWidth);
-    outGrid->setTransform(fineOffset.transform().copy());
-    tools::resampleToMatch<tools::BoxSampler>(grid, *outGrid);
-#else
     using ValueT = typename GridType::ValueType;
 
     // Match the finer offset's voxel spacing, origin, and orientation.
@@ -838,7 +853,6 @@ auto ShrinkWrap<GridType>::upsample(const GridType &grid,
 
     // Clamp and deactivate out-of-band samples, then compact the tree.
     tracker.prune();
-#endif
     mIsGridSDF = true;
     return outGrid;
 }// vdb_tool::ShrinkWrap<GridType>::upsample
@@ -917,6 +931,7 @@ shrinkWrap(std::vector<Vec3s>& vtx,
     static_assert(std::is_floating_point<typename GridType::ValueType>::value,
         "shrinkWrap requires an SDF grid with floating-point values");
     // Validate before taking ownership of the input vectors.
+    ShrinkWrap<GridType>::validateGridParameters(minVoxelSize, halfWidth);
     if (useThresholdSeed) {
         ShrinkWrap<GridType>::validateParameters(closingThreshold);
     } else {

@@ -4234,17 +4234,19 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
 
     // The free functions reject invalid parameters before taking ownership of the input.
     {
-        auto expectRejected = [&](float threshold, int erode, bool thresholdSeed) {
+        auto expectRejected = [&](float threshold, int erode, bool thresholdSeed,
+                                  float voxelSize = 0.25f, float halfWidth = 3.0f) {
             SCOPED_TRACE(::testing::Message() << "threshold=" << threshold << ", erode="
-                         << erode << ", thresholdSeed=" << thresholdSeed);
+                         << erode << ", thresholdSeed=" << thresholdSeed << ", voxelSize="
+                         << voxelSize << ", halfWidth=" << halfWidth);
             PolySoup poly = makeCubeSoup();
-            EXPECT_THROW(shrinkWrap<GridT>(std::move(poly), 0.25f, threshold, erode,
-                                           false, thresholdSeed), openvdb::ValueError);
+            EXPECT_THROW(shrinkWrap<GridT>(std::move(poly), voxelSize, threshold, erode,
+                                           false, thresholdSeed, halfWidth), openvdb::ValueError);
             EXPECT_EQ(poly.vtx.size(), size_t(8));
             EXPECT_EQ(poly.quad.size(), size_t(6));
             PolySoup soup = makeCubeSoup();
-            EXPECT_THROW(shrinkWrap<GridT>(soup.vtx, soup.tri, soup.quad, soup.bbox, 0.25f,
-                                           threshold, erode, false, thresholdSeed),
+            EXPECT_THROW(shrinkWrap<GridT>(soup.vtx, soup.tri, soup.quad, soup.bbox, voxelSize,
+                                           threshold, erode, false, thresholdSeed, halfWidth),
                          openvdb::ValueError);
             EXPECT_EQ(soup.vtx.size(), size_t(8));
             EXPECT_EQ(soup.quad.size(), size_t(6));
@@ -4253,8 +4255,19 @@ TEST_F(Test_vdb_tool, ShrinkWrapClassAPI)
         for (bool thresholdSeed : {false, true}) {
             expectRejected(-1.0f, 2, thresholdSeed);
             expectRejected(nan, 2, thresholdSeed);
+            for (float invalid : {-0.25f, 0.0f, nan}) {
+                expectRejected(0.0f, 2, thresholdSeed, /*voxelSize=*/invalid);
+                expectRejected(0.0f, 2, thresholdSeed, 0.25f, /*halfWidth=*/invalid);
+            }
         }
         expectRejected(0.0f, 0, false);
+
+        // The constructor also validates before taking ownership.
+        PolySoup poly = makeCubeSoup();
+        EXPECT_THROW(ShrinkWrap<GridT>(std::move(poly), -0.25f), openvdb::ValueError);
+        EXPECT_THROW(ShrinkWrap<GridT>(std::move(poly), 0.25f, 0.0f), openvdb::ValueError);
+        EXPECT_EQ(poly.vtx.size(), size_t(8));
+        EXPECT_EQ(poly.quad.size(), size_t(6));
     }
 
     // Constructor + process() + LOD accessors (grid/grids/gridCount/mesh).
@@ -4614,12 +4627,14 @@ TEST_F(Test_vdb_tool, ShrinkWrapInvalidParametersPreserveMesh)
     ASSERT_GT(expected.vtxCount(), size_t(0));
 
     for (const std::string keep : {"false", "true"}) {
-        for (const std::string options : {"thres=-1", "thres=nan", "thres=inf",
-                                         "thresSeed=false erode=0", "thresSeed=false erode=-1"}) {
+        for (const std::string options : {"voxel=0.2 thres=-1", "voxel=0.2 thres=nan",
+                                         "voxel=0.2 thres=inf", "voxel=0.2 thresSeed=false erode=0",
+                                         "voxel=0.2 thresSeed=false erode=-1", "voxel=-0.2",
+                                         "voxel=nan", "voxel=0.2 width=0", "voxel=0.2 width=-1"}) {
             SCOPED_TRACE(options + ", keep=" + keep);
             std::remove("data/shrinkwrap_recovered.geo");
             const auto output = runCapturingClog(input +
-                " -shrinkwrap voxel=0.2 keep=" + keep + " " + options +
+                " -shrinkwrap keep=" + keep + " " + options +
                 " -eval str=grids:{gridCount},meshes:{geomCount}"
                 " -write data/shrinkwrap_recovered.geo", &success);
             EXPECT_FALSE(success);
@@ -4632,10 +4647,10 @@ TEST_F(Test_vdb_tool, ShrinkWrapInvalidParametersPreserveMesh)
             EXPECT_EQ(actual.bbox(), expected.bbox());
         }
 
-        // Failures after the mesh is handed over (an invalid voxel size or output
-        // level) consume it when keep=false, leaving no emptied mesh on the stack,
-        // and leave it intact when keep=true.
-        for (const std::string options : {"voxel=-0.2", "voxel=0.2 levels=9"}) {
+        // Failures after the mesh is handed over (here an invalid output level)
+        // consume it when keep=false, leaving no emptied mesh on the stack, and
+        // leave it intact when keep=true.
+        for (const std::string options : {"voxel=0.2 levels=9"}) {
             SCOPED_TRACE(options + ", keep=" + keep);
             std::remove("data/shrinkwrap_recovered.geo");
             const auto output = runCapturingClog(input + " -shrinkwrap keep=" + keep + " " +
