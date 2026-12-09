@@ -94,6 +94,23 @@ if(NANOVDB_USE_CUDA)
   set_target_properties(nanovdb_test_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
   add_test(nanovdb_cuda_unit_test nanovdb_test_cuda)
 
+  # Compiles the headers with NVRTC; needs the toolkit's NVRTC development
+  # files but no GPU.
+  if(TARGET CUDA::nvrtc)
+    add_executable(nanovdb_test_nvrtc "TestNvrtc.cc")
+    target_link_libraries(nanovdb_test_nvrtc PRIVATE GTest::GTest GTest::Main CUDA::nvrtc)
+    set(NANOVDB_NVRTC_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+    foreach(DIR ${CUDAToolkit_INCLUDE_DIRS})
+      # CUDA 13 keeps libcu++ under include/cccl.
+      list(APPEND NANOVDB_NVRTC_INCLUDE_DIRS "${DIR}" "${DIR}/cccl")
+    endforeach()
+    list(JOIN NANOVDB_NVRTC_INCLUDE_DIRS "|" NANOVDB_NVRTC_INCLUDE_DIRS)
+    target_compile_definitions(nanovdb_test_nvrtc PRIVATE "NANOVDB_NVRTC_INCLUDE_DIRS=\"${NANOVDB_NVRTC_INCLUDE_DIRS}\"")
+    add_test(nanovdb_nvrtc_unit_test nanovdb_test_nvrtc)
+  else()
+    message(STATUS "NVRTC not found: skipping nanovdb_test_nvrtc")
+  endif()
+
   add_executable(nanovdb_test_mgpu "TestMultiGPU.cu")
   target_link_libraries(nanovdb_test_mgpu PRIVATE nanovdb GTest::GTest GTest::Main)
   set_target_properties(nanovdb_test_mgpu PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
