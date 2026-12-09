@@ -27,6 +27,8 @@ slack = "https://slack.aswf.io/"
 
 [tool.scikit-build]
 wheel.packages = []
+# nanobind's stable ABI targets CPython 3.12+; 3.11 builds retain their native ABI.
+wheel.py-api = "cp312"
 
 [tool.scikit-build.cmake.define]
 OPENVDB_CORE_STATIC="OFF"
