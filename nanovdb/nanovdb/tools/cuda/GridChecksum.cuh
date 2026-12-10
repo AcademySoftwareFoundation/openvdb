@@ -29,23 +29,51 @@
 #include <nanovdb/tools/GridChecksum.h>
 #include <nanovdb/GridHandle.h>
 
-#include <memory> // for std::unique_ptr
+#include <cstddef> // for offsetof
 #include <stdexcept> // for std::runtime_error
 
 namespace nanovdb {// =======================================================================
 
 namespace tools::cuda {// ===================================================================
 
+namespace detail {
+
+/// @brief Host copy of the grid and tree headers of a device grid. The tree
+///        header directly follows the grid header, as in a grid, so that
+///        GridData methods that read the tree header (e.g. nodeCount) work on @c grid.
+struct GridHead
+{
+    GridData grid;
+    TreeData tree;
+};
+static_assert(offsetof(GridHead, tree) == sizeof(GridData), "TreeData must directly follow GridData");
+static_assert(sizeof(GridHead) == sizeof(GridData) + sizeof(TreeData), "GridHead must have no trailing padding");
+
+/// @brief Copy the grid and tree headers of @c d_gridData to the host on @c stream,
+///        and synchronize @c stream so the copy can be read on return.
+/// @throw std::runtime_error if the copied grid header is not valid
+inline GridHead copyGridHead(const GridData *d_gridData, cudaStream_t stream)
+{
+    GridHead head{};
+    cudaCheck(cudaMemcpyAsync(&head, d_gridData, sizeof(GridHead), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
+    if (!head.grid.isValid()) throw std::runtime_error("tools::cuda: invalid device grid header");
+    return head;
+}
+
+}// namespace detail
+
 /// @brief Compute the (2 x CRC32) checksum of the specified @c d_gridData on the device
 /// @param d_gridData Device base pointer to the grid from which the checksum is computed.
 /// @param mode Defines the mode of computation for the checksum.
-/// @param stream optional cuda stream (defaults to zero)
+/// @param stream CUDA stream on which the work runs (defaults to zero). Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
 /// @return Return the (2 x CRC32) checksum of the specified @c d_gridData
 Checksum evalChecksum(const GridData *d_gridData, CheckMode mode = CheckMode::Default, cudaStream_t stream = 0);
 
 /// @brief Extract the checksum of a device grid
 /// @param d_gridData Device basepointer to grid with a checksum
-/// @param stream optional cuda stream (defaults to zero)
+/// @param stream CUDA stream on which the work runs (defaults to zero). The call synchronizes this stream before returning.
 /// @return Checksum encoded in the specified grid
 Checksum getChecksum(const GridData *d_gridData, cudaStream_t stream = 0);
 
@@ -54,18 +82,21 @@ Checksum getChecksum(const GridData *d_gridData, cudaStream_t stream = 0);
 /// @tparam BuildT Template parameter used to build NanoVDB grid.
 /// @param d_gridData Grid whose checksum is validated.
 /// @param mode Defines the mode of computation for the checksum.
-/// @param stream optional cuda stream (defaults to zero)
+/// @param stream CUDA stream on which the work runs (defaults to zero). Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
 bool validateChecksum(const GridData *d_gridData, CheckMode mode = CheckMode::Default, cudaStream_t stream = 0);
 
 /// @brief Update the checksum of a device grid
-/// @param d_gridData device pointer to GridData
-/// @param mode Mode of computation for the checksum.
-/// @param stream optional cuda stream (defaults to zero)
+/// @param d_gridData Non-null device pointer to a complete grid, i.e. GridData followed by TreeData and the rest of the grid.
+/// @param mode Mode of computation for the checksum. CheckMode::Empty leaves the grid unchanged.
+/// @param stream CUDA stream on which the work runs (defaults to zero). With CheckMode::Full the call synchronizes this stream
+///        to read the grid header on the host; the checksum itself is written asynchronously on @c stream.
 void updateChecksum(GridData *d_gridData, CheckMode mode, cudaStream_t stream = 0);
 
 /// @brief  Updates the checksum of a device grid by preserving its mode
 /// @param d_gridData Device base pointer to grid
-/// @param stream optional cuda stream (defaults to zero)
+/// @param stream CUDA stream on which the work runs (defaults to zero). The call synchronizes this stream
+///        to read the current checksum mode, and again with CheckMode::Full to read the grid header.
 inline void updateChecksum(GridData *d_gridData, cudaStream_t stream = 0)
 {
     updateChecksum(d_gridData, getChecksum(d_gridData, stream).mode(), stream);
@@ -304,7 +335,7 @@ void crc32TailOld(const NanoGrid<ValueT> *d_grid, const GridData *gridData, cons
         cudaCheck(cudaMemsetAsync(d_crc, 0, sizeof(uint32_t), stream));
         return;
     }
-    util::cuda::unique_ptr<uint32_t> d_checksumsUP(nodeCount[0]+nodeCount[1]+nodeCount[2]);
+    util::cuda::unique_ptr<uint32_t> d_checksumsUP(nodeCount[0]+nodeCount[1]+nodeCount[2], stream);
     uint32_t *d_checksums = d_checksumsUP.get(), *d_ptr = d_checksums;
 
     if (nodeCount[2]) {
@@ -343,18 +374,18 @@ struct Crc32TailOld {
     }
     static void unknown(const GridData*, const GridData*, const uint32_t*, uint32_t*, cudaStream_t)
     {
-        throw std::runtime_error("Cannot call cudaCrc32TailOld with grid of unknown type");
+        throw std::runtime_error("Cannot call Crc32TailOld with grid of unknown type");
     }
 };// Crc32TailOld
 
-/// @brief
-/// @param d_gridData
-/// @param mode
-/// @param stream
-/// @return
+/// @brief Compute the (2 x CRC32) checksum of the specified @c d_gridData on the device
+/// @param d_gridData Device base pointer to the grid from which the checksum is computed.
+/// @param mode Defines the mode of computation for the checksum.
+/// @param stream CUDA stream on which the work runs. Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
+/// @return Return the (2 x CRC32) checksum of the specified @c d_gridData
 inline Checksum evalChecksum(const GridData *d_gridData, CheckMode mode, cudaStream_t stream)
 {
-    static const int headSize = sizeof(GridData) + sizeof(TreeData);
     NANOVDB_ASSERT(d_gridData);
     Checksum cs;
     if (mode != CheckMode::Empty) {
@@ -362,9 +393,8 @@ inline Checksum evalChecksum(const GridData *d_gridData, CheckMode mode, cudaStr
         crc32Head(d_gridData, d_lut.get(), d_lut.get() + 256, stream);
         cudaCheck(cudaMemcpyAsync(&(cs.head()), d_lut.get() + 256, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
         if (mode == CheckMode::Full) {
-            std::unique_ptr<char[]> buffer(new char[headSize]);
-            auto *gridData = (GridData*)(buffer.get());
-            cudaCheck(cudaMemcpyAsync(gridData, d_gridData, headSize, cudaMemcpyDeviceToHost, stream));
+            const auto head = detail::copyGridHead(d_gridData, stream);
+            const GridData *gridData = &head.grid;
             if (gridData->mVersion > Version(32,6,0)) {
                 crc32Tail(d_gridData, gridData, d_lut.get(), d_lut.get() + 256, stream);
             } else {
@@ -372,20 +402,21 @@ inline Checksum evalChecksum(const GridData *d_gridData, CheckMode mode, cudaStr
             }
             cudaCheck(cudaMemcpyAsync(&(cs.tail()), d_lut.get() + 256, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
         }
+        cudaCheck(cudaStreamSynchronize(stream));// cs is returned to the host
     }
     return cs;
 }
 
-/// @brief
-/// @tparam BuildT
-/// @param d_grid
-/// @param mode
-/// @param stream
-/// @return
+/// @brief Compute the (2 x CRC32) checksum of the specified @c d_grid on the device
+/// @tparam BuildT Template parameter used to build NanoVDB grid.
+/// @param d_grid Device pointer to the grid from which the checksum is computed.
+/// @param mode Defines the mode of computation for the checksum.
+/// @param stream CUDA stream on which the work runs (defaults to zero). Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
+/// @return Return the (2 x CRC32) checksum of the specified @c d_grid
 template <typename BuildT>
 Checksum evalChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream_t stream = 0)
 {
-    static const int headSize = sizeof(GridData) + sizeof(TreeData);
     NANOVDB_ASSERT(d_grid);
     Checksum cs;
     if (mode != CheckMode::Empty) {
@@ -393,9 +424,8 @@ Checksum evalChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream
         crc32Head(d_grid, d_lut.get(), d_lut.get() + 256, stream);
         cudaCheck(cudaMemcpyAsync(&(cs.head()), d_lut.get() + 256, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
         if (mode == CheckMode::Full) {
-            std::unique_ptr<char[]> buffer(new char[headSize]);
-            auto *gridData = (GridData*)(buffer.get());
-            cudaCheck(cudaMemcpyAsync(gridData, d_grid, headSize, cudaMemcpyDeviceToHost, stream));
+            const auto head = detail::copyGridHead(d_grid->data(), stream);
+            const GridData *gridData = &head.grid;
             if (gridData->mVersion > Version(32,6,0)) {
                 crc32Tail(d_grid, gridData, d_lut.get(), d_lut.get() + 256, stream);
             } else {
@@ -403,25 +433,25 @@ Checksum evalChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream
             }
             cudaCheck(cudaMemcpyAsync(&(cs.tail()), d_lut.get() + 256, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
         }
+        cudaCheck(cudaStreamSynchronize(stream));// cs is returned to the host
     }
     return cs;
 }
 
-/// @brief
-/// @param d_gridData
-/// @param mode
-/// @param stream
-/// @return
+/// @brief Return true if the checksum of @c d_gridData matches the expected
+///        value already encoded into the grid's meta data.
+/// @param d_gridData Device base pointer to the grid whose checksum is validated.
+/// @param mode Defines the mode of computation for the checksum.
+/// @param stream CUDA stream on which the work runs. Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
 inline bool validateChecksum(const GridData *d_gridData, CheckMode mode, cudaStream_t stream)
 {
-    static const int headSize = sizeof(GridData) + sizeof(TreeData);
     NANOVDB_ASSERT(d_gridData);
     if (mode == CheckMode::Empty) return true;
 
-    // Copy just the GridData from the device to the host
-    std::unique_ptr<char[]> buffer(new char[headSize]);
-    auto *gridData = (GridData*)(buffer.get());
-    cudaCheck(cudaMemcpyAsync(gridData, d_gridData, headSize, cudaMemcpyDeviceToHost, stream));
+    // Copy GridData and TreeData from the device to the host
+    const auto head = detail::copyGridHead(d_gridData, stream);
+    const GridData *gridData = &head.grid;
     if (gridData->mChecksum.isEmpty()) return true;// checksum is empty so nothing to check
 
     // Allocate device LUT for CRC32 computation
@@ -431,6 +461,7 @@ inline bool validateChecksum(const GridData *d_gridData, CheckMode mode, cudaStr
     // Check head checksum
     crc32Head(d_gridData, d_lut.get(), d_crc, stream);
     cudaCheck(cudaMemcpyAsync(&crc, d_crc, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
     const bool checkHead = (crc == gridData->mChecksum.head());
     if (gridData->mChecksum.isHalf() || mode == CheckMode::Half || !checkHead) return checkHead;
 
@@ -441,26 +472,26 @@ inline bool validateChecksum(const GridData *d_gridData, CheckMode mode, cudaStr
         callNanoGrid<Crc32TailOld>(d_gridData, gridData, d_lut.get(), d_crc, stream);
     }
     cudaCheck(cudaMemcpyAsync(&crc, d_crc, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
     return crc == gridData->mChecksum.tail();
-}// bool cudaValidateChecksum(const GridData *d_gridData, CheckMode mode, cudaStream_t stream = 0)
+}// bool validateChecksum(const GridData *d_gridData, CheckMode mode, cudaStream_t stream)
 
-/// @brief
-/// @tparam BuildT
-/// @param d_grid
-/// @param mode
-/// @param stream
-/// @return
+/// @brief Return true if the checksum of @c d_grid matches the expected
+///        value already encoded into the grid's meta data.
+/// @tparam BuildT Template parameter used to build NanoVDB grid.
+/// @param d_grid Device pointer to the grid whose checksum is validated.
+/// @param mode Defines the mode of computation for the checksum.
+/// @param stream CUDA stream on which the work runs (defaults to zero). Unless @c mode is CheckMode::Empty,
+///        the call synchronizes this stream before returning.
 template <typename BuildT>
 bool validateChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream_t stream = 0)
 {
-    static const int headSize = sizeof(GridData) + sizeof(TreeData);
     NANOVDB_ASSERT(d_grid);
     if (mode == CheckMode::Empty) return true;
 
-    // Copy just the GridData from the device to the host
-    std::unique_ptr<char[]> buffer(new char[headSize]);
-    auto *gridData = (GridData*)(buffer.get());
-    cudaCheck(cudaMemcpyAsync(gridData, d_grid, headSize, cudaMemcpyDeviceToHost, stream));
+    // Copy GridData and TreeData from the device to the host
+    const auto head = detail::copyGridHead(d_grid->data(), stream);
+    const GridData *gridData = &head.grid;
     if (gridData->mChecksum.isEmpty()) return true;// checksum is empty so nothing to check
 
     // Allocate device LUT for CRC32 computation
@@ -470,6 +501,7 @@ bool validateChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream
     // Check head checksum
     crc32Head(d_grid, d_lut.get(), d_crc, stream);
     cudaCheck(cudaMemcpyAsync(&crc, d_crc, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
     const bool checkHead = (crc == gridData->mChecksum.head());
     if (gridData->mChecksum.isHalf() || mode == CheckMode::Half || !checkHead) return checkHead;
 
@@ -480,27 +512,27 @@ bool validateChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream
         crc32TailOld(d_grid, gridData, d_lut.get(), d_crc, stream);
     }
     cudaCheck(cudaMemcpyAsync(&crc, d_crc, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
     return crc == gridData->mChecksum.tail();
-}// bool cudaValidateChecksum(const GridData *d_gridData, CheckMode mode, cudaStream_t stream = 0)
+}// bool validateChecksum(const NanoGrid<BuildT> *d_grid, CheckMode mode, cudaStream_t stream)
 
 /// @brief Extract the checksum of a device grid
 /// @param d_gridData Device pointer to grid with a checksum
-/// @param stream optional cuda stream (defaults to zero)
+/// @param stream CUDA stream on which the copy runs. The call synchronizes this stream before returning.
 inline Checksum getChecksum(const GridData *d_gridData, cudaStream_t stream)
 {
     NANOVDB_ASSERT(d_gridData);
     Checksum cs;
     cudaCheck(cudaMemcpyAsync(&cs, (const uint8_t*)d_gridData + 8, sizeof(cs), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));
     return cs;
 }
 
 /// @brief Update the checksum of a device grid
-/// @param d_gridData device pointer to GridData
-/// @param mode Mode of computation for the checksum.
-/// @param stream optional cuda stream (defaults to zero)
-/// @return The actual mode used for checksum computation. Eg. if @c d_gridData is NULL (or @c mode = CheckMode::Empty)
-///         then CheckMode::Empty is always returned. Else if the grid has no nodes or blind data CheckMode::Partial
-///         is always returned (even if @c mode = CheckMode::Full).
+/// @param d_gridData Non-null device pointer to a complete grid, i.e. GridData followed by TreeData and the rest of the grid.
+/// @param mode Mode of computation for the checksum. CheckMode::Empty leaves the grid unchanged.
+/// @param stream CUDA stream on which the work runs. With CheckMode::Full the call synchronizes this stream
+///        to read the grid header on the host; the checksum itself is written asynchronously on @c stream.
 inline void updateChecksum(GridData *d_gridData, CheckMode mode, cudaStream_t stream)
 {
     NANOVDB_ASSERT(d_gridData);
@@ -514,10 +546,9 @@ inline void updateChecksum(GridData *d_gridData, CheckMode mode, cudaStream_t st
 
     if (mode == CheckMode::Half) return;
 
-    // Copy just the GridData from the device to the host
-    std::unique_ptr<char[]> buffer(new char[sizeof(GridData) + sizeof(TreeData)]);
-    auto *gridData = (GridData*)(buffer.get());
-    cudaCheck(cudaMemcpyAsync(gridData, d_gridData, sizeof(GridData) + sizeof(TreeData), cudaMemcpyDeviceToHost, stream));
+    // Copy GridData and TreeData from the device to the host
+    const auto head = detail::copyGridHead(d_gridData, stream);
+    const GridData *gridData = &head.grid;
 
     // Update tail checksum
     uint32_t *d_tail = (uint32_t*)d_gridData + 3;
@@ -526,13 +557,14 @@ inline void updateChecksum(GridData *d_gridData, CheckMode mode, cudaStream_t st
     } else {
         callNanoGrid<Crc32TailOld>(d_gridData, gridData, d_lut.get(), d_tail, stream);
     }
-}// cudaUpdateChecksum
+}// void updateChecksum(GridData *d_gridData, CheckMode mode, cudaStream_t stream)
 
-/// @brief
-/// @tparam ValueT
-/// @param d_grid
-/// @param mode
-/// @param stream
+/// @brief Update the checksum of a device grid
+/// @tparam ValueT Template parameter used to build NanoVDB grid.
+/// @param d_grid Non-null device pointer to a complete grid.
+/// @param mode Mode of computation for the checksum. CheckMode::Empty leaves the grid unchanged.
+/// @param stream CUDA stream on which the work runs (defaults to zero). With CheckMode::Full the call synchronizes this stream
+///        to read the grid header on the host; the checksum itself is written asynchronously on @c stream.
 template <typename ValueT>
 void updateChecksum(NanoGrid<ValueT> *d_grid, CheckMode mode, cudaStream_t stream = 0)
 {
@@ -546,10 +578,9 @@ void updateChecksum(NanoGrid<ValueT> *d_grid, CheckMode mode, cudaStream_t strea
     cuda::crc32Head(d_grid, d_lut.get(), (uint32_t*)d_grid + 2, stream);
     if (mode == CheckMode::Half) return;
 
-    // Copy just the GridData from the device to the host
-    std::unique_ptr<char[]> buffer(new char[sizeof(GridData) + sizeof(TreeData)]);
-    auto *gridData = (GridData*)(buffer.get());
-    cudaCheck(cudaMemcpyAsync(gridData, d_grid, sizeof(GridData) + sizeof(TreeData), cudaMemcpyDeviceToHost, stream));
+    // Copy GridData and TreeData from the device to the host
+    const auto head = detail::copyGridHead(d_grid->data(), stream);
+    const GridData *gridData = &head.grid;
 
     // Update tail checksum
     uint32_t *d_tail = (uint32_t*)d_grid + 3;
