@@ -136,8 +136,6 @@ struct KnownDeferFailure
     const char*  issues;
 };
 constexpr KnownDeferFailure kKnownDeferFailures[] = {
-    {"VoxelsToGrid",    DeferOutcome::CudaError, "CUDA error 700: an illegal memory access", "nanovdb/tools/cuda/PointsToGrid.cuh:",    "#2458"},
-    {"PointsToGrid",    DeferOutcome::CudaError, "CUDA error 700: an illegal memory access", "nanovdb/tools/cuda/PointsToGrid.cuh:",    "#2458"},
     {"MeshToGrid",      DeferOutcome::Crash,     "terminated by signal 11",                  nullptr,                                  "#2457"},
     {"DilateGrid",      DeferOutcome::Crash,     "terminated by signal 11",                  nullptr,                                  "#2457"},
     {"CoarsenGrid",     DeferOutcome::Hang,      "hung during the deferred run",             nullptr,                                  "#2457"},
@@ -169,23 +167,17 @@ struct KnownStreamMisuse
     const char* issue;
 };
 const KnownStreamMisuse kKnownStreamMisuses[] = {
-    {"MeshToGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"MeshToGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"MeshToGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
     {"MeshToGrid",      "tools/cuda/MeshToGrid.cuh",      "buildRasterizedRoot", "cudaMemcpy",        kLegacyStream, 1, "#2464"},
-    {"DilateGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"DilateGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"DilateGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
-    {"CoarsenGrid",     "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"CoarsenGrid",     "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"CoarsenGrid",     "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
-    {"RefineGrid",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"RefineGrid",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"RefineGrid",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
-    {"PruneGrid",       "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"PruneGrid",       "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"PruneGrid",       "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
-    {"MergeGrids",      "util/cuda/DeviceGridTraits.cuh", "getTreeData",         "cudaMemcpy",        kLegacyStream, 1, "#2460"},
     {"MergeGrids",      "cuda/PinnedResource.h",          "allocate",            "cudaMallocHost",    kLegacyStream, 1, "#2464"},
     {"MergeGrids",      "cuda/PinnedResource.h",          "deallocate",          "cudaFreeHost",      kLegacyStream, 1, "#2464"},
     {"SignedFloodFill", "util/cuda/Timer.h",              "Timer",               "cudaEventRecord",   kLegacyStream, 1, "#2459"},
