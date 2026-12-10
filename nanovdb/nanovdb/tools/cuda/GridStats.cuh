@@ -317,7 +317,7 @@ void GridStats<BuildT, StatsT, ResourceT>::update(NanoGrid<BuildT> *d_grid, cuda
 
     uint32_t nodeCount[3];// {leaf, lower, upper}
     cudaCheck(cudaMemcpyAsync(nodeCount, (char*)d_grid + sizeof(GridData) + 4*sizeof(uint64_t), 3*sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-    //cudaStreamSynchronize(stream);// finish all device tasks in stream
+    cudaCheck(cudaStreamSynchronize(stream));// nodeCount sizes d_stats and the launches below
 
     // One d_stats slot per node (leaves, then lower, then upper) so every node
     // has its own slot - see processInternal. Zero elements when the mode has

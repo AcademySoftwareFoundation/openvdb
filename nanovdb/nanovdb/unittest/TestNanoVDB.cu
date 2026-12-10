@@ -4237,6 +4237,36 @@ TEST(TestNanoVDBCUDA, NonBlockingStreamDeviceGridTraits)
     cudaCheck(cudaFreeHost(pinned));
 }// NonBlockingStreamDeviceGridTraits
 
+// Constructing a SignedFloodFill must issue no work on the legacy default stream: its timer
+// records an event, and that event belongs on the tool's stream. A global-mode capture on a
+// created stream turns any legacy-stream call into a capture error, so the capture only ends
+// cleanly if construction stayed on the tool's stream.
+TEST(TestNanoVDBCUDA, SignedFloodFillConstructionStaysOnItsStream)
+{
+    cudaStream_t s = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&s), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), cudaSuccess);
+    {
+        nanovdb::tools::cuda::SignedFloodFill<float> sff(false, s);
+    }
+    cudaGraph_t graph = nullptr;
+    const cudaError_t endErr = cudaStreamEndCapture(s, &graph);
+    cudaGetLastError();// clear a capture error so it can't leak into later tests
+    EXPECT_EQ(endErr, cudaSuccess) << cudaGetErrorString(endErr);
+    if (graph) ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(s), cudaSuccess);
+}// SignedFloodFillConstructionStaysOnItsStream
+
+TEST(TestNanoVDBCUDA, SignedFloodFillRejectsNullGrid)
+{
+    cudaStream_t s = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&s), cudaSuccess);
+    nanovdb::tools::cuda::SignedFloodFill<float> sff(false, s);
+    EXPECT_THROW(sff(nullptr), std::invalid_argument);
+    EXPECT_THROW(nanovdb::tools::cuda::signedFloodFill<float>(nullptr, false, s), std::invalid_argument);
+    ASSERT_EQ(cudaStreamDestroy(s), cudaSuccess);
+}// SignedFloodFillRejectsNullGrid
+
 __global__ void bufferFillKernel(unsigned char *p, size_t n, unsigned char v)
 {
     for (size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x*blockDim.x) p[i] = v;
