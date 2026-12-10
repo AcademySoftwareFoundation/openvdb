@@ -84,6 +84,7 @@
 #include <nanovdb/tools/cuda/PruneGrid.cuh>
 #include <nanovdb/tools/cuda/RefineGrid.cuh>
 #include <nanovdb/tools/cuda/SignedFloodFill.cuh>
+#include <nanovdb/tools/cuda/VoxelBlockManager.cuh>
 
 /// @brief Called by CudaLaunchShim.cpp after every kernel launch it intercepts.
 extern "C" void nanovdb_test_on_kernel_launch(const void* func, cudaStream_t stream, cudaError_t result)
@@ -629,6 +630,44 @@ inline std::vector<Case> makeCases()
             }));
     }
 
+    {
+        // The allocating build reads the active voxel count back to size its buffers;
+        // the in-place build into an existing handle reads nothing back.
+        using VbmHandle = nanovdb::tools::VoxelBlockManagerHandle<DevBuf>;
+        static constexpr int kLog2BlockWidth = 7;
+        static constexpr int kJumpMapLength = nanovdb::tools::VoxelBlockManagerBase<kLog2BlockWidth>::JumpMapLength;
+        auto src = std::make_shared<Handle>();
+        auto out = std::make_shared<std::vector<VbmHandle>>(2);
+        auto snapVbm = [](cudaStream_t s, const VbmHandle& h) {
+            Bytes b = toHost(s, h.deviceFirstLeafID(), h.blockCount() * sizeof(uint32_t));
+            const Bytes j = toHost(s, h.deviceJumpMap(), h.blockCount() * kJumpMapLength * sizeof(uint64_t));
+            b.insert(b.end(), j.begin(), j.end());
+            return b;
+        };
+        cases.push_back({"BuildVoxelBlockManager",
+            [=](cudaStream_t s) { *src = buildGrid<nanovdb::ValueOnIndex>(1, s); },
+            [=](cudaStream_t s, int k) {
+                (*out)[k] = ntc::buildVoxelBlockManager<kLog2BlockWidth, DevBuf>(src->deviceGrid<nanovdb::ValueOnIndex>(), 0, 0, 0, s);
+            },
+            [=](cudaStream_t s, int k) { return snapVbm(s, (*out)[k]); }});
+        auto inPlace = std::make_shared<std::vector<VbmHandle>>(2);
+        cases.push_back({"BuildVoxelBlockManager_InPlace",
+            [=](cudaStream_t s) {
+                *src = buildGrid<nanovdb::ValueOnIndex>(1, s);
+                for (auto& h : *inPlace) h = ntc::buildVoxelBlockManager<kLog2BlockWidth, DevBuf>(src->deviceGrid<nanovdb::ValueOnIndex>(), 0, 0, 0, s);
+                NANOVDB_TEST_CHECK(cudaStreamSynchronize(s));
+            },
+            [=](cudaStream_t s, int k) {
+                ntc::buildVoxelBlockManager<kLog2BlockWidth>(src->deviceGrid<nanovdb::ValueOnIndex>(), (*inPlace)[k], s);
+            },
+            [=](cudaStream_t s, int k) { return snapVbm(s, (*inPlace)[k]); },
+            [=](cudaStream_t s, int k) {
+                VbmHandle& h = (*inPlace)[k];
+                NANOVDB_TEST_CHECK(cudaMemsetAsync(h.deviceFirstLeafID(), kPoisonByte, h.blockCount() * sizeof(uint32_t), s));
+                NANOVDB_TEST_CHECK(cudaMemsetAsync(h.deviceJumpMap(), kPoisonByte, h.blockCount() * kJumpMapLength * sizeof(uint64_t), s));
+            }});
+    }
+
     // Grid tools
     cases.push_back(inPlaceCase("SignedFloodFill",
         [](nanovdb::NanoGrid<float>* g, cudaStream_t s) { ntc::SignedFloodFill<float> op(false, s); op(g); }));
@@ -700,7 +739,8 @@ struct CaseName
 /// @brief The operations that capture today.
 const std::vector<std::string> kCapturable = {"Buffer_AllocateFree", "Buffer_ResizeNew", "ResourceRef",
                                               "TempPool_GrowEmpty", "CopyTo_DeviceToDevice",
-                                              "CopyTo_HostToDevice", "GridHandle_Adopt"};
+                                              "CopyTo_HostToDevice", "GridHandle_Adopt",
+                                              "BuildVoxelBlockManager_InPlace"};
 
 TEST(TestCudaKnownLists, NameExistingCases)
 {
