@@ -15,8 +15,6 @@
 #ifndef NANOVDB_TOOLS_CUDA_MERGEGRIDS_CUH_HAS_BEEN_INCLUDED
 #define NANOVDB_TOOLS_CUDA_MERGEGRIDS_CUH_HAS_BEEN_INCLUDED
 
-#include <cub/cub.cuh>
-
 #include <map>
 #include <vector>
 

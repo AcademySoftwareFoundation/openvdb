@@ -31,6 +31,8 @@
 #include <nanovdb/cuda/HandleStorage.h>
 #include <nanovdb/cuda/PinnedResource.h> // for the pinned host staging of the processed roots and builder parameters
 
+#include <cub/device/device_scan.cuh>
+
 #include <cstddef> // for std::byte, std::size_t
 #include <cstring> // for std::memset
 #include <map> // for the processed tile maps

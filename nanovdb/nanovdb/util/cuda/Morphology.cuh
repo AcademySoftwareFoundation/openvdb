@@ -11,7 +11,8 @@
     \brief Implements various stages of morphology dilation operators
 */
 
-#include <cub/cub.cuh>
+#include <cub/warp/warp_reduce.cuh>
+#include <cub/warp/warp_scan.cuh>
 #include <cstddef> // for std::size_t
 
 #include <nanovdb/util/MorphologyHelpers.h>

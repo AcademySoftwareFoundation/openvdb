@@ -15,8 +15,6 @@
 #ifndef NANOVDB_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
 #define NANOVDB_TOOLS_CUDA_PRUNEGRID_CUH_HAS_BEEN_INCLUDED
 
-#include <cub/cub.cuh>
-
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/GridHandle.h>
 #include <nanovdb/cuda/Buffer.h>
