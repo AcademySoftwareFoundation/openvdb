@@ -1,0 +1,8 @@
+NanoVDB:
+  Build:
+  - The CUDA headers in tools/cuda and util/cuda include the specific CUB
+    headers they use instead of <cub/cub.cuh>. CCCL 3.6 warns when
+    <cub/cub.cuh> is included, which broke projects that build NanoVDB's
+    CUDA headers with warnings as errors. TopologyBuilder.cuh now includes
+    the CUB header it uses instead of relying on Morphology.cuh to include
+    it.

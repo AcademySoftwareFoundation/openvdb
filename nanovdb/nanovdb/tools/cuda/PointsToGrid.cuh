@@ -26,7 +26,11 @@
 #error "nanovdb/tools/cuda/PointsToGrid.cuh requires CCCL 3.2 or newer"
 #endif
 
-#include <cub/cub.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_reduce.cuh>
+#include <cub/device/device_run_length_encode.cuh>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_select.cuh>
 #include <cuda/iterator> // for ::cuda::make_counting_iterator, ::cuda::make_transform_iterator
 #include <cuda/std/algorithm> // for ::cuda::std::upper_bound
 #include <vector>

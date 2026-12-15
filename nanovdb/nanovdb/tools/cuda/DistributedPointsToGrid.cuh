@@ -31,6 +31,12 @@
 #include <utility>
 #include <vector>
 
+#include <cub/device/device_merge.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_run_length_encode.cuh>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
 #include <cuda/cmath>
 
 namespace nanovdb {
