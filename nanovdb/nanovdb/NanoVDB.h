@@ -5483,19 +5483,19 @@ public:
         auto&& dirty = ijk;
 #endif
         if constexpr(OpT::LEVEL <=0) {
-            if (this->isCached<LeafT>(dirty)) return ((const LeafT*)mNode[0])->template getAndCache<OpT>(ijk, *this, args...);
+            if (this->isCached<LeafT>(dirty)) return static_cast<const LeafT*>(mNode[0])->template getAndCache<OpT>(ijk, *this, args...);
         }
 #ifdef NANOVDB_USE_OLD_ACCESSOR
         else
 #endif
         if constexpr(OpT::LEVEL <= 1) {
-            if (this->isCached<NodeT1>(dirty)) return ((const NodeT1*)mNode[1])->template getAndCache<OpT>(ijk, *this, args...);
+            if (this->isCached<NodeT1>(dirty)) return static_cast<const NodeT1*>(mNode[1])->template getAndCache<OpT>(ijk, *this, args...);
         }
 #ifdef NANOVDB_USE_OLD_ACCESSOR
         else
 #endif
         if constexpr(OpT::LEVEL <= 2) {
-            if (this->isCached<NodeT2>(dirty)) return ((const NodeT2*)mNode[2])->template getAndCache<OpT>(ijk, *this, args...);
+            if (this->isCached<NodeT2>(dirty)) return static_cast<const NodeT2*>(mNode[2])->template getAndCache<OpT>(ijk, *this, args...);
         }
         return mRoot->template getAndCache<OpT>(ijk, *this, args...);
     }
@@ -5535,11 +5535,11 @@ public:
         auto&& dirty = ijk;
 #endif
         if (this->isCached<LeafT>(dirty)) {
-            return ((const LeafT*)mNode[0])->getDimAndCache(ijk, ray, *this);
+            return static_cast<const LeafT*>(mNode[0])->getDimAndCache(ijk, ray, *this);
         } else if (this->isCached<NodeT1>(dirty)) {
-            return ((const NodeT1*)mNode[1])->getDimAndCache(ijk, ray, *this);
+            return static_cast<const NodeT1*>(mNode[1])->getDimAndCache(ijk, ray, *this);
         } else if (this->isCached<NodeT2>(dirty)) {
-            return ((const NodeT2*)mNode[2])->getDimAndCache(ijk, ray, *this);
+            return static_cast<const NodeT2*>(mNode[2])->getDimAndCache(ijk, ray, *this);
         }
         return mRoot->getDimAndCache(ijk, ray, *this);
     }
@@ -5557,11 +5557,11 @@ public:
         auto&& dirty = ijk;
 #endif
         if (this->isCached<LeafT>(dirty)) {
-            return ((const LeafT*)mNode[0])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
+            return static_cast<const LeafT*>(mNode[0])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
         } else if (this->isCached<NodeT1>(dirty)) {
-            return ((const NodeT1*)mNode[1])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
+            return static_cast<const NodeT1*>(mNode[1])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
         } else if (this->isCached<NodeT2>(dirty)) {
-            return ((const NodeT2*)mNode[2])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
+            return static_cast<const NodeT2*>(mNode[2])->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
         }
         return mRoot->template getDimAndActiveAndCache<Policy>(ijk, ray, *this);
     }
