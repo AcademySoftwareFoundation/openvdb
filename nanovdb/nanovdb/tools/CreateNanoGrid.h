@@ -1000,6 +1000,7 @@ inline typename util::disable_if<util::is_same<FpN, DstBuildT>::value || BuildTr
 CreateNanoGrid<SrcGridT>::preProcess()
 {
     if (const uint64_t pointCount = this->countPoints()) {
+        (void)pointCount;// only the OpenVDB point grids below use it
 #if defined(NANOVDB_USE_OPENVDB) && !defined(__CUDACC__)
         if constexpr(util::is_same<openvdb::tools::PointIndexGrid, SrcGridT>::value) {
             if (!mBlindMetaData.empty()) throw std::runtime_error("expected no blind meta data");

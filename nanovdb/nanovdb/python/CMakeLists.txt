@@ -4,7 +4,10 @@ option(NANOVDB_BUILD_PYTHON_UNITTESTS [=[
   "Include the NanoVDB Python unit test. Requires a python interpreter]=]
 ${NANOVDB_BUILD_UNITTESTS})
 
-nanobind_add_module(nanovdb_python NB_STATIC
+# NB_SUPPRESS_WARNINGS makes nanobind's headers system includes, as for
+# openvdb_python, so OPENVDB_CXX_STRICT does not turn their warnings (such as
+# clang's -Wdeprecated-literal-operator) into errors.
+nanobind_add_module(nanovdb_python NB_SUPPRESS_WARNINGS NB_STATIC
     NanoVDBModule.cc
     PyCreateNanoGrid.cc
     PyGridChecksum.cc
