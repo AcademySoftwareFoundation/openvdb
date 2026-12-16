@@ -64,12 +64,12 @@ public:
                 mDelta[axis] = std::numeric_limits<RealT>::max();//dummy value
             } else if (inv[axis] > 0) {
                 mStep[axis]  = DIM;
-                mNext[axis]  = mT0 + (mVoxel[axis] + DIM - pos[axis]) * inv[axis];
-                mDelta[axis] = mStep[axis] * inv[axis];
+                mNext[axis]  = mT0 + (RealT(mVoxel[axis] + DIM) - pos[axis]) * inv[axis];
+                mDelta[axis] = RealT(mStep[axis]) * inv[axis];
             } else {
                 mStep[axis]  = -DIM;
-                mNext[axis]  = mT0 + (mVoxel[axis] - pos[axis]) * inv[axis];
-                mDelta[axis] = mStep[axis] * inv[axis];
+                mNext[axis]  = mT0 + (RealT(mVoxel[axis]) - pos[axis]) * inv[axis];
+                mDelta[axis] = RealT(mStep[axis]) * inv[axis];
             }
         }
     }

@@ -12,6 +12,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,18 +61,19 @@ void readOBJ(const std::string& filename,
                 if (indexStr.empty()) continue;
 
                 int raw_idx = std::stoi(indexStr);
-                int actual_idx = 0;
+                int64_t actual_idx = 0;
 
                 // Handle negative indices: relative to the number of points parsed so far
                 if (raw_idx < 0) {
-                    actual_idx = points.size() + raw_idx;
+                    actual_idx = static_cast<int64_t>(points.size()) + raw_idx;
                 } else {
                     // Standard positive indices: OBJ is 1-based, convert to 0-based for C++
                     actual_idx = raw_idx - 1;
                 }
 
                 // Strict bounds checking to prevent segfaults
-                if (actual_idx < 0 || actual_idx >= points.size()) {
+                if (actual_idx < 0 || actual_idx >= static_cast<int64_t>(points.size()) ||
+                    actual_idx > std::numeric_limits<int>::max()) {
                     OPENVDB_THROW(openvdb::ValueError,
                         "OBJ parse error on line " + std::to_string(lineNumber) +
                         ": Face index out of bounds (Raw: " + std::to_string(raw_idx) +
@@ -79,7 +81,7 @@ void readOBJ(const std::string& filename,
                         std::to_string(points.size()) + ")");
                 }
 
-                faceIndices.push_back(actual_idx);
+                faceIndices.push_back(static_cast<int>(actual_idx));
             }
 
             // Add to the appropriate OpenVDB list
@@ -162,11 +164,15 @@ int main(int argc, char *argv[])
         nanovdb::Map map;
         map.set(openvdb_mat4, openvdb_mat4.inverse());
 
+        if (nanovdb_points.size() > size_t(std::numeric_limits<int>::max()) ||
+            nanovdb_triangles.size() > size_t(std::numeric_limits<int>::max())) {
+            OPENVDB_THROW(openvdb::ValueError, "Mesh has more points or triangles than fit in an int");
+        }
         mainMeshToGrid<BuildT>(
             nanovdb_points.data().get(),
-            nanovdb_points.size(),
+            static_cast<int>(nanovdb_points.size()),
             nanovdb_triangles.data().get(),
-            nanovdb_triangles.size(),
+            static_cast<int>(nanovdb_triangles.size()),
             map,
             grid);
 

@@ -51,8 +51,8 @@ public:
     ApplyFunc(int count, int blockSize, const Fn& fn, Args... args)
         : mCount(count)
         , mBlockSize(blockSize)
-        , mArgs(args...)
         , mFunc(fn)
+        , mArgs(args...)
     {
     }
 
@@ -110,6 +110,10 @@ inline void computeSync(bool useCuda, const char* file, int line)
     if (useCuda) {
         NANOVDB_CUDA_CHECK_ERROR(cudaDeviceSynchronize(), file, line);
     }
+#else
+    (void)useCuda;
+    (void)file;
+    (void)line;
 #endif
 }
 
@@ -136,6 +140,9 @@ inline void computeForEach(bool useCuda, int numItems, int blockSize, const char
         int blockCount = ((numItems/WorkPerThread) + (blockSize - 1)) / blockSize;
         parallelForKernel<WorkPerThread, FunctorT, Args...><<<blockCount, blockSize, 0, 0>>>(numItems, op, args...);
         NANOVDB_CUDA_CHECK_ERROR(cudaGetLastError(), file, line);
+#else
+        (void)file;
+        (void)line;
 #endif
     } else {
 #if defined(NANOVDB_USE_TBB)

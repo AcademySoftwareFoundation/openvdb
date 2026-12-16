@@ -38,6 +38,15 @@ typedef unsigned char uint8_t;
 
 #endif
 
+// Removes const from a pointer to TYPE, for the non-const paths (findTileNC,
+// and the read accessor's setters and getLeaf) that write through const
+// node or tile pointers.
+#ifdef __cplusplus
+#define CNANOVDB_REMOVE_CONST(TYPE, PTR) const_cast<TYPE *>(static_cast<const TYPE *>(PTR))
+#else
+#define CNANOVDB_REMOVE_CONST(TYPE, PTR) ((TYPE *)(PTR))
+#endif
+
 
 enum cnanovdb_GridType
 {
@@ -411,7 +420,7 @@ cnanovdb_node##LEVEL##SUFFIX##_isActiveAndCache(const CNANOVDB_GLOBAL cnanovdb_n
 static inline const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX * \
 cnanovdb_tree_getNode##LEVEL##SUFFIX(const CNANOVDB_GLOBAL cnanovdb_treedata *RESTRICT tree, uint64_t i) \
 { \
-    const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *basenode = (const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *)((CNANOVDB_GLOBAL uint8_t *)(tree) + tree->mNodeOffset[LEVEL]); \
+    const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *basenode = (const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *)((const CNANOVDB_GLOBAL uint8_t *)(tree) + tree->mNodeOffset[LEVEL]); \
     return basenode + i; \
 } \
 \
@@ -444,7 +453,7 @@ cnanovdb_node##LEVEL##SUFFIX##_CoordToOffset(const cnanovdb_coord *RESTRICT ijk)
 static inline const CNANOVDB_GLOBAL cnanovdb_node##CHILDLEVEL##SUFFIX * \
 cnanovdb_node##LEVEL##SUFFIX##_getChild(const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *RESTRICT node, uint32_t n) \
 { \
-    const CNANOVDB_GLOBAL cnanovdb_node##CHILDLEVEL##SUFFIX *childnode = (const CNANOVDB_GLOBAL cnanovdb_node##CHILDLEVEL##SUFFIX *)( ((CNANOVDB_GLOBAL uint8_t *)node) + node->mTable[n].child); \
+    const CNANOVDB_GLOBAL cnanovdb_node##CHILDLEVEL##SUFFIX *childnode = (const CNANOVDB_GLOBAL cnanovdb_node##CHILDLEVEL##SUFFIX *)( ((const CNANOVDB_GLOBAL uint8_t *)node) + node->mTable[n].child); \
     return childnode; \
 } \
 \
@@ -533,7 +542,7 @@ cnanovdb_node##LEVEL##SUFFIX##_isActiveAndCache(const CNANOVDB_GLOBAL cnanovdb_n
 static inline const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX * \
 cnanovdb_tree_getNode##LEVEL##SUFFIX(const CNANOVDB_GLOBAL cnanovdb_treedata *RESTRICT tree, uint64_t i) \
 { \
-    const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *basenode = (const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *)((CNANOVDB_GLOBAL uint8_t *)(tree) + tree->mNodeOffset[LEVEL]); \
+    const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *basenode = (const CNANOVDB_GLOBAL cnanovdb_node##LEVEL##SUFFIX *)((const CNANOVDB_GLOBAL uint8_t *)(tree) + tree->mNodeOffset[LEVEL]); \
     return basenode + i; \
 } \
 \
@@ -623,7 +632,7 @@ CREATE_INTERNAL_NODE_int(CHILDLEVEL, LEVEL, LOG2DIM, (TOTAL-LOG2DIM), TOTAL, ((1
 #define CREATE_ROOTDATA(VALUETYPE, STATSTYPE, SUFFIX) \
 typedef struct \
 { \
-    DEFINE_KEY(key); \
+    DEFINE_KEY(key) \
     int64_t             child; \
     uint32_t            state; \
     VALUETYPE           value; \
@@ -663,7 +672,7 @@ cnanovdb_rootdata##SUFFIX##_getTile(const CNANOVDB_GLOBAL cnanovdb_rootdata##SUF
 static inline const CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX * \
 cnanovdb_rootdata##SUFFIX##_getChild(const CNANOVDB_GLOBAL cnanovdb_rootdata##SUFFIX *RESTRICT rootdata, const CNANOVDB_GLOBAL cnanovdb_rootdata_tile##SUFFIX *RESTRICT tile) \
 { \
-    CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX *basenode = (CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX *) (((CNANOVDB_GLOBAL uint8_t *) rootdata) + tile->child); \
+    const CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX *basenode = (const CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX *) (((const CNANOVDB_GLOBAL uint8_t *) rootdata) + tile->child); \
     return basenode; \
 } \
  \
@@ -687,8 +696,8 @@ cnanovdb_rootdata##SUFFIX##_findTile(const CNANOVDB_GLOBAL cnanovdb_rootdata##SU
 static inline CNANOVDB_GLOBAL cnanovdb_rootdata_tile##SUFFIX * \
 cnanovdb_rootdata##SUFFIX##_findTileNC(CNANOVDB_GLOBAL cnanovdb_rootdata##SUFFIX *RESTRICT rootdata, const cnanovdb_coord *RESTRICT ijk) \
 { \
-    return (CNANOVDB_GLOBAL cnanovdb_rootdata_tile##SUFFIX *) \
-            cnanovdb_rootdata##SUFFIX##_findTile(rootdata, ijk); \
+    return CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_rootdata_tile##SUFFIX, \
+            cnanovdb_rootdata##SUFFIX##_findTile(rootdata, ijk)); \
 } \
  \
 static inline VALUETYPE \
@@ -833,7 +842,7 @@ cnanovdb_readaccessor_getLeaf##SUFFIX(cnanovdb_readaccessor *RESTRICT acc, const
     int32_t dirty = cnanovdb_readaccessor_computeDirty(acc, ijk); \
  \
     if (cnanovdb_readaccessor_isCached0(acc, dirty)) \
-        return ((CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX *) acc->mNode[0])->mVoxels; \
+        return CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX, acc->mNode[0])->mVoxels; \
     else if (cnanovdb_readaccessor_isCached1(acc, dirty)) \
         cnanovdb_node1##SUFFIX##_getValueAndCache( ((const CNANOVDB_GLOBAL cnanovdb_node1##SUFFIX *) acc->mNode[1]), ijk, acc); \
     else if (cnanovdb_readaccessor_isCached2(acc, dirty)) \
@@ -841,7 +850,7 @@ cnanovdb_readaccessor_getLeaf##SUFFIX(cnanovdb_readaccessor *RESTRICT acc, const
     else \
         cnanovdb_rootdata##SUFFIX##_getValueAndCache( ((const CNANOVDB_GLOBAL cnanovdb_rootdata##SUFFIX *)acc->mNode[3]), ijk, acc); \
     if (acc->mNode[0]) \
-        return ((CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX *) acc->mNode[0])->mVoxels; \
+        return CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX, acc->mNode[0])->mVoxels; \
     return 0; \
 } \
 \
@@ -882,13 +891,13 @@ cnanovdb_readaccessor_setValue##SUFFIX(cnanovdb_readaccessor *RESTRICT acc, cons
     int32_t dirty = cnanovdb_readaccessor_computeDirty(acc, ijk); \
  \
     if (cnanovdb_readaccessor_isCached0(acc, dirty)) \
-        return cnanovdb_node0##SUFFIX##_setValue( ((CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX *) acc->mNode[0]), ijk, value); \
+        return cnanovdb_node0##SUFFIX##_setValue( CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_node0##SUFFIX, acc->mNode[0]), ijk, value); \
     if (cnanovdb_readaccessor_isCached1(acc, dirty)) \
-        return cnanovdb_node1##SUFFIX##_setValueAndCache( ((CNANOVDB_GLOBAL cnanovdb_node1##SUFFIX *) acc->mNode[1]), ijk, value, acc); \
+        return cnanovdb_node1##SUFFIX##_setValueAndCache( CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_node1##SUFFIX, acc->mNode[1]), ijk, value, acc); \
     if (cnanovdb_readaccessor_isCached2(acc, dirty)) \
-        return cnanovdb_node2##SUFFIX##_setValueAndCache( ((CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX *) acc->mNode[2]), ijk, value, acc); \
+        return cnanovdb_node2##SUFFIX##_setValueAndCache( CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_node2##SUFFIX, acc->mNode[2]), ijk, value, acc); \
  \
-    return cnanovdb_rootdata##SUFFIX##_setValueAndCache( ((CNANOVDB_GLOBAL cnanovdb_rootdata##SUFFIX *)acc->mNode[3]), ijk, value, acc); \
+    return cnanovdb_rootdata##SUFFIX##_setValueAndCache( CNANOVDB_REMOVE_CONST(CNANOVDB_GLOBAL cnanovdb_rootdata##SUFFIX, acc->mNode[3]), ijk, value, acc); \
 } \
 \
 static inline bool \

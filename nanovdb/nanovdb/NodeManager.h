@@ -263,7 +263,7 @@ NodeManagerHandle<BufferT> createNodeManager(const NanoGrid<BuildT> &grid,
     auto *data = reinterpret_cast<NodeManagerData*>(handle.data());
     NANOVDB_ASSERT(data && isAligned(data));
     NANOVDB_ASSERT(toGridType<BuildT>() == grid.gridType());
-    *data = NodeManagerData((void*)&grid);
+    *data = NodeManagerData(const_cast<NanoGrid<BuildT>*>(&grid));
 
     if (NodeManager<BuildT>::isLinear(grid)) {
         data->mLinear = uint8_t(1u);

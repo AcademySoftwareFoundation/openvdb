@@ -86,7 +86,7 @@ inline float renderImage(bool useCuda, const RenderFn renderOp, int width, int h
     computeSync(useCuda, __FILE__, __LINE__);
 
     auto t1 = ClockT::now();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / 1000.f;
+    auto duration = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()) / 1000.f;
     return duration;
 }
 
@@ -141,9 +141,9 @@ struct RayGenOp
         y = i / w;
 #endif
         const float fov = 45.f;
-        const float u = (float(x) + 0.5f) / w;
-        const float v = (float(y) + 0.5f) / h;
-        const float aspect = w / float(h);
+        const float u = (float(x) + 0.5f) / float(w);
+        const float v = (float(y) + 0.5f) / float(h);
+        const float aspect = float(w) / float(h);
         const float Px = (2.f * u - 1.f) * tanf(fov / 2 * 3.14159265358979323846f / 180.f) * aspect;
         const float Py = (2.f * v - 1.f) * tanf(fov / 2 * 3.14159265358979323846f / 180.f);
         const Vec3T origin = mWBBoxCenter + Vec3T(0, 0, mWBBoxDimZ);
@@ -156,7 +156,7 @@ struct RayGenOp
 
 struct CompositeOp
 {
-    inline __hostdev__ void operator()(float* outImage, int i, int w, int h, float value, float alpha) const
+    inline __hostdev__ void operator()(float* outImage, int i, int w, int /*h*/, float value, float alpha) const
     {
         uint32_t x, y;
         int      offset;

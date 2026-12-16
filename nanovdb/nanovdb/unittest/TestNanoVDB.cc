@@ -303,10 +303,10 @@ TEST_F(TestNanoVDB, Version)
             union {
                 nanovdb::Version version;
                 uint32_t id;
-                struct {uint16_t major, minor;};
+                struct {uint16_t major, minor;} pair;
             };
             T(uint32_t _major) : id(_major) {}
-            T(uint32_t _major, uint32_t _minor) : major(static_cast<uint16_t>(_major)), minor(static_cast<uint16_t>(_minor)) {}
+            T(uint32_t _major, uint32_t _minor) : pair{static_cast<uint16_t>(_major), static_cast<uint16_t>(_minor)} {}
             T(uint32_t _major, uint32_t _minor, uint32_t _patch) : version(_major, _minor, _patch) {}
         };
         EXPECT_EQ( sizeof(uint32_t), sizeof(T) );
@@ -7102,7 +7102,7 @@ TEST_F(TestNanoVDB, BoxStencil)
     for (auto it = bbox2.begin(); it; ++it) {
         const nanovdb::Coord p = *it;
         s.moveTo(p);
-        const nanovdb::Vec3f xyz(float(p[0]) + 0.12f, float(p[1]) + 0.34f, float(p[2]) + 0.07f);
+        const nanovdb::Vec3f xyz(static_cast<float>(p[0]) + 0.12f, static_cast<float>(p[1]) + 0.34f, static_cast<float>(p[2]) + 0.07f);
         EXPECT_NEAR(func2(xyz), s.interpolation(xyz), 5e-6f);
         const auto grad = s.gradient(xyz);
         EXPECT_NEAR( b[0], grad[0], 3e-6f);
@@ -8606,7 +8606,9 @@ TEST_F(TestNanoVDB, IndexGridBuilder2)
 
     for (auto iter = fltGrid->indexBBox().begin(); iter; ++iter) {
         EXPECT_EQ(fltTree.isActive(*iter), idxTree.isActive(*iter));
-        if (fltTree.isActive(*iter)) EXPECT_TRUE(idxTree.getValue(*iter) != 0);
+        if (fltTree.isActive(*iter)) {
+            EXPECT_TRUE(idxTree.getValue(*iter) != 0);
+        }
     }
 
     {// allocate an external buffer and manually populate it with the floatGrid values
@@ -8797,7 +8799,9 @@ TEST_F(TestNanoVDB, SparseIndexGridBuilder2)
 
         // compare the values of the functor with the original fltGrid
         for (auto it = idxGrid->indexBBox().begin(); it; ++it) {
-            if (fltTree.isActive(*it)) EXPECT_EQ(buffer[idxAcc.getValue(*it)], fltTree.getValue(*it));
+            if (fltTree.isActive(*it)) {
+                EXPECT_EQ(buffer[idxAcc.getValue(*it)], fltTree.getValue(*it));
+            }
         }
         delete [] buffer;
     }
@@ -8808,7 +8812,9 @@ TEST_F(TestNanoVDB, SparseIndexGridBuilder2)
         //mTimer.start("Sequential test of value buffer");
         // compare the values of the functor with the original fltGrid
         for (auto it = idxGrid->indexBBox().begin(); it; ++it) {
-            if (fltTree.isActive(*it)) EXPECT_EQ(values[idxAcc.getValue(*it)], fltTree.getValue(*it));
+            if (fltTree.isActive(*it)) {
+                EXPECT_EQ(values[idxAcc.getValue(*it)], fltTree.getValue(*it));
+            }
         }
         //mTimer.restart("Parallel bbox test of value buffer");
         // here is a multi-threaded version
@@ -9295,7 +9301,7 @@ TEST_F(TestNanoVDB, LongGridName)
         const int limit = nanovdb::GridData::MaxNameSize - 1, length = limit + n;
         char buffer[limit + 10 + 1] = {'\0'};
         srand (static_cast<unsigned int>(time(NULL)));
-        for (int i = 0; i < length; ++i) buffer[i] = 'a' + (rand() % 26);// a-z
+        for (int i = 0; i < length; ++i) buffer[i] = static_cast<char>('a' + (rand() % 26));// a-z
         buffer[length] = '\0';
         const std::string gridName(buffer);
         //std::cout << "Long random grid name: " << gridName << std::endl;
@@ -9683,7 +9689,7 @@ TEST_F(TestNanoVDB, ReadGridSizeOverflow)
     os.write(reinterpret_cast<const char*>(&seg.header), sizeof(nanovdb::io::FileHeader));
     for (int i = 0; i < 4; ++i) {
         nanovdb::io::FileMetaData meta;
-        std::memset(&meta, 0, sizeof(meta));
+        std::memset(static_cast<void*>(&meta), 0, sizeof(meta));
         meta.gridSize = 0x4000000000000080ull;
         meta.fileSize = 128;
         meta.nameSize = 1;
@@ -9743,7 +9749,7 @@ std::string makeSegment(uint16_t gridCount, uint64_t gridSize, uint64_t fileSize
     os.write(reinterpret_cast<const char*>(&seg.header), sizeof(nanovdb::io::FileHeader));
     for (uint16_t i = 0; i < gridCount; ++i) {
         nanovdb::io::FileMetaData meta;
-        std::memset(&meta, 0, sizeof(meta));
+        std::memset(static_cast<void*>(&meta), 0, sizeof(meta));
         meta.gridSize = gridSize;
         meta.fileSize = fileSize;
         meta.nameSize = nameSize;
@@ -9842,7 +9848,7 @@ TEST_F(TestNanoVDB, ReadMalformedFile)
     {// pre-v32.6.0 grid whose checksummed head ends at an upper-node offset past the grid
         std::string bytes = makeSegment(1, 8192, 8192, noName, 1, 8192);
         GridData grid;
-        std::memset(&grid, 0, sizeof(grid));// zero is a non-empty checksum
+        std::memset(static_cast<void*>(&grid), 0, sizeof(grid));// zero is a non-empty checksum
         grid.mVersion = Version(32, 6, 0);
         TreeData tree;
         std::memset(&tree, 0, sizeof(tree));
