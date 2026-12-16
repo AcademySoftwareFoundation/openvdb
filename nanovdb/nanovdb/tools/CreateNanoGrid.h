@@ -1457,7 +1457,7 @@ CreateNanoGrid<SrcGridT>::processLeafs()
                     encode = 1.0f/(max - min);
                     for (int j=0; j<64; ++j) {
                         uint8_t a = 0;
-                        for (int k=0; k<8; ++k) a |= quantize() << k;
+                        for (int k=0; k<8; ++k) a = static_cast<uint8_t>(a | quantize() << k);
                         *dst++ = a;
                     }
                 }
@@ -1466,8 +1466,8 @@ CreateNanoGrid<SrcGridT>::processLeafs()
                     encode = 3.0f/(max - min);
                     for (int j=0; j<128; ++j) {
                         auto a = quantize();
-                        a     |= quantize() << 2;
-                        a     |= quantize() << 4;
+                        a      = static_cast<uint8_t>(a | quantize() << 2);
+                        a      = static_cast<uint8_t>(a | quantize() << 4);
                         *dst++ = static_cast<uint8_t>(quantize() << 6 | a);
                     }
                 }

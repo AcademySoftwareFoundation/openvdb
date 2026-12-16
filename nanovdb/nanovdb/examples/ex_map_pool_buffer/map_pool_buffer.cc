@@ -80,7 +80,7 @@ public:
         buffer.mBuffer = std::make_shared<nanovdb::HostBuffer>(size);
         buffer.mState->mGridBufferMap.emplace(buffer.mId, buffer.mBuffer);
 
-        printf("Creating resources id(%d) buffer(%p)\n", (int)buffer.mId, buffer.mBuffer.get());
+        printf("Creating resources id(%d) buffer(%p)\n", (int)buffer.mId, static_cast<void*>(buffer.mBuffer.get()));
         return buffer;
     }
 
@@ -88,7 +88,7 @@ public:
     {
         if (mBuffer.use_count() == 2) {
             mState->mGridBufferMap.erase(mId);
-            printf("Destroying resources id(%d) buffer(%p)\n", (int)mId, mBuffer.get());
+            printf("Destroying resources id(%d) buffer(%p)\n", (int)mId, static_cast<void*>(mBuffer.get()));
         }
         mId = -1;
         mBuffer = nullptr;

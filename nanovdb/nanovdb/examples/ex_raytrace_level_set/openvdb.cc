@@ -22,7 +22,6 @@ using BufferT = nanovdb::HostBuffer;
 void runOpenVDB(nanovdb::GridHandle<BufferT>& handle, int numIterations, int width, int height, BufferT& imageBuffer)
 {
     using GridT = openvdb::FloatGrid;
-    using CoordT = openvdb::Coord;
     using RealT = float;
     using Vec3T = openvdb::math::Vec3<RealT>;
     using RayT = openvdb::math::Ray<RealT>;
@@ -56,7 +55,7 @@ void runOpenVDB(nanovdb::GridHandle<BufferT>& handle, int numIterations, int wid
     treeIndexBbox = h_grid->evalActiveVoxelBoundingBox();
     std::cout << "Bounds: " << treeIndexBbox << std::endl;
 
-    auto renderOp = [width, height, rayGenOp, compositeOp, treeIndexBbox, wBBoxDimZ] __hostdev__(int start, int end, float* image, const GridT* grid) {
+    auto renderOp = [width, height, rayGenOp, compositeOp, wBBoxDimZ] __hostdev__(int start, int end, float* image, const GridT* grid) {
         openvdb::tools::LevelSetRayIntersector<GridT, openvdb::tools::LinearSearchImpl<GridT, 0, RealT>, GridT::TreeType::RootNodeType::ChildNodeType::LEVEL, RayT> intersector(*grid);
         for (int i = start; i < end; ++i) {
             Vec3T rayEye;
@@ -86,7 +85,7 @@ void runOpenVDB(nanovdb::GridHandle<BufferT>& handle, int numIterations, int wid
             //std::cout << "Duration(OpenVDB-Host) = " << duration << " ms" << std::endl;
             durationAvg += duration;
         }
-        durationAvg /= numIterations;
+        durationAvg /= float(numIterations);
         std::cout << "Average Duration(OpenVDB-Host) = " << durationAvg << " ms" << std::endl;
 
         saveImage("raytrace_level_set-openvdb-host.pfm", width, height, (float*)imageBuffer.data());

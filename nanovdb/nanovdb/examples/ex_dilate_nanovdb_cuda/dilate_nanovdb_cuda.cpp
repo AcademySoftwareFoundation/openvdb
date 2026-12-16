@@ -48,7 +48,6 @@ int main(int argc, char *argv[])
         auto baseGrids = inFile.getGrids();
         inFile.close();
         auto grid = openvdb::gridPtrCast<GridT>(baseGrids->at(0));
-        openvdb::FloatGrid* ptr = grid.get(); // raw pointer
         if (!grid) OPENVDB_THROW(openvdb::ValueError, "First grid is not a FloatGrid\n");
         cpuTimer.stop();
 

@@ -56,6 +56,13 @@
 
 namespace nanovdb {
 
+// "#pragma omp simd" below is a vectorization hint. GCC's -Wall reports it as
+// an unknown pragma unless OpenMP is enabled.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
+
 namespace util {
 
 /// @brief One pass of masked conditional shuffle-down on a stream of values.
@@ -100,6 +107,10 @@ inline void shuffleDownMask(DataT* NANOVDB_RESTRICT data,
 }
 
 } // namespace util
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace tools {
 

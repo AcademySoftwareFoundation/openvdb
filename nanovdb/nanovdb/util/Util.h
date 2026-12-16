@@ -722,7 +722,7 @@ __hostdev__ inline uint32_t countOn(uint64_t v)
     //NANO_WARNING("Using software implementation for util::countOn")
     v = v - ((v >> 1) & uint64_t(0x5555555555555555));
     v = (v & uint64_t(0x3333333333333333)) + ((v >> 2) & uint64_t(0x3333333333333333));
-    return (((v + (v >> 4)) & uint64_t(0xF0F0F0F0F0F0F0F)) * uint64_t(0x101010101010101)) >> 56;
+    return static_cast<uint32_t>((((v + (v >> 4)) & uint64_t(0xF0F0F0F0F0F0F0F)) * uint64_t(0x101010101010101)) >> 56);
 #endif
 }// util::countOn(uint64_t)
 

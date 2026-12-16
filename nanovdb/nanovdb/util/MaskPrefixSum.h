@@ -25,6 +25,13 @@
 
 #include <nanovdb/NanoVDB.h>
 
+// "#pragma omp simd" below is a vectorization hint. GCC's -Wall reports it as
+// an unknown pragma unless OpenMP is enabled.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
+
 namespace nanovdb {
 
 namespace util {
@@ -220,5 +227,9 @@ inline void buildMaskPrefixSums(
 } // namespace util
 
 } // namespace nanovdb
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #endif // NANOVDB_UTIL_MASKPREFIXSUM_H_HAS_BEEN_INCLUDED

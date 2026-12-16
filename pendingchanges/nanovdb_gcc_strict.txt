@@ -1,0 +1,12 @@
+NanoVDB:
+
+  Fixes:
+  - math::HDDA and math::DDA no longer leave the per-axis time delta (mDelta) uninitialized when the ray does not move along that axis.
+
+  Build:
+  - NanoVDB, its unit tests, tools, examples and Python module now build with OPENVDB_CXX_STRICT=ON under GCC, and the linux-nanovdb CI job builds with it for every compiler in its matrix.
+
+OpenVDB:
+
+  Build:
+  - math::DDA, math::Ray::intersects and the scalar-by-Vec3 operator/ convert integer coordinates explicitly, so they build with -Wconversion when instantiated with float. Results are unchanged.
