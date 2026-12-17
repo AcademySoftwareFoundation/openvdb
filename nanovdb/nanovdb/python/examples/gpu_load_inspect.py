@@ -90,7 +90,7 @@ def main():
     # The device grid is the input to nanovdb.tools.cuda.* ops. Validate
     # it entirely on the device.
     print(f"  tools.cuda.isValid(deviceGrid) = "
-          f"{nanovdb.tools.cuda.isValid(deviceGrid)}")
+          f"{nanovdb.tools.cuda.isValid(deviceGrid, nanovdb.CheckMode.Default)}")
 
     # A host tool rejects the device grid instead of reading GPU memory on the CPU.
     bbox = host_grid.indexBBox()

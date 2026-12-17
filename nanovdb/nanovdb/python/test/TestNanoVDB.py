@@ -527,8 +527,10 @@ class TestRepr(unittest.TestCase):
     def test_device_grid_is_not_read_on_the_host(self):
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20.0)
         handle.deviceUpload()
-        self.assertEqual(repr(handle.deviceGrid(0)), "<nanovdb.FloatGrid in device memory>")
-        self.assertTrue(repr(handle).startswith("<nanovdb.DeviceGridHandle: 1 grid (float)"))
+        self.assertEqual(repr(handle.deviceGrid(0)),
+                         "<nanovdb.FloatDeviceGrid: device 0, %d bytes>" % handle.gridSize(0))
+        self.assertEqual(repr(handle), "<nanovdb.DeviceGridHandle: 1 grid (float), %d bytes>" % handle.size())
+
 
 
 class TestGridHandle(unittest.TestCase):
@@ -1774,7 +1776,7 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertEqual(grid.gridSize(), handle.gridSize(0))
         self.assertEqual(grid.device(), 0)
         self.assertNotEqual(grid.data(), 0)
-        self.assertIn("FloatDeviceGrid(device=0", repr(grid))
+        self.assertEqual(repr(grid), "<nanovdb.FloatDeviceGrid: device 0, %d bytes>" % handle.gridSize(0))
         # Nothing that would read device memory on the host is bound.
         for name in ("tree", "getAccessor", "activeVoxelCount", "leafValues", "gridName"):
             self.assertFalse(hasattr(grid, name), name)
@@ -1816,7 +1818,7 @@ class TestDeviceGridHandle(unittest.TestCase):
                 other.deviceUpload()
                 self.assertNotEqual(other.deviceData(), grid.data())
                 self.assertEqual(nanovdb.tools.cuda.evalChecksum(grid, nanovdb.CheckMode.Full), checksum)
-                self.assertTrue(nanovdb.tools.cuda.isValid(grid))
+                self.assertTrue(nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Default))
 
     def test_dlpack_requests_it_cannot_meet(self):
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -2044,6 +2046,12 @@ class TestDeviceGridChecks(unittest.TestCase):
         handle.deviceDownload()
         self.assertEqual(handle.grid().checksum().mode(), nanovdb.CheckMode.Full)
         self.assertTrue(nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Full))
+        # Without a mode, as in C++, the checksum keeps the mode it has.
+        nanovdb.tools.cuda.updateChecksum(grid)
+        handle.deviceDownload()
+        self.assertEqual(handle.grid().checksum().mode(), nanovdb.CheckMode.Full)
+        # isValid takes a mode, as in C++.
+        self.assertRaises(TypeError, nanovdb.tools.cuda.isValid, grid)
 
     def test_update_grid_stats(self):
         host = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -2250,6 +2258,40 @@ class TestDeviceGridOps(unittest.TestCase):
         # World positions must be Vec3f or Vec3d.
         self.assertRaises(ValueError, nanovdb.tools.cuda.addBlindData, handle.deviceGrid(), data,
                           nanovdb.GridBlindDataClass.AttributeArray, nanovdb.GridBlindDataSemantic.PointPosition)
+
+    def test_connected_components(self):
+        np = self.np
+        # Two 3^3 cubes a voxel apart, and a lone voxel touching the second at an edge only.
+        coords = self._cube(3) + self._cube(3, origin=4) + [[7, 7, 3]]
+        handle = self._voxels(coords)
+        labels, count = nanovdb.tools.cuda.connectedComponents(handle.deviceGrid())
+        self.assertEqual(count, 3)
+        self.assertIsInstance(labels, nanovdb.DeviceArray)
+        self.assertEqual(labels.dtype, "<u4")
+        handle.deviceDownload()
+        grid = handle.grid()
+        self.assertEqual(labels.shape, (grid.valueCount(),))
+        self.assertEqual(repr(labels), "<nanovdb.DeviceArray: shape (%d,), dtype '<u4', device 0>" % grid.valueCount())
+        host = np.asarray(self.torch.from_dlpack(labels).cpu())
+        acc = grid.getAccessor()
+        label = lambda ijk: int(host[acc.getValue(ijk)])
+        self.assertEqual(int(host[0]), 0xFFFFFFFF)
+        self.assertEqual({label(ijk) for ijk in self._cube(3)}, {label((0, 0, 0))})
+        self.assertEqual({label(ijk) for ijk in self._cube(3, origin=4)}, {label((4, 4, 4))})
+        self.assertEqual(len({label((0, 0, 0)), label((4, 4, 4)), label((7, 7, 3))}), 3)
+        self.assertEqual(sorted(set(host.tolist()) - {0xFFFFFFFF}), [0, 1, 2])
+
+    def test_connected_components_rejects_tiles_and_stats(self):
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20).grid()
+        withStats = _deviceHandle(nanovdb.tools.createNanoGridOnIndex(sphere, includeStats=True, includeTiles=False))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.connectedComponents, withStats.deviceGrid())
+        bbox = nanovdb.math.CoordBBox(nanovdb.math.Coord(125), nanovdb.math.Coord(145))
+        cube = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "cube", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox).grid()
+        withTiles = _deviceHandle(nanovdb.tools.createNanoGridOnIndex(cube, includeStats=False, includeTiles=False))
+        self.assertRaises(ValueError, nanovdb.tools.cuda.connectedComponents, withTiles.deviceGrid())
+        noStats = _deviceHandle(nanovdb.tools.createNanoGridOnIndex(sphere, includeStats=False, includeTiles=False))
+        labels, count = nanovdb.tools.cuda.connectedComponents(noStats.deviceGrid())
+        self.assertGreaterEqual(count, 1)
 
 
 @unittest.skipIf(

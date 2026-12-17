@@ -61,7 +61,7 @@ def main():
     print(f"  grid(0) before download = {handle.grid(0)} (device-built)")
 
     # Validate entirely on the device, then download for host-side metadata.
-    print(f"  tools.cuda.isValid(deviceGrid) = {nanovdb.tools.cuda.isValid(deviceGrid)}")
+    print(f"  tools.cuda.isValid(deviceGrid) = {nanovdb.tools.cuda.isValid(deviceGrid, nanovdb.CheckMode.Default)}")
     handle.deviceDownload()
     host_grid = handle.grid(0)
     active = host_grid.activeVoxelCount()
@@ -77,7 +77,7 @@ def main():
     point_handle = nanovdb.tools.cuda.pointsToGrid(world_points, 0.5, 0)
     print(f"pointsToGrid -> {point_handle.gridType(0)} handle "
           f"(positions stored as blind data)")
-    assert nanovdb.tools.cuda.isValid(point_handle.deviceGrid(0))
+    assert nanovdb.tools.cuda.isValid(point_handle.deviceGrid(0), nanovdb.CheckMode.Default)
     point_handle.deviceDownload()
     point_active = point_handle.grid(0).activeVoxelCount()
     print(f"  point grid activeVoxelCount={point_active} (isValid on device)")

@@ -92,7 +92,7 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, toStream(stream, grid.device, "isValid"));
         },
-        "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "verbose"_a = false, "stream"_a = 0,
+        "grid"_a, "mode"_a, "verbose"_a = false, "stream"_a = 0,
         "Device counterpart of nanovdb.tools.isValid: True iff the device grid passes "
         "the structural checks of mode and its stored checksum matches a fresh one. "
         "A Partial checksum, the default for every builder and tool, covers the "
@@ -128,10 +128,23 @@ void defineDeviceGridChecks(nb::module_& m)
             nanovdb::tools::cuda::updateChecksum(gridData(grid), mode, s);
             finish(s, "updateChecksum");
         },
-        "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = 0,
+        "grid"_a, "mode"_a, "stream"_a = 0,
         "Device counterpart of nanovdb.updateChecksum: recompute and store the device "
         "grid's checksum for mode, in place. Returns once done; call deviceDownload() "
         "to refresh the handle's host side.");
+    m.def(
+        "updateChecksum",
+        [](const DeviceGridBase& grid, uintptr_t stream) {
+            DeviceGridScope scope(grid, "updateChecksum");
+            nb::gil_scoped_release release;
+            const cudaStream_t s = toStream(stream, grid.device, "updateChecksum");
+            nanovdb::tools::cuda::updateChecksum(gridData(grid), s);
+            finish(s, "updateChecksum");
+        },
+        "grid"_a, "stream"_a = 0,
+        "Recompute and store the device grid's checksum in the CheckMode of its "
+        "current checksum, in place. Returns once done; call deviceDownload() to "
+        "refresh the handle's host side.");
     m.def(
         "setGridClass",
         [](const DeviceGridBase& grid, nanovdb::GridClass gridClass, uintptr_t stream) {

@@ -14,6 +14,7 @@
 #include "PyTyped.h"
 
 #include <string>
+#include <type_traits> // for std::conditional_t
 #include <utility>
 #include <vector>
 
@@ -48,12 +49,16 @@ struct PyGridOp
     static nb::object unknown(HandleT&, uint32_t) { return nb::none(); }
 };
 
-// Typed as Grid | None: the class returned is the typed subclass (FloatGrid,
-// ...) chosen by gridType(n), and every one derives from Grid.
+// Typed as Grid | None, or DeviceGridBase | None on the device: the class
+// returned is the typed subclass (FloatGrid, FloatDeviceGrid, ...) chosen by
+// gridType(n), and every one derives from that base.
+template<bool OnDevice>
+using PyGridResult = std::optional<const std::conditional_t<OnDevice, DeviceGridBase, nanovdb::GridData>*>;
+
 template<typename HandleT, bool OnDevice = false>
-inline Typed<std::optional<const nanovdb::GridData*>> pyGrid(HandleT& handle, uint32_t n)
+inline Typed<PyGridResult<OnDevice>> pyGrid(HandleT& handle, uint32_t n)
 {
-    using R = std::optional<const nanovdb::GridData*>;
+    using R = PyGridResult<OnDevice>;
     if (n >= handle.gridCount()) return asTyped<R>(nb::none());
     return asTyped<R>(callPyBuildT<PyGridOp<HandleT, OnDevice>>(handle.gridType(n), handle, n));
 }

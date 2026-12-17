@@ -64,7 +64,7 @@ def main():
     handle, udf = nanovdb.tools.cuda.meshToGrid(
         vertices, triangles, voxel_size, 3.0, "box_udf")
     index_grid = handle.deviceGrid(0)
-    assert nanovdb.tools.cuda.isValid(index_grid)
+    assert nanovdb.tools.cuda.isValid(index_grid, nanovdb.CheckMode.Default)
 
     handle.deviceDownload()
     # A zero-copy CuPy view of the UDF, one float32 per value index.

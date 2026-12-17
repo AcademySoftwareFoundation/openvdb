@@ -4,15 +4,18 @@
 
 #include "PyDeviceGridOps.h"
 #include "PyCudaUtil.h"
+#include "PyDeviceArray.h"
 #include "PyDeviceGridHandle.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include <nanovdb/tools/cuda/AddBlindData.cuh>
 #include <nanovdb/tools/cuda/CoarsenGrid.cuh>
+#include <nanovdb/tools/cuda/ConnectedComponents.cuh>
 #include <nanovdb/tools/cuda/DilateGrid.cuh>
 #include <nanovdb/tools/cuda/IndexToGrid.cuh>
 #include <nanovdb/tools/cuda/MergeGrids.cuh>
@@ -143,6 +146,37 @@ void defineTopologyOps(nb::module_& m)
         (std::string("Merge the topologies of a list of OnIndex device grids: a voxel of the "
                      "result is active if it is active in any of them. The result takes "
                      "its metadata from the first grid.") + streamDoc).c_str());
+    m.def(
+        "connectedComponents",
+        [](const OnIndexDeviceGrid& grid, uintptr_t stream) -> std::pair<DeviceArray, uint32_t> {
+            using CC = nanovdb::tools::cuda::ConnectedComponents<nanovdb::ValueOnIndex>;
+            DeviceGridScope        scope(grid, "connectedComponents");
+            nb::gil_scoped_release release;
+            const cudaStream_t     s = toStream(stream, grid.device, "connectedComponents");
+            // C++ rejects active tiles with a runtime_error and checks the value
+            // layout in debug builds only: check both here, as ValueError.
+            using Header = DeviceGridHeader<nanovdb::ValueOnIndex>;
+            const auto tree = Header::treeData(grid.grid(), s, "connectedComponents");
+            if (tree.mTileCount[0] || tree.mTileCount[1] || tree.mTileCount[2])
+                fail("connectedComponents", "the grid has active tiles; only active voxels can be labeled");
+            const uint64_t values = Header::valueCount(grid.grid(), s, "connectedComponents");
+            if (values != tree.mVoxelCount + 1) {
+                fail("connectedComponents", "the grid must index exactly its active voxels, with no stats "
+                                            "(as the tools.cuda builders make it)");
+            }
+            CC   labeler(grid.grid(), s);
+            auto [labels, count] = labeler.getVoxelLabelsAndCount(); // synchronizes the stream
+            return {DeviceArray::owning<uint32_t>(std::move(labels), {size_t(values)}, grid.device), count};
+        },
+        "grid"_a, "stream"_a = 0,
+        "Label the connected components of the active voxels of an OnIndex device "
+        "grid: two active voxels share a label iff a path of face-adjacent active "
+        "voxels joins them. Returns (labels, count): labels is a uint32 DeviceArray "
+        "indexed like the grid's values (valueCount() entries), holding each active "
+        "voxel's component id in [0, count) and 0xFFFFFFFF everywhere else, "
+        "including entry 0 (the background). Raises ValueError for a grid with "
+        "active tiles or stats. stream is a CUDA stream handle as an int (0 for the "
+        "default stream); the labels are ready when the call returns.");
 }
 
 template<typename BuildT, typename BlindDataT>

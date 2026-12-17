@@ -6,6 +6,7 @@
 #include "PyDeviceArray.h"
 #include "../PyDeviceGrid.h"
 #include "../PyGridHandle.h"
+#include "../PyTyped.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
@@ -43,9 +44,10 @@ void defineDeviceGrids(nb::module_& m)
         .def("gridSize", [](const DeviceGridBase& g) { return g.size; },
              "Byte size of the grid (without padding).")
         .def("__repr__", [](nb::handle self) {
+            // <nanovdb.FloatDeviceGrid: device 0, 2773856 bytes>, from what the
+            // handle knows: the grid's own memory is never read on the host.
             const auto& g = nb::cast<const DeviceGridBase&>(self);
-            return nb::str("{}(device={}, gridSize={}, data={})")
-                .format(self.type().attr("__name__"), g.device, g.size, nb::int_(reinterpret_cast<uintptr_t>(g.data)));
+            return nb::str("<{}: device {}, {} bytes>").format(nb::inst_name(self), g.device, g.size);
         });
 
 #define NANOVDB_PY_DEVICE_GRID(T, Suffix) \
@@ -183,9 +185,10 @@ void defineDeviceGridHandle(nb::module_& m)
              "copy yet. The returned grid keeps this handle alive.")
         .def(
             "deviceData",
-            [](const HandleT& handle) -> nb::object {
+            [](const HandleT& handle) -> std::optional<uintptr_t> {
                 const void* data = handle.deviceData();
-                return data ? nb::int_(reinterpret_cast<uintptr_t>(data)) : nb::none();
+                if (!data) return std::nullopt;
+                return reinterpret_cast<uintptr_t>(data);
             },
             "Device address of the device side, as an int, or None before it "
             "exists. The device side is bufferSize() bytes holding gridCount() "
@@ -204,15 +207,15 @@ void defineDeviceGridHandle(nb::module_& m)
             "Raises RuntimeError if the handle has no device copy.")
         .def(
             "__dlpack__",
-            [](nb::handle self, nb::args, nb::kwargs kwargs) {
+            [](nb::handle self, nb::args, nb::kwargs kwargs) -> Typed<nb::capsule> {
                 auto& handle = nb::cast<HandleT&>(self);
                 void* data = exportedData(handle, "__dlpack__");
                 // The export shares the device storage, so it outlives reset() and
                 // read(); it also keeps the handle, which keeps viewed arrays alive.
                 auto* storage = new std::shared_ptr<DeviceStorage>(handle.deviceStorage());
                 nb::capsule shared(storage, [](void* p) noexcept { delete static_cast<std::shared_ptr<DeviceStorage>*>(p); });
-                return dlpackCapsule(nb::make_tuple(shared, self), data, {size_t(handle.bufferSize())},
-                                     nb::dtype<uint8_t>(), handle.deviceId(), kwargs, "DeviceGridHandle.__dlpack__");
+                return asTyped<nb::capsule>(dlpackCapsule(nb::make_tuple(shared, self), data, {size_t(handle.bufferSize())},
+                                     nb::dtype<uint8_t>(), handle.deviceId(), kwargs, "DeviceGridHandle.__dlpack__"));
             },
             "DLPack export of the device side as a 1-D uint8 array, e.g. for "
             "torch.from_dlpack(handle). The data is ready on any stream: "

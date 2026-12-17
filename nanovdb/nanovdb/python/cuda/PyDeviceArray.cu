@@ -3,6 +3,7 @@
 #ifdef NANOVDB_USE_CUDA
 
 #include "PyDeviceArray.h"
+#include "../PyTyped.h"
 
 #include <nanobind/stl/string.h>
 
@@ -76,16 +77,20 @@ void defineDeviceArray(nb::module_& m)
                      "CUDA array interface (version 3), e.g. for cupy.asarray(array).")
         .def(
             "__dlpack__",
-            [](nb::handle self, nb::args, nb::kwargs kwargs) {
+            [](nb::handle self, nb::args, nb::kwargs kwargs) -> Typed<nb::capsule> {
                 const auto& a = nb::cast<const DeviceArray&>(self);
-                return dlpackCapsule(self, a.data(), a.shape(), a.dtype(), a.device(), kwargs, "DeviceArray.__dlpack__");
+                return asTyped<nb::capsule>(
+                    dlpackCapsule(self, a.data(), a.shape(), a.dtype(), a.device(), kwargs, "DeviceArray.__dlpack__"));
             },
             "DLPack export, e.g. for torch.from_dlpack(array). The data is ready on "
             "any stream. Raises BufferError for copy=True or another dl_device.")
         .def("__dlpack_device__", [](const DeviceArray& a) { return nb::make_tuple(kDLCUDA, a.device()); },
              "DLPack device (kDLCUDA, device id).")
-        .def("__repr__", [](const DeviceArray& a) {
-            return nb::str("DeviceArray(shape={}, dtype='{}', device={})").format(toTuple(a.shape()), a.typestr(), a.device());
+        .def("__repr__", [](nb::handle self) {
+            // <nanovdb.DeviceArray: shape (512, 3), dtype '<f4', device 0>
+            const auto& a = nb::cast<const DeviceArray&>(self);
+            return nb::str("<{}: shape {}, dtype '{}', device {}{}>")
+                .format(nb::inst_name(self), toTuple(a.shape()), a.typestr(), a.device(), a.readOnly() ? ", read-only" : "");
         });
 }
 

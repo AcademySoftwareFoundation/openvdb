@@ -129,6 +129,10 @@ struct DeviceGridHeader
         return readDevice<uint64_t>(nanovdb::util::PtrAdd(grid, GridT::memUsage() + offsetof(TreeDataT, mVoxelCount)),
                                     stream, caller);
     }
+    static TreeDataT treeData(const GridT* grid, cudaStream_t stream, const std::string& caller)
+    {
+        return readDevice<TreeDataT>(nanovdb::util::PtrAdd(grid, GridT::memUsage()), stream, caller);
+    }
     static uint32_t leafCount(const GridT* grid, cudaStream_t stream, const std::string& caller)
     {
         return readDevice<uint32_t>(nanovdb::util::PtrAdd(grid, GridT::memUsage() + offsetof(TreeDataT, mNodeCount)),
