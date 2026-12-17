@@ -10,13 +10,22 @@
 // object. T only has to have a type caster name: a bound class, an
 // nb::ndarray<...>, std::optional<T> (T | None), std::variant<Ts...>
 // (Ts | ...), std::tuple<Ts...>, or NumpyArray below.
+//
+// nanobind instantiates the std::optional or std::variant to name it, and
+// libc++ and MSVC reject one over a type that cannot be destroyed. NanoVDB
+// grids and nodes delete their destructors, so name them through a pointer,
+// std::optional<const LeafT*>, which renders the same Python class name.
+// Typed and TypedHandle check this, so libstdc++ builds catch it too.
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 
+#include <optional>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace pynanovdb {
 
@@ -24,11 +33,33 @@ namespace pynanovdb {
 // chosen at run time (blind data, point attributes).
 struct NumpyArray {};
 
-template<typename T> using Typed = nanobind::typed<nanobind::object, T>;
+namespace detail {
+
+// Matches std::optional<T> and std::variant<Ts...> by name only, so the check
+// itself never instantiates them.
+template<typename T> struct Annotation { using type = T; };
+template<typename T> struct Annotation<std::optional<T>>
+{
+    static_assert(std::is_destructible_v<T>,
+                  "Typed<std::optional<T>>: T cannot be destroyed; name it as const T*");
+    using type = std::optional<T>;
+};
+template<typename... Ts> struct Annotation<std::variant<Ts...>>
+{
+    static_assert((std::is_destructible_v<Ts> && ...),
+                  "Typed<std::variant<Ts...>>: a T cannot be destroyed; name it as const T*");
+    using type = std::variant<Ts...>;
+};
+
+} // namespace detail
+
+template<typename T>
+using Typed = nanobind::typed<nanobind::object, typename detail::Annotation<T>::type>;
 
 // A parameter that accepts any object at the call boundary (the binding
 // checks and casts it itself) but is documented as T.
-template<typename T> using TypedHandle = nanobind::typed<nanobind::handle, T>;
+template<typename T>
+using TypedHandle = nanobind::typed<nanobind::handle, typename detail::Annotation<T>::type>;
 
 template<typename T> Typed<T> asTyped(nanobind::object o)
 {

@@ -47,9 +47,9 @@ struct PyGridOp
 // Typed as Grid | None: the class returned is the typed subclass (FloatGrid,
 // ...) chosen by gridType(n), and every one derives from Grid.
 template<typename HandleT, bool OnDevice = false>
-inline Typed<std::optional<nanovdb::GridData>> pyGrid(HandleT& handle, uint32_t n)
+inline Typed<std::optional<const nanovdb::GridData*>> pyGrid(HandleT& handle, uint32_t n)
 {
-    using R = std::optional<nanovdb::GridData>;
+    using R = std::optional<const nanovdb::GridData*>;
     if (n >= handle.gridCount()) return asTyped<R>(nb::none());
     return asTyped<R>(callPyBuildT<PyGridOp<HandleT, OnDevice>>(handle.gridType(n), handle, n));
 }

@@ -190,8 +190,8 @@ void defineInternalNodeBase(nb::class_<InternalT>& cls)
             "True iff linear offset n (0..SIZE-1) holds a child node "
             "rather than a tile value; same bit childMask().isOn(n) reads.")
        .def("getChild",
-            [](nb::handle py_self, uint32_t n) -> Typed<std::optional<typename InternalT::ChildNodeType>> {
-                using R = std::optional<typename InternalT::ChildNodeType>;
+            [](nb::handle py_self, uint32_t n) -> Typed<std::optional<const typename InternalT::ChildNodeType*>> {
+                using R = std::optional<const typename InternalT::ChildNodeType*>;
                 const auto& node = nb::cast<const InternalT&>(py_self);
                 if (n >= InternalT::SIZE) {
                     throw nb::index_error(

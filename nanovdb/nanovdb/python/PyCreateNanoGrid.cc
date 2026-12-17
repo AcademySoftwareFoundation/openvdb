@@ -80,7 +80,7 @@ constexpr const char* kSampleableSourceGrids =
 // Signature annotations for the source grids the converters accept: the
 // NanoGrid and the nanovdb.tools.build grid of each source BuildT.
 template<typename... Ts>
-using SourceGridOf = std::variant<NanoGrid<Ts>..., tools::build::Grid<Ts>...>;
+using SourceGridOf = std::variant<const NanoGrid<Ts>*..., const tools::build::Grid<Ts>*...>;
 using FloatSourceGrid      = SourceGridOf<float>;
 using HalfSourceGrid       = SourceGridOf<float, double>;
 using SampleableSourceGrid = SourceGridOf<float, double, int32_t, Vec3f>;
