@@ -42,6 +42,7 @@ template<> inline const char* typestrOf<int32_t>() { return "<i4"; }
 template<> inline const char* typestrOf<uint32_t>() { return "<u4"; }
 template<> inline const char* typestrOf<uint64_t>() { return "<u8"; }
 template<> inline const char* typestrOf<uint8_t>() { return "|u1"; }
+template<> inline const char* typestrOf<bool>() { return "|b1"; }
 
 /// @brief A C-contiguous array in device memory that a tools.cuda function
 ///        returns, e.g. meshToGrid's distances. Python sees it through

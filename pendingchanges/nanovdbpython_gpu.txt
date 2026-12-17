@@ -13,6 +13,10 @@ NanoVDB:
     activeVoxelCoords. Each runs on the device of its grid or input arrays,
     takes an optional stream, and returns once its work is done; CUDA errors in
     the bindings raise.
+  - nanovdb.math.zeroCrossing and isoCrossing, with device counterparts in
+    nanovdb.tools.cuda, run nanovdb::math::zeroCrossing and isoCrossing for
+    an (N, 3) array of index-space rays and return (hit, ijk, v, t) as arrays:
+    the HDDA surface search a ray tracer needs, without a Python call per ray.
   - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through
     __cuda_array_interface__ and __dlpack__, and deviceData() gives its device
     address. Device grids expose data(), their device address, for raw kernels.

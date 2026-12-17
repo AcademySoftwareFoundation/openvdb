@@ -2650,6 +2650,81 @@ class TestSampleFromPoints(unittest.TestCase):
             pass
 
 
+class TestRayCrossing(unittest.TestCase):
+    """math.zeroCrossing / isoCrossing: nanovdb::math::zeroCrossing over arrays of index-space rays."""
+
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy not found")
+        self.np = np
+        self.grid = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, radius=100.0).grid()
+        # Toward the sphere along -z, away from it, and past it.
+        self.origins = np.array([[0, 0, 200], [0, 0, 200], [300, 300, 300]], dtype=np.float32)
+        self.directions = np.array([[0, 0, -1], [0, 0, 1], [0, 0, -1]], dtype=np.float32)
+
+    def test_zero_crossing(self):
+        hit, ijk, value, t = nanovdb.math.zeroCrossing(self.grid, self.origins, self.directions)
+        self.assertEqual(hit.tolist(), [True, False, False])
+        self.assertEqual(ijk[0].tolist(), [0, 0, 99])  # the first voxel inside the surface
+        self.assertLess(value[0], 0.0)
+        self.assertAlmostEqual(float(t[0]), 100.0, places=2)
+        self.assertEqual((ijk[1:].tolist(), value[1:].tolist(), t[1:].tolist()), ([[0, 0, 0]] * 2, [0.0] * 2, [0.0] * 2))
+        # The direction need not be unit length; t scales with it.
+        t2 = nanovdb.math.zeroCrossing(self.grid, self.origins, 2 * self.directions)[3]
+        self.assertAlmostEqual(float(t2[0]), 50.0, places=2)
+
+    def test_iso_crossing(self):
+        self.assertAlmostEqual(float(nanovdb.math.isoCrossing(self.grid, self.origins, self.directions)[3][0]), 100.0, places=2)
+        hit, ijk, value, t = nanovdb.math.isoCrossing(self.grid, self.origins, self.directions, iso=1.0)
+        self.assertTrue(hit[0])
+        self.assertAlmostEqual(float(t[0]), 99.0, places=2)
+        self.assertLess(value[0], 1.0)
+
+    def test_double_grid_and_float64_rays(self):
+        grid = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Double, radius=100.0).grid()
+        hit, ijk, value, t = nanovdb.math.zeroCrossing(grid, self.origins.astype(self.np.float64), self.directions)
+        self.assertEqual(value.dtype, self.np.float64)
+        self.assertEqual(t.dtype, self.np.float32)
+        self.assertTrue(hit[0])
+
+    def test_rejects_bad_arguments(self):
+        np = self.np
+        self.assertRaises(ValueError, nanovdb.math.zeroCrossing, self.grid, self.origins, self.directions[:2])
+        self.assertRaises(TypeError, nanovdb.math.zeroCrossing, self.grid, self.origins[:, :2], self.directions[:, :2])
+        index = nanovdb.tools.createNanoGridOnIndex(self.grid).grid()
+        self.assertRaises(TypeError, nanovdb.math.zeroCrossing, index, self.origins, self.directions)
+        empty = np.zeros((0, 3), dtype=np.float32)
+        self.assertEqual([a.shape[0] for a in nanovdb.math.zeroCrossing(self.grid, empty, empty)], [0] * 4)
+
+    @unittest.skipIf(not nanovdb.isCudaAvailable() or not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available")
+    def test_device_matches_host(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not found")
+        np = self.np
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, radius=100.0)
+        handle.deviceUpload()
+        grid = handle.deviceGrid()
+        rng = np.random.default_rng(1)
+        origins = np.tile(np.array([0, 0, 250], dtype=np.float32), (1000, 1))
+        directions = np.column_stack([rng.uniform(-0.5, 0.5, (1000, 2)), -np.ones(1000)]).astype(np.float32)
+        cuda = torch.device("cuda", 0)
+        for name, args in (("zeroCrossing", ()), ("isoCrossing", (2.0,))):
+            host = getattr(nanovdb.math, name)(handle.grid(), origins, directions, *args)
+            device = getattr(nanovdb.tools.cuda, name)(
+                grid, torch.from_numpy(origins).to(cuda), torch.from_numpy(directions).to(cuda), *args)
+            self.assertIsInstance(device[0], nanovdb.DeviceArray)
+            self.assertEqual(device[0].dtype, "|b1")
+            for h, d in zip(host, device):
+                np.testing.assert_array_equal(h, torch.from_dlpack(d).cpu().numpy(), name)
+            self.assertGreater(int(host[0].sum()), 0)
+        self.assertRaises(TypeError, nanovdb.tools.cuda.zeroCrossing, handle.grid(), origins, directions)
+        self.assertRaises(TypeError, nanovdb.math.zeroCrossing, grid, origins, directions)
+
+
 class TestSampler(unittest.TestCase):
     def test_float_sampler(self):
         radius = 100.0

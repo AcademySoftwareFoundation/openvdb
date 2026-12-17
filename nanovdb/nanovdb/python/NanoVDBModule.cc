@@ -20,6 +20,7 @@
 #include "PyHalf.h"
 #include "PyIO.h"
 #include "PyMath.h"
+#include "PyRayCrossing.h"
 #include "PyTools.h"
 #include "PyTree.h"
 #include "PyVoxelBlockManager.h"
@@ -1289,6 +1290,9 @@ NB_MODULE(nanovdb, m)
           "grid"_a, "channelID"_a = 0u, nb::keep_alive<0, 1>(), createChannelAccessorDoc);
 
     defineHostGridHandle(m);
+
+    // After the grid classes, whose names their signatures use.
+    defineRayCrossing(mathModule);
 
 #ifdef NANOVDB_USE_CUDA
     defineDeviceGridHandle(m);

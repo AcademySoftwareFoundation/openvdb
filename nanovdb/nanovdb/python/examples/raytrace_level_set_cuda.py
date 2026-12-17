@@ -2,15 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ray-trace a level set on the GPU with a custom CUDA kernel.
 
-GPU counterpart to ``raytrace_level_set.py`` and a Python port of the
-device path of ``ex_raytrace_level_set``. The host port loops over
-pixels in Python and had to approximate the C++ HDDA surface search with
-sphere tracing (``math::Ray`` / ``zeroCrossing`` are not bound in
-Python). Inside a ``cupy.RawKernel`` we have the FULL C++ NanoVDB API,
-so this version is the faithful original: one CUDA thread per pixel,
-``nanovdb::math::Ray`` clipped to the grid, ``nanovdb::math::zeroCrossing``
-(HDDA) for the exact surface hit, and a central-difference gradient for
-Lambert shading. The whole image renders in one launch.
+GPU counterpart to ``raytrace_level_set.py``. For the hits alone,
+``nanovdb.tools.cuda.zeroCrossing(grid, origins, directions)`` runs
+``nanovdb::math::zeroCrossing`` for every ray and returns the results as
+DeviceArrays. This example instead writes the whole render as one
+``cupy.RawKernel`` against the NanoVDB headers, so it can shade in the
+same pass: one CUDA thread per pixel, ``nanovdb::math::Ray`` clipped to
+the grid, ``nanovdb::math::zeroCrossing`` (HDDA) for the surface hit, and
+a central-difference gradient for Lambert shading.
 
 The kernel compiles against the NanoVDB headers from
 ``nanovdb.get_include()``, or ``$NANOVDB_INCLUDE`` in a source tree, and

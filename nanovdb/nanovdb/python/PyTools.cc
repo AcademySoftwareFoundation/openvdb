@@ -14,6 +14,7 @@
 #ifdef NANOVDB_USE_CUDA
 #include "cuda/PyPointsToGrid.h"
 #include "cuda/PySampleFromVoxels.h"
+#include "cuda/PyRayCrossing.h"
 #include "cuda/PySignedFloodFill.h"
 #include "cuda/PyDeviceGridChecks.h"
 #include "cuda/PyInjectData.h"
@@ -66,6 +67,7 @@ void defineToolsModule(nb::module_& m)
 
     defineSampleFromVoxels<float>(cudaModule, "sampleFromVoxels");
     defineSampleFromVoxels<double>(cudaModule, "sampleFromVoxels");
+    defineDeviceRayCrossing(cudaModule);
 
     defineDeviceGridChecks(cudaModule);
     defineInjectData(cudaModule);

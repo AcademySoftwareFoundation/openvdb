@@ -26,6 +26,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     PyMath.cc
     PyNanoToOpenVDB.cc
     PyPrimitives.cc
+    PyRayCrossing.cc
     PySampleFromVoxels.cc
     PyTools.cc
     PyTree.cc
@@ -38,6 +39,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     cuda/PyInjectData.cu
     cuda/PyMeshToGrid.cu
     cuda/PyPointsToGrid.cu
+    cuda/PyRayCrossing.cu
     cuda/PySampleFromVoxels.cu
     cuda/PySignedFloodFill.cu
 )
