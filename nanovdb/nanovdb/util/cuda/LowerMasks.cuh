@@ -174,27 +174,27 @@ private:
     /// @brief Pool row of @a slot, claiming one if the slot is unclaimed. The claimant never
     ///        waits between its CAS and its store, so a lane waiting on another warp's claim
     ///        is released once independent thread scheduling runs that claimant.
+    ///
+    ///        The publish is relaxed and unfenced because a claim carries no data: pool rows
+    ///        are zeroed before the launch and every write into a row is atomic or owns its
+    ///        word. A claimant that initializes its row before publishing needs a release
+    ///        store here and an acquire load in the wait.
     __device__ uint32_t claim(uint32_t *slot) const
     {
-        uint32_t r = loadSlot(slot);
+        uint32_t r = atomicCAS(slot, UnclaimedRow, ClaimingRow);
         if (r == UnclaimedRow) {
-            if (atomicCAS(slot, UnclaimedRow, ClaimingRow) == UnclaimedRow) {
-                r = atomicAdd(claimed, 1u);
-                if (r >= capacity) {
-                    r = OverflowRow;
-                    atomicExch(overflow, 1u);
-                }
-                __threadfence();
-                atomicExch(slot, r);
-                return r;
+            r = atomicAdd(claimed, 1u);
+            if (r >= capacity) {
+                r = OverflowRow;
+                atomicExch(overflow, 1u);
             }
-            r = ClaimingRow;
+            ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_device>(*slot).store(r, ::cuda::std::memory_order_relaxed);
+            return r;
         }
         while (r == ClaimingRow) {
             __nanosleep(32);
             r = loadSlot(slot);
         }
-        __threadfence();
         return r;
     }
 #endif
