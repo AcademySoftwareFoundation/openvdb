@@ -13,6 +13,7 @@
 #include <nanovdb/math/Math.h>
 #include <nanovdb/io/IO.h> // for __repr__
 
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/bind_vector.h>
 
@@ -42,12 +43,30 @@ template<typename VecT> void checkRoundable(const VecT& v, const char* op)
     }
 }
 
+// Construct a Coord or Vec from a sequence of its N components, and register that
+// constructor as an implicit conversion: a plain tuple or list of N numbers is then
+// accepted wherever the class is a parameter, e.g. acc.getValue((1, 2, 3)).
+template<typename VecT, size_t N> void defineFromSequence(nb::class_<VecT>& cls)
+{
+    using ValueT = typename VecT::ValueType;
+    cls.def(
+        "__init__",
+        [](VecT* self, const std::array<ValueT, N>& c) {
+            new (self) VecT();
+            for (size_t i = 0; i < N; ++i) (*self)[int(i)] = c[i];
+        },
+        "components"_a,
+        "Construct from a sequence of the components. A plain tuple or list of the same "
+        "length is accepted wherever this type is a parameter.");
+    nb::implicitly_convertible<std::array<ValueT, N>, VecT>();
+}
+
 void defineCoord(nb::module_& m)
 {
     using ValueType = math::Coord::ValueType;
 
-    nb::class_<math::Coord>(m, "Coord", "Signed (i, j, k) 32-bit integer coordinate class, similar to openvdb::math::Coord")
-        .def(nb::init<>(),
+    nb::class_<math::Coord> cls(m, "Coord", "Signed (i, j, k) 32-bit integer coordinate class, similar to openvdb::math::Coord");
+    cls.def(nb::init<>(),
              "Construct (0, 0, 0).")
         .def(nb::init<ValueType>(), "n"_a,
              "Construct (n, n, n).")
@@ -159,6 +178,7 @@ void defineCoord(nb::module_& m)
             ostr << ijk;
             return ostr.str();
         });
+    defineFromSequence<math::Coord, 3>(cls);
 }
 
 template<typename VecT> void defineRounding(nb::class_<VecT>& cls, const char* resultName)
@@ -270,6 +290,7 @@ template<typename T> void defineVec3(nb::module_& m, const char* name, const cha
             ostr << v;
             return ostr.str();
         });
+    defineFromSequence<math::Vec3<T>, 3>(cls);
     defineRounding(cls, "Coord");
 }
 
@@ -422,6 +443,7 @@ template<typename T> void defineVec4(nb::module_& m, const char* name, const cha
             ostr << v;
             return ostr.str();
         });
+    defineFromSequence<math::Vec4<T>, 4>(cls);
 
     if constexpr (std::is_integral_v<T>) {
         defineVec4iArithmetic(cls);

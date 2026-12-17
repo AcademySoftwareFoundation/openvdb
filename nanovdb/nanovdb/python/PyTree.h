@@ -12,6 +12,7 @@
 #include <nanovdb/HostBuffer.h>
 
 #include "PyHalf.h"
+#include "PyTyped.h"
 
 #include <tuple>        // std::make_tuple
 #include <type_traits>  // std::is_arithmetic_v, std::is_same_v, std::enable_if
@@ -127,14 +128,14 @@ template<typename BuildT> void defineNanoLeaf(nb::module_& m, const char* name)
     // add. Users can still walk every leaf via the bound getValue().
     if constexpr (hasLeafValueArray<BuildT>) {
         cls.def("values",
-            [](nb::handle py_self) {
+            [](nb::handle py_self) -> Typed<nb::ndarray<nb::numpy, ValueT, nb::shape<512>>> {
                 auto& leaf = nb::cast<LeafT&>(py_self);
                 size_t shape[1] = {LeafT::voxelCount()};
-                return nb::cast(
+                return asTyped<nb::ndarray<nb::numpy, ValueT, nb::shape<512>>>(nb::cast(
                     nb::ndarray<nb::numpy, ValueT, nb::ndim<1>, nb::c_contig, nb::device::cpu>(
                         static_cast<void*>(leaf.data()->mValues),
                         size_t(1), shape, py_self),
-                    nb::rv_policy::reference);
+                    nb::rv_policy::reference));
             },
             nb::keep_alive<0, 1>(),
             "Return a zero-copy NumPy view of the 512 leaf values. The view "
@@ -189,14 +190,15 @@ void defineInternalNodeBase(nb::class_<InternalT>& cls)
             "True iff linear offset n (0..SIZE-1) holds a child node "
             "rather than a tile value; same bit childMask().isOn(n) reads.")
        .def("getChild",
-            [](nb::handle py_self, uint32_t n) -> nb::object {
+            [](nb::handle py_self, uint32_t n) -> Typed<std::optional<typename InternalT::ChildNodeType>> {
+                using R = std::optional<typename InternalT::ChildNodeType>;
                 const auto& node = nb::cast<const InternalT&>(py_self);
                 if (n >= InternalT::SIZE) {
                     throw nb::index_error(
                         "getChild(n): n out of range [0, SIZE)");
                 }
-                if (!node.isChild(n)) return nb::none();
-                return nb::cast(node.getChild(n), nb::rv_policy::reference, py_self);
+                if (!node.isChild(n)) return asTyped<R>(nb::none());
+                return asTyped<R>(nb::cast(node.getChild(n), nb::rv_policy::reference, py_self));
             },
             nb::arg("n"),
             nb::keep_alive<0, 1>(),
@@ -478,8 +480,9 @@ struct PyLeafValuesBinder<BuildT,
                       "leafValues() expresses the per-leaf stride in ValueT "
                       "units, so sizeof(NanoLeaf<BuildT>) must be a multiple "
                       "of sizeof(ValueT)");
+        using ViewT = nb::ndarray<nb::numpy, ValueT, nb::shape<-1, 512>>;
         cls.def("leafValues",
-            [](nb::handle py_self) -> nb::object {
+            [](nb::handle py_self) -> Typed<ViewT> {
                 auto& grid = nb::cast<GridT&>(py_self);
                 const auto& tree = grid.tree();
                 const uint32_t nLeaves = tree.template nodeCount<LeafT>();
@@ -505,10 +508,10 @@ struct PyLeafValuesBinder<BuildT,
                 void* data = (first != nullptr)
                     ? static_cast<void*>(first->data()->mValues)
                     : static_cast<void*>(&grid);
-                return nb::cast(
+                return asTyped<ViewT>(nb::cast(
                     nb::ndarray<nb::numpy, ValueT, nb::ndim<2>, nb::device::cpu>(
                         data, size_t(2), shape, py_self, strides),
-                    nb::rv_policy::reference);
+                    nb::rv_policy::reference));
             },
             nb::keep_alive<0, 1>(),
             "Return a zero-copy (N_leaves, 512) NumPy view of every leaf's "
@@ -541,8 +544,9 @@ struct PyLeafActiveMasksBinder
                       "leafActiveMasks() expresses the per-leaf stride in "
                       "uint64 words, so sizeof(NanoLeaf<BuildT>) must be a "
                       "multiple of sizeof(uint64_t)");
+        using ViewT = nb::ndarray<nb::numpy, uint64_t, nb::shape<-1, 8>>;
         cls.def("leafActiveMasks",
-            [](nb::handle py_self) -> nb::object {
+            [](nb::handle py_self) -> Typed<ViewT> {
                 auto& grid = nb::cast<GridT&>(py_self);
                 const auto& tree = grid.tree();
                 const uint32_t nLeaves = tree.template nodeCount<LeafT>();
@@ -563,10 +567,10 @@ struct PyLeafActiveMasksBinder
                 void* data = (first != nullptr)
                     ? static_cast<void*>(first->data()->mValueMask.words())
                     : static_cast<void*>(&grid);
-                return nb::cast(
+                return asTyped<ViewT>(nb::cast(
                     nb::ndarray<nb::numpy, uint64_t, nb::ndim<2>, nb::device::cpu>(
                         data, size_t(2), shape, py_self, strides),
-                    nb::rv_policy::reference);
+                    nb::rv_policy::reference));
             },
             nb::keep_alive<0, 1>(),
             "Return a zero-copy (N_leaves, 8) uint64 NumPy view of every "

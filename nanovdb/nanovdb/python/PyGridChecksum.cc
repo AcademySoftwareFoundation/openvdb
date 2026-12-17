@@ -50,6 +50,10 @@ void defineUpdateChecksum(nb::module_& m)
     m.def(
         "updateChecksum", [](GridData* gridData, CheckMode mode) { tools::updateChecksum(gridData, mode); }, "gridData"_a, "mode"_a,
         "Recompute and store the checksum of gridData using the given CheckMode.");
+    m.def(
+        "updateChecksum", [](GridData* gridData) { tools::updateChecksum(gridData); }, "gridData"_a,
+        "Recompute and store the checksum of gridData using the CheckMode "
+        "of its current checksum.");
 }
 
 void defineEvalChecksumModule(nb::module_& toolsModule)

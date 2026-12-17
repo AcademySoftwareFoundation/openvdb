@@ -1,6 +1,7 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 #include "PyCreateNanoGrid.h"
+#include "PyTyped.h"
 
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/function.h>
@@ -52,6 +53,12 @@ template<typename BufferT> void defineOpenToNanoVDB([[maybe_unused]] nb::module_
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
           "verbose"_a = 0,
+          // Spelled out so the signature names the Python class: nanobind
+          // otherwise renders the C++ type when openvdb is not yet imported.
+          nb::sig("def openToNanoVDB(base: openvdb.GridBase, "
+                  "sMode: nanovdb.tools.StatsMode = nanovdb.tools.StatsMode.Default, "
+                  "cMode: nanovdb.CheckMode = nanovdb.CheckMode.Default, "
+                  "verbose: int = 0) -> nanovdb.GridHandle"),
           "Convert an OpenVDB base grid to a NanoVDB GridHandle.");
 #endif
 }
@@ -71,6 +78,20 @@ constexpr const char* kSampleableSourceGrids =
 #define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) #Suffix "Grid, "
 #include "BuildTypes.def"
     ;
+
+// Signature annotations for the source grids the converters accept: the
+// NanoGrid and the nanovdb.tools.build grid of each source BuildT.
+template<typename... Ts>
+using SourceGridOf = std::variant<NanoGrid<Ts>..., tools::build::Grid<Ts>...>;
+using FloatSourceGrid      = SourceGridOf<float>;
+using HalfSourceGrid       = SourceGridOf<float, double>;
+using SampleableSourceGrid = SourceGridOf<float, double, int32_t, Vec3f>;
+constexpr size_t kSampleableCount = 0
+#define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) + 1
+#include "BuildTypes.def"
+    ;
+static_assert(std::variant_size_v<SampleableSourceGrid> == 2 * kSampleableCount,
+              "SampleableSourceGrid must list the sampleable BuildTs of BuildTypes.def");
 
 std::string unsupportedSourceMessage(const char* pyFnName)
 {
@@ -388,10 +409,10 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
 
     // ------ Quantized fixed-width: Fp4 / Fp8 / Fp16 ------
     toolsModule.def("createNanoGridFp4",
-        [](nb::handle src, tools::StatsMode sMode, CheckMode cMode,
+        [](TypedHandle<FloatSourceGrid> src, tools::StatsMode sMode, CheckMode cMode,
            bool ditherOn, int verbose) {
-            return createNanoGridFpX<Fp4>(src, sMode, cMode, ditherOn, verbose,
-                                          "createNanoGridFp4");
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp4>(src, sMode, cMode, ditherOn, verbose,
+                                          "createNanoGridFp4"));
         },
         "src"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
@@ -400,10 +421,10 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "noise to break up banding.");
 
     toolsModule.def("createNanoGridFp8",
-        [](nb::handle src, tools::StatsMode sMode, CheckMode cMode,
+        [](TypedHandle<FloatSourceGrid> src, tools::StatsMode sMode, CheckMode cMode,
            bool ditherOn, int verbose) {
-            return createNanoGridFpX<Fp8>(src, sMode, cMode, ditherOn, verbose,
-                                          "createNanoGridFp8");
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp8>(src, sMode, cMode, ditherOn, verbose,
+                                          "createNanoGridFp8"));
         },
         "src"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
@@ -411,10 +432,10 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "per voxel). ditherOn adds sub-quantum noise.");
 
     toolsModule.def("createNanoGridFp16",
-        [](nb::handle src, tools::StatsMode sMode, CheckMode cMode,
+        [](TypedHandle<FloatSourceGrid> src, tools::StatsMode sMode, CheckMode cMode,
            bool ditherOn, int verbose) {
-            return createNanoGridFpX<Fp16>(src, sMode, cMode, ditherOn, verbose,
-                                           "createNanoGridFp16");
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp16>(src, sMode, cMode, ditherOn, verbose,
+                                           "createNanoGridFp16"));
         },
         "src"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
@@ -422,7 +443,10 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "per voxel). ditherOn adds sub-quantum noise.");
 
     // ------ Half precision ------
-    toolsModule.def("createNanoGridHalf", &createNanoGridHalf,
+    toolsModule.def("createNanoGridHalf",
+        [](TypedHandle<HalfSourceGrid> src, tools::StatsMode sMode, CheckMode cMode, int verbose) {
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridHalf(src, sMode, cMode, verbose));
+        },
         "src"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "verbose"_a = 0,
         "Convert a FloatGrid, DoubleGrid or matching nanovdb.tools.build "
@@ -440,9 +464,9 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
     // (most callers want to specify it explicitly), then mode/dither
     // parameters as kwargs with defaults.
     toolsModule.def("createNanoGridFpN",
-        [](nb::handle src, const tools::AbsDiff& oracle,
+        [](TypedHandle<FloatSourceGrid> src, const tools::AbsDiff& oracle,
            tools::StatsMode sMode, CheckMode cMode, bool ditherOn, int verbose) {
-            return createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose);
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose));
         },
         "src"_a, "oracle"_a = tools::AbsDiff(),
         "sMode"_a = tools::StatsMode::Default,
@@ -453,9 +477,9 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "error bound, or use the RelDiff overload for relative error.");
 
     toolsModule.def("createNanoGridFpN",
-        [](nb::handle src, const tools::RelDiff& oracle,
+        [](TypedHandle<FloatSourceGrid> src, const tools::RelDiff& oracle,
            tools::StatsMode sMode, CheckMode cMode, bool ditherOn, int verbose) {
-            return createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose);
+            return asTyped<GridHandle<HostBuffer>>(createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose));
         },
         "src"_a, "oracle"_a,
         "sMode"_a = tools::StatsMode::Default,
@@ -464,11 +488,11 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
 
     // ------ Index / OnIndex ------
     toolsModule.def("createNanoGridIndex",
-        [](nb::handle src, uint32_t channels, bool includeStats,
+        [](TypedHandle<SampleableSourceGrid> src, uint32_t channels, bool includeStats,
            bool includeTiles, int verbose) {
-            return createIndexImpl<ValueIndex>(
+            return asTyped<GridHandle<HostBuffer>>(createIndexImpl<ValueIndex>(
                 src, channels, includeStats, includeTiles, verbose,
-                "createNanoGridIndex");
+                "createNanoGridIndex"));
         },
         "src"_a, "channels"_a = 0u, "includeStats"_a = true,
         "includeTiles"_a = true, "verbose"_a = 0,
@@ -477,11 +501,11 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "the original values stored as blind data when channels > 0.");
 
     toolsModule.def("createNanoGridOnIndex",
-        [](nb::handle src, uint32_t channels, bool includeStats,
+        [](TypedHandle<SampleableSourceGrid> src, uint32_t channels, bool includeStats,
            bool includeTiles, int verbose) {
-            return createIndexImpl<ValueOnIndex>(
+            return asTyped<GridHandle<HostBuffer>>(createIndexImpl<ValueOnIndex>(
                 src, channels, includeStats, includeTiles, verbose,
-                "createNanoGridOnIndex");
+                "createNanoGridOnIndex"));
         },
         "src"_a, "channels"_a = 0u, "includeStats"_a = true,
         "includeTiles"_a = true, "verbose"_a = 0,
@@ -499,7 +523,10 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         "their contents through the writable NumPy view returned by "
         "grid.getBlindData(n). For quantized (Fp*) or index destinations "
         "use the createNanoGridFp* / createNanoGridIndex functions instead.")
-        .def(nb::init<nb::object>(), "srcGrid"_a,
+        .def("__init__",
+             [](PyCreateNanoGrid* self, TypedHandle<SampleableSourceGrid> src) {
+                 new (self) PyCreateNanoGrid(nb::borrow(src));
+             }, "srcGrid"_a,
              "Construct a converter reading from srcGrid (a NanoGrid or "
              "nanovdb.tools.build.* grid of BuildT float, double, int32, or "
              "Vec3f). The converter keeps srcGrid alive.")
@@ -524,7 +551,8 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         .def("enableDithering", &PyCreateNanoGrid::enableDithering, "on"_a = true,
              "Toggle dithering of the destination grid (only meaningful for "
              "quantized BuildTs; kept for parity with the C++ class).")
-        .def("getHandle", &PyCreateNanoGrid::getHandle,
+        .def("getHandle",
+             [](const PyCreateNanoGrid& self) { return asTyped<GridHandle<HostBuffer>>(self.getHandle()); },
              "Bake and return a GridHandle owning a NanoGrid of the source's "
              "BuildT, including any channels declared via addBlindData(). "
              "Each call bakes a fresh grid.");

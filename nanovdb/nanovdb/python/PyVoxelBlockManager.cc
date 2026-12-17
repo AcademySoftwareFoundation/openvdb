@@ -1,6 +1,7 @@
 // Copyright Contributors to the OpenVDB Project
 // SPDX-License-Identifier: Apache-2.0
 #include "PyVoxelBlockManager.h"
+#include "PyTyped.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/tuple.h>
@@ -175,6 +176,15 @@ static nb::object pyDecodeInverseMapsImpl(const NanoGrid<ValueOnIndex>& grid,
 
 // ------------------- VoxelBlockManagerHandle binding ----------------------
 
+// Signature annotations: the OnIndexGrid parameter (checked by
+// castOnIndexGrid), the zero-copy views and the decoded (leafIndex,
+// voxelOffset) pair.
+using OnIndexGridArg = TypedHandle<NanoGrid<ValueOnIndex>>;
+using FirstLeafIDView = nb::ndarray<nb::numpy, uint32_t, nb::shape<-1>>;
+using JumpMapView = nb::ndarray<nb::numpy, uint64_t, nb::shape<-1, -1>>;
+using DecodedMaps = std::tuple<nb::ndarray<nb::numpy, uint32_t, nb::shape<-1>>,
+                               nb::ndarray<nb::numpy, uint16_t, nb::shape<-1>>>;
+
 static const NanoGrid<ValueOnIndex>* castOnIndexGrid(nb::handle py_grid,
                                                     const char* fn_name)
 {
@@ -217,7 +227,7 @@ static void defineHandle(nb::module_& toolsModule)
             nb::is_operator())
         // Zero-copy view of the (blockCount,) firstLeafID array.
         .def("firstLeafID",
-            [](nb::handle py_self) -> nb::object {
+            [](nb::handle py_self) -> Typed<FirstLeafIDView> {
                 auto& h = nb::cast<PyVBMHandle&>(py_self);
                 size_t shape[1] = {static_cast<size_t>(h.blockCount())};
                 // A default-constructed or reset() handle has a null
@@ -228,11 +238,11 @@ static void defineHandle(nb::module_& toolsModule)
                 uint32_t* raw = h.handle.hostFirstLeafID();
                 void* data = (raw != nullptr) ? static_cast<void*>(raw)
                                               : static_cast<void*>(&h);
-                return nb::cast(
+                return asTyped<FirstLeafIDView>(nb::cast(
                     nb::ndarray<nb::numpy, uint32_t, nb::ndim<1>,
                                 nb::c_contig, nb::device::cpu>(
                         data, size_t(1), shape, py_self),
-                    nb::rv_policy::reference);
+                    nb::rv_policy::reference));
             },
             nb::keep_alive<0, 1>(),
             "Return a zero-copy (blockCount,) uint32 NumPy view of the "
@@ -244,7 +254,7 @@ static void defineHandle(nb::module_& toolsModule)
         // the caller — that way the returned view always covers exactly the
         // allocated buffer, with no risk of OOB reads.
         .def("jumpMap",
-            [](nb::handle py_self) -> nb::object {
+            [](nb::handle py_self) -> Typed<JumpMapView> {
                 auto& h = nb::cast<PyVBMHandle&>(py_self);
                 size_t shape[2] = {static_cast<size_t>(h.blockCount()),
                                    static_cast<size_t>(h.jumpMapLength())};
@@ -255,11 +265,11 @@ static void defineHandle(nb::module_& toolsModule)
                 uint64_t* raw = h.handle.hostJumpMap();
                 void* data = (raw != nullptr) ? static_cast<void*>(raw)
                                               : static_cast<void*>(&h);
-                return nb::cast(
+                return asTyped<JumpMapView>(nb::cast(
                     nb::ndarray<nb::numpy, uint64_t, nb::ndim<2>,
                                 nb::c_contig, nb::device::cpu>(
                         data, size_t(2), shape, py_self),
-                    nb::rv_policy::reference);
+                    nb::rv_policy::reference));
             },
             nb::keep_alive<0, 1>(),
             "Return a zero-copy (blockCount, jumpMapLength) uint64 NumPy "
@@ -272,8 +282,8 @@ static void defineHandle(nb::module_& toolsModule)
         // request a width that doesn't match what was built.
         .def("decodeBlock",
             [](PyVBMHandle& self,
-               nb::handle py_grid,
-               uint64_t blockIndex) -> nb::object {
+               OnIndexGridArg py_grid,
+               uint64_t blockIndex) -> Typed<DecodedMaps> {
                 const auto* grid = castOnIndexGrid(py_grid,
                     "VoxelBlockManagerHandle.decodeBlock");
                 if (blockIndex >= self.blockCount()) {
@@ -293,7 +303,7 @@ static void defineHandle(nb::module_& toolsModule)
                         "firstLeafID is past the grid's leaves; was the handle "
                         "built for this grid?");
                 }
-                return dispatchLog2BlockWidth(self.log2BlockWidth, [&](auto W) {
+                return asTyped<DecodedMaps>(dispatchLog2BlockWidth(self.log2BlockWidth, [&](auto W) {
                     constexpr int LBW = decltype(W)::value;
                     constexpr int BlockWidth = 1 << LBW;
                     constexpr int JumpMapLength =
@@ -305,7 +315,7 @@ static void defineHandle(nb::module_& toolsModule)
                         firstLeafID,
                         self.handle.hostJumpMap() + blockIndex * JumpMapLength,
                         blockFirstOffset);
-                });
+                }));
             },
             "grid"_a, "blockIndex"_a,
             "Decode the inverse maps for the blockIndex-th block of this "
@@ -319,7 +329,7 @@ static void defineHandle(nb::module_& toolsModule)
 static void defineBuild(nb::module_& toolsModule)
 {
     toolsModule.def("buildVoxelBlockManager",
-        [](nb::handle py_grid,
+        [](OnIndexGridArg py_grid,
            int log2BlockWidth,
            uint64_t firstOffset,
            uint64_t lastOffset,
@@ -434,12 +444,12 @@ static void defineBuild(nb::module_& toolsModule)
 static void defineDecode(nb::module_& toolsModule)
 {
     toolsModule.def("decodeInverseMaps",
-        [](nb::handle py_grid,
+        [](OnIndexGridArg py_grid,
            uint32_t firstLeafID,
            nb::ndarray<const uint64_t, nb::ndim<1>,
                        nb::c_contig, nb::device::cpu> jumpMap,
            uint64_t blockFirstOffset,
-           int log2BlockWidth) -> nb::object {
+           int log2BlockWidth) -> Typed<DecodedMaps> {
             const auto* grid = castOnIndexGrid(py_grid, "decodeInverseMaps");
             // The C++ helper indexes tree.getFirstNode<0>()[firstLeafID]
             // without a bounds check, so a stray firstLeafID leads to an
@@ -456,7 +466,7 @@ static void defineDecode(nb::module_& toolsModule)
                     "decodeInverseMaps: firstLeafID out of range "
                     "[0, grid.tree().nodeCount(0)).");
             }
-            return dispatchLog2BlockWidth(log2BlockWidth, [&](auto W) {
+            return asTyped<DecodedMaps>(dispatchLog2BlockWidth(log2BlockWidth, [&](auto W) {
                 constexpr int LBW = decltype(W)::value;
                 constexpr int JumpMapLength =
                     VoxelBlockManagerBase<LBW>::JumpMapLength;
@@ -471,7 +481,7 @@ static void defineDecode(nb::module_& toolsModule)
                 return pyDecodeInverseMapsImpl<LBW>(
                     *grid, firstLeafID, jumpMap.data(),
                     blockFirstOffset);
-            });
+            }));
         },
         "grid"_a,
         "firstLeafID"_a,

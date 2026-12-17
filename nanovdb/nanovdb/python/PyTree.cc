@@ -11,9 +11,9 @@ using namespace nanovdb;
 
 namespace pynanovdb {
 
-// createNodeManager has one template instantiation per BuildT. We expose a
-// single polymorphic `createNodeManager(grid)` that dispatches on the grid's
-// GridType and returns the typed NodeManager directly.
+// createNodeManager has one template instantiation per BuildT, and so does the
+// binding: one createNodeManager(grid) overload per typed grid class, each
+// returning that BuildT's NodeManager, so signatures and stubs name the type.
 //
 // Lifetime: the C++ NodeManagerHandle that owns the node-index buffer is
 // moved to the heap and owned by an nb::capsule; reference_internal
@@ -38,28 +38,32 @@ struct CreateNodeManagerOp
         NodeManager<BuildT>* mgr = handle->template mgr<BuildT>();
         return nb::cast(mgr, nb::rv_policy::reference_internal, owner);
     }
-    static nb::object unknown(GridData*)
+};
+
+struct DefineCreateNodeManager
+{
+    template<typename BuildT>
+    static void apply(nb::module_& m)
     {
-        throw nb::type_error(
-            "createNodeManager: the grid's BuildT is not bound in Python");
+        m.def("createNodeManager",
+            [](NanoGrid<BuildT>& grid) -> Typed<NodeManager<BuildT>> {
+                return asTyped<NodeManager<BuildT>>(CreateNodeManagerOp::known<BuildT>(&grid));
+            },
+            "grid"_a,
+            // The constructed NodeManager stores raw pointers back into the
+            // grid; the returned manager must therefore keep the grid (and
+            // transitively the GridHandle that owns the grid's buffer) alive.
+            nb::keep_alive<0, 1>(),
+            "Build and return the typed NodeManager (e.g. FloatNodeManager) "
+            "for the given grid. The manager owns its node-index buffer "
+            "internally and keeps the source grid (and transitively its "
+            "GridHandle) alive for as long as it lives.");
     }
 };
 
 void defineCreateNodeManager(nb::module_& m)
 {
-    m.def("createNodeManager",
-        [](GridData* gridData) -> nb::object {
-            return callPyBuildT<CreateNodeManagerOp>(gridData->mGridType, gridData);
-        },
-        "grid"_a,
-        // The constructed NodeManager stores raw pointers back into the
-        // grid; the returned manager must therefore keep the grid (and
-        // transitively the GridHandle that owns the grid's buffer) alive.
-        nb::keep_alive<0, 1>(),
-        "Build and return the typed NodeManager (e.g. FloatNodeManager) "
-        "for the given grid. The manager owns its node-index buffer "
-        "internally and keeps the source grid (and transitively its "
-        "GridHandle) alive for as long as it lives.");
+    forEachPyBuildT<DefineCreateNodeManager>(m);
 }
 
 } // namespace pynanovdb

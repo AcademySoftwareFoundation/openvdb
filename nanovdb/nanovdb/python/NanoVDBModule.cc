@@ -14,6 +14,7 @@
 
 #include <sstream>
 
+#include "PyTyped.h"
 #include "PyBuildGrid.h"
 #include "PyGridHandle.h"
 #include "PyHalf.h"
@@ -228,6 +229,35 @@ static nb::object pyGetBlindData(nb::handle py_grid, uint32_t n);
 // version()/gridType()/isLevelSet()/etc. are defined on Grid<TreeT>, not on
 // GridData itself — but they all just forward to a GridData data member,
 // so the same value is reachable from the base.
+#ifdef NANOVDB_USE_CUDA
+// True iff p is device memory, which the host must not dereference.
+static bool inDeviceMemory(const void* p)
+{
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, p) != cudaSuccess) {
+        (void)cudaGetLastError(); // e.g. no CUDA device: treat as host memory
+        return false;
+    }
+    return attr.type == cudaMemoryTypeDevice;
+}
+#endif
+
+// <nanovdb.FloatGrid 'sphere': LevelSet, 34236 active voxels, index bbox ...>
+static std::string gridRepr(nb::handle py_grid)
+{
+    const auto&       grid = nb::cast<const GridData&>(py_grid);
+    const std::string name = nb::cast<std::string>(nb::inst_name(py_grid));
+#ifdef NANOVDB_USE_CUDA
+    if (inDeviceMemory(&grid)) return "<" + name + " in device memory>";
+#endif
+    const auto* tree = static_cast<const TreeData*>(grid.treePtr());
+    std::stringstream ostr;
+    ostr << "<" << name << " '" << grid.gridName() << "': "
+         << nb::cast<std::string>(nb::cast(grid.mGridClass).attr("name")) << ", "
+         << tree->mVoxelCount << " active voxels, index bbox " << grid.indexBBox() << ">";
+    return ostr.str();
+}
+
 void defineGrid(nb::module_& m)
 {
     nb::class_<GridData>(m, "Grid",
@@ -235,6 +265,10 @@ void defineGrid(nb::module_& m)
         "the affine transform, grid flags and blind-data accessors. Concrete "
         "BuildT-typed subclasses (FloatGrid, Vec3fGrid, ...) add tree access "
         "and per-voxel queries.")
+        .def("__repr__", &gridRepr,
+             "Name, GridClass, active voxel count and index bounding box. A "
+             "grid in device memory reports only that, since the host cannot "
+             "read it.")
         // Validation and flag mutators (already member functions on GridData).
         .def("isValid", &GridData::isValid,
              "True iff the grid header looks consistent (magic / version / class tags).")
@@ -439,7 +473,10 @@ void defineGrid(nb::module_& m)
             return -1;
         }, "semantic"_a,
         "Index of the blind-data channel whose semantic matches the given enum, or -1 if none.")
-        .def("getBlindData", &pyGetBlindData, "n"_a,
+        .def("getBlindData",
+             [](nb::handle py_grid, uint32_t n) {
+                 return asTyped<std::optional<NumpyArray>>(pyGetBlindData(py_grid, n));
+             }, "n"_a,
              nb::keep_alive<0, 1>(),
              "Return a zero-copy NumPy view of the n-th blind data channel, "
              "or None if n is out of range. dtype and shape are derived from "
@@ -671,34 +708,34 @@ template<typename AttT> void definePointAccessor(nb::module_& m, const char* nam
              "True iff this accessor is bound to a valid PointGrid.")
         .def("grid", &PA::grid, nb::rv_policy::reference_internal,
              "Return the PointGrid this accessor is bound to.")
-        .def("gridPoints", [](nb::handle py_self) -> nb::object {
+        .def("gridPoints", [](nb::handle py_self) -> Typed<std::optional<NumpyArray>> {
             auto& acc = nb::cast<PA&>(py_self);
             const AttT* begin = nullptr;
             const AttT* end = nullptr;
             uint64_t count = acc.gridPoints(begin, end);
-            if (begin == nullptr || count == 0) return nb::none();
-            return pyPointsToNdarray<AttT>(py_self, begin, count);
+            if (begin == nullptr || count == 0) return asTyped<std::optional<NumpyArray>>(nb::none());
+            return asTyped<std::optional<NumpyArray>>(pyPointsToNdarray<AttT>(py_self, begin, count));
         }, nb::keep_alive<0, 1>(),
            "Return all point attributes in the grid as a single NumPy view. "
            "The view keeps this accessor alive.")
-        .def("leafPoints", [](nb::handle py_self, const Coord& ijk) -> nb::object {
+        .def("leafPoints", [](nb::handle py_self, const Coord& ijk) -> Typed<std::optional<NumpyArray>> {
             auto& acc = nb::cast<PA&>(py_self);
             const AttT* begin = nullptr;
             const AttT* end = nullptr;
             uint64_t count = acc.leafPoints(ijk, begin, end);
-            if (begin == nullptr || count == 0) return nb::none();
-            return pyPointsToNdarray<AttT>(py_self, begin, count);
+            if (begin == nullptr || count == 0) return asTyped<std::optional<NumpyArray>>(nb::none());
+            return asTyped<std::optional<NumpyArray>>(pyPointsToNdarray<AttT>(py_self, begin, count));
         }, "ijk"_a, nb::keep_alive<0, 1>(),
            "Return the point attributes contained within the leaf node "
            "covering ijk, or None if no leaf is present. The view keeps "
            "this accessor alive.")
-        .def("voxelPoints", [](nb::handle py_self, const Coord& ijk) -> nb::object {
+        .def("voxelPoints", [](nb::handle py_self, const Coord& ijk) -> Typed<std::optional<NumpyArray>> {
             auto& acc = nb::cast<PA&>(py_self);
             const AttT* begin = nullptr;
             const AttT* end = nullptr;
             uint64_t count = acc.voxelPoints(ijk, begin, end);
-            if (begin == nullptr || count == 0) return nb::none();
-            return pyPointsToNdarray<AttT>(py_self, begin, count);
+            if (begin == nullptr || count == 0) return asTyped<std::optional<NumpyArray>>(nb::none());
+            return asTyped<std::optional<NumpyArray>>(pyPointsToNdarray<AttT>(py_self, begin, count));
         }, "ijk"_a, nb::keep_alive<0, 1>(),
            "Return the point attributes at the specific voxel ijk, or None "
            "if the voxel is inactive / empty. The view keeps this accessor "
@@ -812,12 +849,24 @@ nb::object tryCreateChannelAccessor(nb::handle py_grid, uint32_t channelID)
     }
 }
 
-nb::object createChannelAccessorImpl(nb::handle py_grid, uint32_t channelID)
+// One overload per index BuildT, so the signature names the grid type and
+// the accessor classes it can return. A grid of another type falls through
+// to the last overload, which raises TypeError.
+template<typename IndexT>
+using ChannelAccessorOf = std::variant<ChannelAccessor<float, IndexT>, ChannelAccessor<double, IndexT>,
+                                       ChannelAccessor<int32_t, IndexT>, ChannelAccessor<Vec3f, IndexT>>;
+
+template<typename IndexT, bool Last>
+Typed<ChannelAccessorOf<IndexT>> createChannelAccessorImpl(TypedHandle<NanoGrid<IndexT>> py_grid, uint32_t channelID)
 {
-    if (auto r = tryCreateChannelAccessor<ValueIndex>(py_grid, channelID); r.is_valid()) return r;
-    if (auto r = tryCreateChannelAccessor<ValueOnIndex>(py_grid, channelID); r.is_valid()) return r;
-    throw nb::type_error(
-        "createChannelAccessor: grid must be an IndexGrid or OnIndexGrid.");
+    if (auto r = tryCreateChannelAccessor<IndexT>(py_grid, channelID); r.is_valid())
+        return asTyped<ChannelAccessorOf<IndexT>>(std::move(r));
+    if constexpr (Last) {
+        throw nb::type_error(
+            "createChannelAccessor: grid must be an IndexGrid or OnIndexGrid.");
+    } else {
+        throw nb::next_overload();
+    }
 }
 
 // Type-erased grid introspector. Mirrors nanovdb::GridMetaData (768B) and
@@ -1228,11 +1277,14 @@ NB_MODULE(nanovdb, m)
     defineChannelAccessor<double,  ValueOnIndex>(m, "OnIndexDoubleChannelAccessor");
     defineChannelAccessor<int32_t, ValueOnIndex>(m, "OnIndexInt32ChannelAccessor");
     defineChannelAccessor<Vec3f,   ValueOnIndex>(m, "OnIndexVec3fChannelAccessor");
-    m.def("createChannelAccessor", &createChannelAccessorImpl,
-          "grid"_a, "channelID"_a = 0u, nb::keep_alive<0, 1>(),
-          "Return a typed ChannelAccessor over the channelID-th blind-data "
-          "channel of an IndexGrid or OnIndexGrid, dispatching on the "
-          "channel's recorded dataType. The accessor keeps the grid alive.");
+    const char* createChannelAccessorDoc =
+        "Return a typed ChannelAccessor over the channelID-th blind-data "
+        "channel of an IndexGrid or OnIndexGrid, dispatching on the "
+        "channel's recorded dataType. The accessor keeps the grid alive.";
+    m.def("createChannelAccessor", &createChannelAccessorImpl<ValueIndex, false>,
+          "grid"_a, "channelID"_a = 0u, nb::keep_alive<0, 1>(), createChannelAccessorDoc);
+    m.def("createChannelAccessor", &createChannelAccessorImpl<ValueOnIndex, true>,
+          "grid"_a, "channelID"_a = 0u, nb::keep_alive<0, 1>(), createChannelAccessorDoc);
 
     defineHostGridHandle(m);
 

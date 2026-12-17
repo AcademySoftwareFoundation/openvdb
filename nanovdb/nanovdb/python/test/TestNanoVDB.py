@@ -419,6 +419,15 @@ class TestGrid(unittest.TestCase):
             updatedChecksum = grid.checksum()
             self.assertEqual(checksum, updatedChecksum)
 
+    def test_update_checksum_keeps_mode(self):
+        # C++ updateChecksum(gridData) recomputes with the grid's current mode.
+        grid = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20.0)[0]
+        nanovdb.tools.updateChecksum(grid, nanovdb.CheckMode.Full)
+        full = grid.checksum()
+        nanovdb.tools.updateChecksum(grid)
+        self.assertTrue(grid.checksum().isFull())
+        self.assertEqual(grid.checksum(), full)
+
     def test_mem_usage(self):
         # GridData::memUsage is static in C++: the header size, callable on
         # the class or an instance. The whole grid is gridSize().
@@ -446,6 +455,72 @@ class TestRootNamespace(unittest.TestCase):
             self.assertFalse(hasattr(nanovdb, name), name)
         self.assertEqual(nanovdb.GridClass.LevelSet.name, "LevelSet")
         self.assertEqual(nanovdb.GridType.Vec3f.name, "Vec3f")
+
+
+class TestSequenceArguments(unittest.TestCase):
+    def test_tuples_convert_to_math_types(self):
+        handle = nanovdb.tools.createLevelSetSphere(
+            nanovdb.GridType.Float, 20.0, (1, 2, 3))
+        acc = handle[0].getAccessor()
+        self.assertEqual(acc.getValue((1, 2, 3)), acc.getValue(nanovdb.math.Coord(1, 2, 3)))
+        self.assertEqual(acc.getValue([1, 2, 3]), acc.getValue(nanovdb.math.Coord(1, 2, 3)))
+        self.assertEqual(nanovdb.math.Coord((4, 5, 6)), nanovdb.math.Coord(4, 5, 6))
+        self.assertEqual(nanovdb.math.Vec3d([1, 2, 3]), nanovdb.math.Vec3d(1.0, 2.0, 3.0))
+        self.assertEqual(nanovdb.math.Vec4f((1, 2, 3, 4)), nanovdb.math.Vec4f(1.0, 2.0, 3.0, 4.0))
+
+    def test_wrong_sequences_are_rejected(self):
+        acc = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20.0)[0].getAccessor()
+        self.assertRaises(TypeError, acc.getValue, (1, 2))          # wrong length
+        self.assertRaises(TypeError, acc.getValue, (1.5, 2, 3))     # Coord is integral
+        self.assertRaises(TypeError, nanovdb.math.Vec3f, (1, 2, 3, 4))
+
+
+class TestSignatures(unittest.TestCase):
+    def test_no_untyped_signatures(self):
+        # Every parameter and result names a type: none falls back to the
+        # untyped "object", which tells an IDE or type checker nothing.
+        seen, untyped = set(), []
+
+        def visit(obj, path):
+            if id(obj) in seen:
+                return
+            seen.add(id(obj))
+            sigs = getattr(obj, "__nb_signature__", None)
+            if sigs:
+                for sig in sigs:
+                    if ": object" in sig[0] or "-> object" in sig[0]:
+                        untyped.append(path)
+            if isinstance(obj, type(nanovdb)) or isinstance(obj, type):
+                for name, member in vars(obj).items():
+                    if not name.startswith("__") or name in ("__init__", "__getitem__", "__call__"):
+                        visit(member, path + "." + name)
+
+        visit(nanovdb, "nanovdb")
+        self.assertEqual(untyped, [])
+
+    def test_openvdb_types_are_python_names(self):
+        if not hasattr(nanovdb.tools, "openToNanoVDB"):
+            self.skipTest("built without NANOVDB_USE_OPENVDB")
+        for fn in (nanovdb.tools.openToNanoVDB, nanovdb.tools.nanoToOpenVDB):
+            self.assertIn("openvdb.GridBase", fn.__nb_signature__[0][0])
+            self.assertNotIn("::", fn.__nb_signature__[0][0])
+
+
+class TestRepr(unittest.TestCase):
+    def test_grid_and_handle(self):
+        handle = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20.0, name="ball")
+        self.assertRegex(repr(handle[0]),
+                         r"^<nanovdb\.FloatGrid 'ball': LevelSet, \d+ active voxels, index bbox .*>$")
+        self.assertEqual(repr(handle),
+                         "<nanovdb.GridHandle: 1 grid (float), %d bytes>" % handle.size())
+        self.assertEqual(repr(nanovdb.GridHandle()), "<nanovdb.GridHandle: empty>")
+
+    @unittest.skipIf(not nanovdb.isGpuAvailable(), "No CUDA-capable GPU available")
+    def test_device_grid_is_not_read_on_the_host(self):
+        handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20.0)
+        handle.deviceUpload()
+        self.assertEqual(repr(handle.deviceGrid(0)), "<nanovdb.FloatGrid in device memory>")
+        self.assertTrue(repr(handle).startswith("<nanovdb.DeviceGridHandle: 1 grid (float)"))
 
 
 class TestGridHandle(unittest.TestCase):
@@ -2428,14 +2503,14 @@ class TestGridValidate(unittest.TestCase):
 
     def test_validateGrid_on_valid_handle(self):
         h = self._good_handle()
-        self.assertTrue(nanovdb.tools.validateGrid(h, 0))
+        self.assertTrue(nanovdb.tools.validateGrid(h, 0, nanovdb.CheckMode.Default, False))
         # validateGrid with out-of-range gridID returns False, never raises.
-        self.assertFalse(nanovdb.tools.validateGrid(h, 99))
+        self.assertFalse(nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Default, False))
 
     def test_validateGrid_disable_mode_always_true(self):
         h = self._good_handle()
         self.assertTrue(
-            nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Disable))
+            nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Disable, False))
 
     @unittest.skipIf(
         not nanovdb.isCudaAvailable(),
@@ -2450,16 +2525,17 @@ class TestGridValidate(unittest.TestCase):
         # device overload routes through the same callNanoGrid dispatch
         # against the host-resident copy of the grid metadata.
         h = nanovdb.tools.cuda.createLevelSetSphere()
-        self.assertTrue(nanovdb.tools.validateGrid(h, 0))
+        self.assertTrue(nanovdb.tools.validateGrid(h, 0, nanovdb.CheckMode.Default, False))
         # Out-of-range gridID returns False (without raising); Disable
         # mode short-circuits to True even on an out-of-range gridID.
-        self.assertFalse(nanovdb.tools.validateGrid(h, 99))
+        self.assertFalse(nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Default, False))
         self.assertTrue(
-            nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Disable))
+            nanovdb.tools.validateGrid(h, 99, nanovdb.CheckMode.Disable, False))
         # Disable needs no host copy; the other modes do.
         empty = nanovdb.DeviceGridHandle()
-        self.assertTrue(nanovdb.tools.validateGrid(empty, 0, nanovdb.CheckMode.Disable))
-        self.assertRaises(RuntimeError, nanovdb.tools.validateGrid, empty, 0)
+        self.assertTrue(nanovdb.tools.validateGrid(empty, 0, nanovdb.CheckMode.Disable, False))
+        self.assertRaises(RuntimeError, nanovdb.tools.validateGrid, empty, 0,
+                          nanovdb.CheckMode.Default, False)
 
 
 class TestGridChecksum(unittest.TestCase):

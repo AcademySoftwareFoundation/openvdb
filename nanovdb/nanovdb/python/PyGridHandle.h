@@ -10,6 +10,7 @@
 #include <nanovdb/NanoVDB.h>
 
 #include "PyBuildTypes.h"
+#include "PyTyped.h"
 
 #include <string>
 #include <utility>
@@ -43,17 +44,37 @@ struct PyGridOp
     static nb::object unknown(HandleT&, uint32_t) { return nb::none(); }
 };
 
+// Typed as Grid | None: the class returned is the typed subclass (FloatGrid,
+// ...) chosen by gridType(n), and every one derives from Grid.
 template<typename HandleT, bool OnDevice = false>
-inline nb::object pyGrid(HandleT& handle, uint32_t n)
+inline Typed<std::optional<nanovdb::GridData>> pyGrid(HandleT& handle, uint32_t n)
 {
-    if (n >= handle.gridCount()) return nb::none();
-    return callPyBuildT<PyGridOp<HandleT, OnDevice>>(handle.gridType(n), handle, n);
+    using R = std::optional<nanovdb::GridData>;
+    if (n >= handle.gridCount()) return asTyped<R>(nb::none());
+    return asTyped<R>(callPyBuildT<PyGridOp<HandleT, OnDevice>>(handle.gridType(n), handle, n));
 }
 
 // Methods shared by GridHandle and DeviceGridHandle: emptiness, metadata and
 // the sequence protocol over the typed grids.
 template<typename HandleT> void defineGridHandleCommon(nb::class_<HandleT>& cls)
 {
+    // <nanovdb.GridHandle: 2 grids (float, Vec3f), 5547712 bytes>. Built from
+    // the handle's metadata only, so it never reads grid memory.
+    cls.def("__repr__",
+            [](nb::handle py_self) {
+                const auto&       handle = nb::cast<const HandleT&>(py_self);
+                const uint32_t    count = handle.gridCount();
+                std::string       r = "<" + nb::cast<std::string>(nb::inst_name(py_self));
+                if (count == 0) return r + ": empty>";
+                r += ": " + std::to_string(count) + (count == 1 ? " grid (" : " grids (");
+                for (uint32_t n = 0; n < count; ++n) {
+                    if (n == 8) { r += ", ..."; break; }
+                    char str[nanovdb::strlen<nanovdb::GridType>()];
+                    r += (n ? ", " : "") + std::string(nanovdb::toStr(str, handle.gridType(n)));
+                }
+                return r + "), " + std::to_string(handle.bufferSize()) + " bytes>";
+            },
+            "Grid count, the GridType of each grid, and the buffer size.");
     cls.def("reset", &HandleT::reset,
             "Drop the underlying buffer; the handle becomes empty.")
         .def("size", &HandleT::bufferSize,

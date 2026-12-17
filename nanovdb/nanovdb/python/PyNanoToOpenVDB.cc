@@ -22,7 +22,11 @@ template<typename BufferT> void defineNanoToOpenVDB([[maybe_unused]] nb::module_
     m.def(
         "nanoToOpenVDB", [](GridHandle<BufferT>& handle, uint32_t n){
             return tools::nanoToOpenVDB<BufferT>(handle, n);
-        }, "handle"_a, "n"_a = 0);
+        }, "handle"_a, "n"_a = 0,
+        // Spelled out so the signature names the Python class: nanobind
+        // otherwise renders the C++ type when openvdb is not yet imported.
+        nb::sig("def nanoToOpenVDB(handle: nanovdb.GridHandle, n: int = 0) -> openvdb.GridBase"),
+        "Convert the n-th grid of a GridHandle to an OpenVDB grid.");
 #endif
 }
 

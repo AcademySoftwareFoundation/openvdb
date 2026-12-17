@@ -26,15 +26,16 @@ def main():
     print(f"validateGrids(handle, Default) = {all_ok}")
 
     # Per-grid validation, with a helpful message on failure.
-    one_ok = nanovdb.tools.validateGrid(handle, 0, nanovdb.CheckMode.Full)
+    one_ok = nanovdb.tools.validateGrid(handle, 0, nanovdb.CheckMode.Full, verbose=False)
     print(f"validateGrid(handle, 0, Full)   = {one_ok}")
 
     # validateGrid returns False (no raise) on out-of-range gridID;
     # CheckMode.Disable short-circuits and always returns True.
-    print(f"validateGrid(handle, 99)        = "
-          f"{nanovdb.tools.validateGrid(handle, 99)}  (out of range)")
+    print(f"validateGrid(handle, 99, Default) = "
+          f"{nanovdb.tools.validateGrid(handle, 99, nanovdb.CheckMode.Default, verbose=False)}"
+          f"  (out of range)")
     print(f"validateGrid(handle, 99, Disable) = "
-          f"{nanovdb.tools.validateGrid(handle, 99, nanovdb.CheckMode.Disable)}"
+          f"{nanovdb.tools.validateGrid(handle, 99, nanovdb.CheckMode.Disable, verbose=False)}"
           f"  (Disable short-circuit)")
 
     # tools.checkGrid returns the structural check result plus a

@@ -114,8 +114,7 @@ void defineGridValidatorModule(nb::module_& toolsModule)
     // device overload validates the handle's host copy.
     toolsModule.def("validateGrid",
         &tools::validateGrid<GridHandle<HostBuffer>>,
-        "handle"_a, "gridID"_a,
-        "mode"_a = CheckMode::Default, "verbose"_a = false,
+        "handle"_a, "gridID"_a, "mode"_a, "verbose"_a,
         nb::call_guard<nb::gil_scoped_release>(),
         "Validate the gridID'th grid in the handle against the given "
         "CheckMode. Returns False (without raising) if gridID is out "
@@ -130,8 +129,7 @@ void defineGridValidatorModule(nb::module_& toolsModule)
             if (mode == CheckMode::Disable) return true;
             return handle.withHost("validateGrid", [&](const auto& h) { return tools::validateGrid(h, gridID, mode, verbose); });
         },
-        "handle"_a, "gridID"_a,
-        "mode"_a = CheckMode::Default, "verbose"_a = false,
+        "handle"_a, "gridID"_a, "mode"_a, "verbose"_a,
         nb::call_guard<nb::gil_scoped_release>(),
         "Validate the gridID'th grid in the host copy of a "
         "DeviceGridHandle. Same semantics as the host-handle overload; "
@@ -163,7 +161,7 @@ void defineGridValidatorModule(nb::module_& toolsModule)
             if (gridData == nullptr) return false;
             return callNanoGrid<IsValidOp>(gridData, mode, verbose);
         },
-        "grid"_a, "mode"_a = CheckMode::Default, "verbose"_a = false,
+        "grid"_a, "mode"_a, "verbose"_a = false,
         nb::call_guard<nb::gil_scoped_release>(),
         "Return True iff the grid passes structural validation AND its "
         "stored checksum matches a freshly computed one for the given "

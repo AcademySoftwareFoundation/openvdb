@@ -32,6 +32,19 @@ auto callPyBuildT(nanovdb::GridType gridType, ArgsT&&... args)
     }
 }
 
+// Calls OpT::apply<BuildT>(args...) once for every BuildT listed in
+// BuildTypes.def, e.g. to register one overload per typed grid class.
+template<typename OpT, typename... ArgsT>
+void forEachPyBuildT(ArgsT&&... args)
+{
+#define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum)             OpT::template apply<T>(args...);
+#define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) OpT::template apply<T>(args...);
+#define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum)               OpT::template apply<T>(args...);
+#define NANOVDB_PY_FOR_EACH_POINT_BUILDT(T, Suffix, GridTypeEnum)              OpT::template apply<T>(args...);
+#define NANOVDB_PY_FOR_EACH_READONLY_BUILDT(T, Suffix, GridTypeEnum)           OpT::template apply<T>(args...);
+#include "BuildTypes.def"
+}
+
 } // namespace pynanovdb
 
 #endif
