@@ -419,6 +419,34 @@ class TestGrid(unittest.TestCase):
             updatedChecksum = grid.checksum()
             self.assertEqual(checksum, updatedChecksum)
 
+    def test_mem_usage(self):
+        # GridData::memUsage is static in C++: the header size, callable on
+        # the class or an instance. The whole grid is gridSize().
+        grid = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20.0)[0]
+        self.assertEqual(grid.memUsage(), nanovdb.Grid.memUsage())
+        self.assertEqual(grid.memUsage(), 672)
+        self.assertGreater(grid.gridSize(), grid.memUsage())
+
+
+class TestRootNamespace(unittest.TestCase):
+    def test_math_aliases(self):
+        # NanoVDB C++ declares these in namespace nanovdb as well as
+        # nanovdb::math; the bindings mirror both spellings.
+        for name in ("Coord", "Vec3f", "Vec3d", "Vec4f", "Vec4d", "Vec4i",
+                     "CoordBBox", "Vec3dBBox"):
+            self.assertIs(getattr(nanovdb, name), getattr(nanovdb.math, name))
+        self.assertEqual(nanovdb.Vec3f(1.0, 2.0, 3.0)[2], 3.0)
+
+    def test_enums_are_scoped(self):
+        # The C++ enums are enum class, so their values stay inside the enum:
+        # exporting them collided (nanovdb.LevelSet was a GridBlindDataSemantic,
+        # nanovdb.Vec3f a GridType).
+        for name in ("LevelSet", "FogVolume", "Unknown", "End", "Float",
+                     "OnIndex", "PointIndex", "PointPosition", "ChannelArray"):
+            self.assertFalse(hasattr(nanovdb, name), name)
+        self.assertEqual(nanovdb.GridClass.LevelSet.name, "LevelSet")
+        self.assertEqual(nanovdb.GridType.Vec3f.name, "Vec3f")
+
 
 class TestGridHandle(unittest.TestCase):
     def test_bool(self):

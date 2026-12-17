@@ -341,8 +341,11 @@ void defineGrid(nb::module_& m)
              "blind data when the HasLongGridName flag is set, falling "
              "back to the in-header buffer otherwise. Use shortGridName() "
              "if you specifically want the truncated 255-byte header copy.")
-        .def("memUsage", &GridData::memUsage,
-             "Byte size of this grid header.")
+        // GridData::memUsage is static in C++; .def would bind it as a method
+        // taking no self, so grid.memUsage() would raise TypeError.
+        .def_static("memUsage", &GridData::memUsage,
+             "Byte size of the grid header (sizeof(GridData)), not of the whole "
+             "grid: use gridSize() for that.")
         .def("worldBBox", &GridData::worldBBox,
              "World-space bounding box of active voxels.")
         .def("indexBBox", &GridData::indexBBox,
@@ -496,8 +499,7 @@ void defineGridBlindData(nb::module_& m)
         .value("AttributeArray", GridBlindDataClass::AttributeArray)
         .value("GridName",       GridBlindDataClass::GridName)
         .value("ChannelArray",   GridBlindDataClass::ChannelArray)
-        .value("End",            GridBlindDataClass::End)
-        .export_values();
+        .value("End",            GridBlindDataClass::End);
 
     nb::enum_<GridBlindDataSemantic>(m, "GridBlindDataSemantic",
         "Fine-grained role of a blind-data channel: PointPosition, "
@@ -515,8 +517,7 @@ void defineGridBlindData(nb::module_& m)
         .value("LevelSet",      GridBlindDataSemantic::LevelSet)
         .value("FogVolume",     GridBlindDataSemantic::FogVolume)
         .value("Staggered",     GridBlindDataSemantic::Staggered)
-        .value("End",           GridBlindDataSemantic::End)
-        .export_values();
+        .value("End",           GridBlindDataSemantic::End);
 
     nb::class_<GridBlindMetaData>(m, "GridBlindMetaData",
                                   "Sidecar metadata for one blind-data channel attached to a Grid.")
@@ -1089,7 +1090,6 @@ NB_MODULE(nanovdb, m)
         .value("Vec3u16", GridType::Vec3u16)
         .value("UInt8", GridType::UInt8)
         .value("End", GridType::End)
-        .export_values()
         .def("__repr__", [](const GridType& gridType) {
             char str[strlen<GridType>()];
             toStr(str, gridType);
@@ -1111,7 +1111,6 @@ NB_MODULE(nanovdb, m)
         .value("IndexGrid", GridClass::IndexGrid)
         .value("TensorGrid", GridClass::TensorGrid)
         .value("End", GridClass::End)
-        .export_values()
         .def("__repr__", [](const GridClass& gridClass) {
             char str[strlen<GridClass>()];
             toStr(str, gridClass);
@@ -1123,6 +1122,11 @@ NB_MODULE(nanovdb, m)
     nb::module_ mathModule = m.def_submodule("math");
     mathModule.doc() = "A submodule that implements math functions";
     defineMathModule(mathModule);
+    // Mirror the aliases NanoVDB C++ declares in namespace nanovdb
+    // (math/Math.h: using math::Coord; using Vec3f = math::Vec3<float>; ...),
+    // so nanovdb.Vec3f is the math class, as nanovdb::Vec3f is in C++.
+    for (const char* name : {"Coord", "Vec3f", "Vec3d", "Vec4f", "Vec4d", "Vec4i", "CoordBBox", "Vec3dBBox"})
+        m.attr(name) = mathModule.attr(name);
 
     definePointTypes(m);
 
