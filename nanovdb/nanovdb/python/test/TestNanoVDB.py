@@ -21,6 +21,14 @@ import gc
 import tempfile
 
 
+def build_nano_grid(buildGridClass, background, name, gridClass, func, bbox):
+    """The C++ idiom: fill a tools::build::Grid with func over bbox, then
+    convert it with tools::createNanoGrid."""
+    grid = buildGridClass(background, name, gridClass)
+    grid(func, bbox)
+    return nanovdb.tools.createNanoGrid(grid)
+
+
 class TestVersion(unittest.TestCase):
     def test_operators(self):
         currentVersion = nanovdb.Version()
@@ -978,8 +986,7 @@ class TestTreeNodeWalking(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy not installed")
         empty_bbox = nanovdb.math.CoordBBox()  # default-constructed = empty
-        empty_h = nanovdb.tools.createFloatGrid(
-            0.0, "empty", nanovdb.GridClass.Unknown,
+        empty_h = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "empty", nanovdb.GridClass.Unknown,
             lambda ijk: 0.0, empty_bbox)
         bulk = empty_h.grid().leafValues()
         self.assertEqual(bulk.shape, (0, 512))
@@ -1144,8 +1151,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         # The fully covered 8^3 regions of a 21^3 cube become active tiles.
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(125), nanovdb.math.Coord(145))
-        return nanovdb.tools.createFloatGrid(
-            0.0, "cube", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        return build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "cube", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
 
     def test_build_rejects_incompatible_grids(self):
         cube = self._make_cube_with_active_tiles().grid()
@@ -1269,8 +1275,7 @@ class TestVoxelBlockManager(unittest.TestCase):
         # would make the C++ kernel's intersection length underflow.
         import numpy as np
         bbox = nanovdb.math.CoordBBox(nanovdb.math.Coord(0), nanovdb.math.Coord(0))
-        src = nanovdb.tools.createFloatGrid(
-            0.0, "one", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        src = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "one", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
         g = nanovdb.tools.createNanoGridOnIndex(src.grid()).grid()
         with self.assertRaises(ValueError):
             nanovdb.tools.decodeInverseMaps(
@@ -1709,8 +1714,7 @@ class TestDeviceGridHandle(unittest.TestCase):
 
     def test_small_handles_sharing_pages(self):
         # Small host buffers share pages; each is pinned separately.
-        empty = nanovdb.tools.createFloatGrid(
-            0.0, "empty", nanovdb.GridClass.Unknown, lambda ijk: 1.0, nanovdb.math.CoordBBox()
+        empty = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "empty", nanovdb.GridClass.Unknown, lambda ijk: 1.0, nanovdb.math.CoordBBox()
         )
         with tempfile.TemporaryDirectory() as tmp:
             fileName = os.path.join(tmp, "empty.nvdb")
@@ -2027,12 +2031,59 @@ class TestSampler(unittest.TestCase):
 
 
 class TestCreateNanoGrid(unittest.TestCase):
+    def test_build_grid_call_skips_background(self):
+        g = nanovdb.tools.build.FloatGrid(0.0, "half", nanovdb.GridClass.FogVolume)
+        g(lambda ijk: 2.0 if ijk.x < 2 else 0.0,
+          nanovdb.math.CoordBBox((0, 0, 0), (3, 3, 3)))
+        self.assertEqual(g.getValue((1, 3, 3)), 2.0)
+        self.assertFalse(g.isActive((2, 0, 0)))
+        ng = nanovdb.tools.createNanoGrid(g).grid()
+        self.assertEqual(ng.activeVoxelCount(), 2 * 4 * 4)
+        self.assertEqual(ng.gridName(), "half")
+        self.assertEqual(ng.gridClass(), nanovdb.GridClass.FogVolume)
+
+    def test_build_grid_call_reraises(self):
+        def func(ijk):
+            if ijk == nanovdb.math.Coord(5, 5, 5):
+                raise ValueError("bad voxel")
+            return 1.0
+        g = nanovdb.tools.build.FloatGrid(0.0)
+        with self.assertRaisesRegex(ValueError, "bad voxel"):
+            g(func, nanovdb.math.CoordBBox((0, 0, 0), (15, 15, 15)))
+        with self.assertRaises(TypeError):
+            g(lambda ijk: "not a float", nanovdb.math.CoordBBox((0, 0, 0), (1, 1, 1)))
+
+    def test_create_nano_grid_from_nano_grid(self):
+        src = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Double, radius=10.0).grid()
+        copy = nanovdb.tools.createNanoGrid(src, cMode=nanovdb.CheckMode.Full).grid()
+        self.assertIsInstance(copy, nanovdb.DoubleGrid)
+        self.assertEqual(copy.activeVoxelCount(), src.activeVoxelCount())
+        self.assertEqual(copy.indexBBox(), src.indexBBox())
+        acc_src, acc_copy = src.getAccessor(), copy.getAccessor()
+        for ijk in [(0, 0, 10), (3, -4, 8), (20, 20, 20)]:
+            self.assertEqual(acc_copy.getValue(ijk), acc_src.getValue(ijk))
+
+    def test_create_nano_grid_keeps_build_value_type(self):
+        g = nanovdb.tools.build.Vec4dGrid(nanovdb.math.Vec4d(0.0))
+        g.setValue((1, 2, 3), nanovdb.math.Vec4d(1.0, 2.0, 3.0, 4.0))
+        ng = nanovdb.tools.createNanoGrid(g).grid()
+        self.assertEqual(ng.gridType(), nanovdb.GridType.Vec4d)
+        self.assertEqual(ng.getAccessor().getValue((1, 2, 3)),
+                         nanovdb.math.Vec4d(1.0, 2.0, 3.0, 4.0))
+        with self.assertRaises(TypeError):
+            nanovdb.tools.createNanoGrid(None)
+
+    def test_python_only_constructors_are_gone(self):
+        # C++ has build::Grid::operator() and tools::createNanoGrid only.
+        for name in ("createFloatGrid", "createDoubleGrid", "createInt32Grid", "createVec3fGrid"):
+            self.assertFalse(hasattr(nanovdb.tools, name), name)
+        self.assertFalse(hasattr(nanovdb.tools.build.FloatGrid, "toNanoVDB"))
+
     def test_create_float_nano_grid(self):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(2 * 4 - 1)
         )
-        handle = nanovdb.tools.createFloatGrid(
-            0.0, "test_float", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox
+        handle = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "test_float", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox
         )
         self.assertEqual(handle.gridCount(), 1)
         for i in range(handle.gridCount()):
@@ -2049,8 +2100,7 @@ class TestCreateNanoGrid(unittest.TestCase):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(2 * 4 - 1)
         )
-        handle = nanovdb.tools.createDoubleGrid(
-            0.0, "test_double", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox
+        handle = build_nano_grid(nanovdb.tools.build.DoubleGrid, 0.0, "test_double", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox
         )
         self.assertEqual(handle.gridCount(), 1)
         for i in range(handle.gridCount()):
@@ -2067,8 +2117,7 @@ class TestCreateNanoGrid(unittest.TestCase):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(2 * 4 - 1)
         )
-        handle = nanovdb.tools.createInt32Grid(
-            0, "test_int", nanovdb.GridClass.Unknown, lambda ijk: 1, bbox
+        handle = build_nano_grid(nanovdb.tools.build.Int32Grid, 0, "test_int", nanovdb.GridClass.Unknown, lambda ijk: 1, bbox
         )
         self.assertEqual(handle.gridCount(), 1)
         for i in range(handle.gridCount()):
@@ -2085,8 +2134,7 @@ class TestCreateNanoGrid(unittest.TestCase):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(2 * 4 - 1)
         )
-        handle = nanovdb.tools.createVec3fGrid(
-            nanovdb.math.Vec3f(0.0),
+        handle = build_nano_grid(nanovdb.tools.build.Vec3fGrid, nanovdb.math.Vec3f(0.0),
             "test_vec3f",
             nanovdb.GridClass.Unknown,
             lambda ijk: nanovdb.math.Vec3f(1.0),
@@ -2400,7 +2448,7 @@ class TestGridStats(unittest.TestCase):
         g = nanovdb.tools.build.FloatGrid(0.0, "stats", nanovdb.GridClass.FogVolume)
         for i in range(5):
             g.setValue(nanovdb.math.Coord(i, 0, 0), float(i + 1))
-        return g.toNanoVDB(sMode=nanovdb.tools.StatsMode.All)
+        return nanovdb.tools.createNanoGrid(g, sMode=nanovdb.tools.StatsMode.All)
 
     def test_extrema_default_and_add(self):
         ex = nanovdb.tools.FloatExtrema()
@@ -2455,7 +2503,7 @@ class TestGridStats(unittest.TestCase):
         g = nanovdb.tools.build.FloatGrid(0.0)
         for i in range(3):
             g.setValue(nanovdb.math.Coord(i, 0, 0), float(i + 10))
-        h = g.toNanoVDB(sMode=nanovdb.tools.StatsMode.Disable)
+        h = nanovdb.tools.createNanoGrid(g, sMode=nanovdb.tools.StatsMode.Disable)
         ng = h.grid()
         nanovdb.tools.updateGridStats(ng, nanovdb.tools.StatsMode.All)
         # checkGrid still passes after writing stats.
@@ -2468,8 +2516,7 @@ class TestGridStats(unittest.TestCase):
         # accepted because it only touches node bounding boxes.
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(4))
-        h_float = nanovdb.tools.createFloatGrid(
-            0.0, "src", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        h_float = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "src", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
         h_index = nanovdb.tools.createNanoGridOnIndex(h_float.grid())
         ng = h_index.grid()
         with self.assertRaises(ValueError):
@@ -2488,8 +2535,7 @@ class TestGridValidate(unittest.TestCase):
     def _good_handle(self):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(3))
-        return nanovdb.tools.createFloatGrid(
-            0.0, "v", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        return build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "v", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
 
     def test_checkGrid_on_valid_grid(self):
         h = self._good_handle()
@@ -2544,8 +2590,7 @@ class TestGridChecksum(unittest.TestCase):
     def _handle(self):
         bbox = nanovdb.math.CoordBBox(
             nanovdb.math.Coord(0), nanovdb.math.Coord(3))
-        return nanovdb.tools.createFloatGrid(
-            0.0, "cs", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
+        return build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "cs", nanovdb.GridClass.Unknown, lambda ijk: 1.0, bbox)
 
     def test_eval_then_update_then_validate(self):
         h = self._handle()
@@ -2676,12 +2721,12 @@ class TestBuildGrid(unittest.TestCase):
         self.assertEqual(g.getValue(ijk), 3.5)
         self.assertTrue(g.isActive(ijk))
 
-    def test_tonanovdb_roundtrip(self):
+    def test_create_nano_grid_roundtrip(self):
         g = nanovdb.tools.build.FloatGrid(0.0, "trip", nanovdb.GridClass.FogVolume)
         g.setValue(nanovdb.math.Coord(0, 0, 0), 1.0)
         g.setValue(nanovdb.math.Coord(1, 0, 0), 2.0)
         g.setValue(nanovdb.math.Coord(2, 0, 0), 3.0)
-        h = g.toNanoVDB()
+        h = nanovdb.tools.createNanoGrid(g)
         self.assertEqual(h.gridCount(), 1)
         ng = h.grid()
         self.assertEqual(ng.gridType(), nanovdb.GridType.Float)
@@ -2689,13 +2734,13 @@ class TestBuildGrid(unittest.TestCase):
         self.assertEqual(ng.gridName(), "trip")
         self.assertEqual(ng.activeVoxelCount(), 3)
 
-    def test_tonanovdb_does_not_consume_source(self):
-        # Source build::Grid must remain usable after .toNanoVDB().
+    def test_create_nano_grid_does_not_consume_source(self):
+        # Source build::Grid must remain usable after createNanoGrid.
         g = nanovdb.tools.build.FloatGrid(0.0)
         g.setValue(nanovdb.math.Coord(0, 0, 0), 1.0)
-        _ = g.toNanoVDB()
+        _ = nanovdb.tools.createNanoGrid(g)
         g.setValue(nanovdb.math.Coord(1, 0, 0), 2.0)
-        h2 = g.toNanoVDB()
+        h2 = nanovdb.tools.createNanoGrid(g)
         self.assertEqual(h2.grid().activeVoxelCount(), 2)
 
     def test_int32_build_grid(self):
@@ -2704,7 +2749,7 @@ class TestBuildGrid(unittest.TestCase):
         g.setValue(nanovdb.math.Coord(1, 1, 1), -7)
         self.assertEqual(g.getValue(nanovdb.math.Coord(0, 0, 0)), 42)
         self.assertEqual(g.getValue(nanovdb.math.Coord(1, 1, 1)), -7)
-        h = g.toNanoVDB()
+        h = nanovdb.tools.createNanoGrid(g)
         self.assertEqual(h.grid().gridType(), nanovdb.GridType.Int32)
         self.assertEqual(h.grid().activeVoxelCount(), 2)
 
@@ -2714,14 +2759,14 @@ class TestBuildGrid(unittest.TestCase):
         v = nanovdb.math.Vec3f(1.0, 2.0, 3.0)
         g.setValue(nanovdb.math.Coord(0, 0, 0), v)
         self.assertEqual(g.getValue(nanovdb.math.Coord(0, 0, 0)), v)
-        h = g.toNanoVDB()
+        h = nanovdb.tools.createNanoGrid(g)
         self.assertEqual(h.grid().gridType(), nanovdb.GridType.Vec3f)
 
     def test_set_transform(self):
         g = nanovdb.tools.build.FloatGrid(0.0)
         g.setTransform(scale=0.5, translation=nanovdb.math.Vec3d(1.0, 2.0, 3.0))
         g.setValue(nanovdb.math.Coord(0, 0, 0), 1.0)
-        h = g.toNanoVDB()
+        h = nanovdb.tools.createNanoGrid(g)
         ng = h.grid()
         vs = ng.voxelSize()
         self.assertAlmostEqual(vs[0], 0.5)
@@ -2903,8 +2948,7 @@ class TestSamplerGradient(unittest.TestCase):
         self.assertFalse(hasattr(tc, "gradient"))
         self.assertFalse(hasattr(tc, "zeroCrossing"))
         bbox = nanovdb.math.CoordBBox(nanovdb.math.Coord(0), nanovdb.math.Coord(7))
-        int_grid = nanovdb.tools.createInt32Grid(
-            0, "ints", nanovdb.GridClass.Unknown, lambda ijk: 1, bbox
+        int_grid = build_nano_grid(nanovdb.tools.build.Int32Grid, 0, "ints", nanovdb.GridClass.Unknown, lambda ijk: 1, bbox
         ).grid()
         int_sampler = nanovdb.math.createTrilinearSampler(int_grid)
         self.assertFalse(hasattr(int_sampler, "gradient"))

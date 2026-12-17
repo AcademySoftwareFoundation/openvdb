@@ -9,14 +9,13 @@ namespace nb = nanobind;
 
 namespace pynanovdb {
 
-template<typename BuildT> void defineCreateNanoGrid(nb::module_& m, const char* name);
-
 #ifdef NANOVDB_USE_OPENVDB
 template<typename BufferT> void defineOpenToNanoVDB(nb::module_& m);
 #endif
 
 /// @brief Bind the AbsDiff / RelDiff quantization oracle classes and the
-///        polymorphic createNanoGridFp4 / Fp8 / Fp16 / FpN / Index / OnIndex
+///        createNanoGrid overloads (destination BuildT = source BuildT,
+///        one overload per source type), and the polymorphic createNanoGridFp4 / Fp8 / Fp16 / FpN / Index / OnIndex
 ///        free functions on the nanovdb.tools submodule. Sources accepted
 ///        include both NanoGrid<SrcBuildT> and tools::build::Grid<SrcBuildT>:
 ///        the quantized createNanoGridFp* / FpN paths accept float only

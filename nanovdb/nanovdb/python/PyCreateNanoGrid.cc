@@ -4,7 +4,6 @@
 #include "PyTyped.h"
 
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/function.h>
 #ifdef NANOVDB_USE_OPENVDB
 #include <nanobind/stl/shared_ptr.h>
 #endif
@@ -24,26 +23,25 @@ namespace pynanovdb {
 
 namespace {
 
-template<typename BuildT>
-GridHandle<HostBuffer> createNanoGridFromFunc(const BuildT&                                       background,
-                                              const std::string&                                  name,
-                                              GridClass                                           gridClass,
-                                              const std::function<BuildT(const nanovdb::Coord&)>& func,
-                                              const CoordBBox&                                    bbox)
+// tools::createNanoGrid(srcGrid, sMode, cMode, verbose) with DstBuildT left at
+// its C++ default, the source's own BuildT. One overload per source type.
+template<typename SrcGridT>
+void defineCreateNanoGridOverload(nb::module_& m)
 {
-    nanovdb::tools::build::Grid<BuildT> srcGrid(background, name, gridClass);
-    srcGrid(func, bbox);
-    return nanovdb::tools::createNanoGrid(srcGrid);
+    m.def("createNanoGrid",
+        [](const SrcGridT& srcGrid, tools::StatsMode sMode, CheckMode cMode, int verbose) {
+            return tools::createNanoGrid(srcGrid, sMode, cMode, verbose);
+        },
+        nb::call_guard<nb::gil_scoped_release>(),
+        "srcGrid"_a, "sMode"_a = tools::StatsMode::Default,
+        "cMode"_a = CheckMode::Default, "verbose"_a = 0,
+        "Convert srcGrid (a nanovdb.tools.build grid or a NanoGrid) into a "
+        "NanoGrid of the same value type and return its GridHandle. The "
+        "source is unchanged. For quantized or index destinations use "
+        "createNanoGridFp4 / Fp8 / Fp16 / FpN / Half / Index / OnIndex.");
 }
 
 } // namespace
-
-template<typename BuildT> void defineCreateNanoGrid(nb::module_& m, const char* name)
-{
-    m.def(name, &createNanoGridFromFunc<BuildT>, nb::call_guard<nb::gil_scoped_release>(), "background"_a, "name"_a, "gridClass"_a, "func"_a, "bbox"_a,
-          "Construct a NanoGrid by evaluating func(Coord) over every voxel in bbox. "
-          "Returns a GridHandle owning the freshly-built grid.");
-}
 
 template<typename BufferT> void defineOpenToNanoVDB([[maybe_unused]] nb::module_& m)
 {
@@ -377,6 +375,16 @@ private:
 
 void defineCreateNanoGridConversions(nb::module_& toolsModule)
 {
+    // ------ createNanoGrid: same value type as the source ------
+#define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum) \
+    defineCreateNanoGridOverload<tools::build::Grid<T>>(toolsModule);
+#define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) \
+    defineCreateNanoGridOverload<tools::build::Grid<T>>(toolsModule);
+#include "BuildTypes.def"
+#define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) \
+    defineCreateNanoGridOverload<NanoGrid<T>>(toolsModule);
+#include "BuildTypes.def"
+
     // ------ Oracle classes ------
     nb::class_<tools::AbsDiff>(toolsModule, "AbsDiff",
         "Compression oracle for FpN: accept the approximation when "
@@ -414,7 +422,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
             return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp4>(src, sMode, cMode, ditherOn, verbose,
                                           "createNanoGridFp4"));
         },
-        "src"_a, "sMode"_a = tools::StatsMode::Default,
+        "srcGrid"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "Quantize a NanoGrid<float> or nanovdb.tools.build.FloatGrid into a "
         "NanoGrid<Fp4> (4 bits per voxel). ditherOn adds sub-quantum "
@@ -426,7 +434,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
             return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp8>(src, sMode, cMode, ditherOn, verbose,
                                           "createNanoGridFp8"));
         },
-        "src"_a, "sMode"_a = tools::StatsMode::Default,
+        "srcGrid"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "Quantize a NanoGrid<float> or nanovdb.tools.build.FloatGrid into a NanoGrid<Fp8> (8 bits "
         "per voxel). ditherOn adds sub-quantum noise.");
@@ -437,7 +445,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
             return asTyped<GridHandle<HostBuffer>>(createNanoGridFpX<Fp16>(src, sMode, cMode, ditherOn, verbose,
                                            "createNanoGridFp16"));
         },
-        "src"_a, "sMode"_a = tools::StatsMode::Default,
+        "srcGrid"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "Quantize a NanoGrid<float> or nanovdb.tools.build.FloatGrid into a NanoGrid<Fp16> (16 bits "
         "per voxel). ditherOn adds sub-quantum noise.");
@@ -447,7 +455,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
         [](TypedHandle<HalfSourceGrid> src, tools::StatsMode sMode, CheckMode cMode, int verbose) {
             return asTyped<GridHandle<HostBuffer>>(createNanoGridHalf(src, sMode, cMode, verbose));
         },
-        "src"_a, "sMode"_a = tools::StatsMode::Default,
+        "srcGrid"_a, "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "verbose"_a = 0,
         "Convert a FloatGrid, DoubleGrid or matching nanovdb.tools.build "
         "grid into a NanoGrid<Half> (IEEE 754 half precision, 16 bits per "
@@ -468,7 +476,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
            tools::StatsMode sMode, CheckMode cMode, bool ditherOn, int verbose) {
             return asTyped<GridHandle<HostBuffer>>(createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose));
         },
-        "src"_a, "oracle"_a = tools::AbsDiff(),
+        "srcGrid"_a, "oracle"_a = tools::AbsDiff(),
         "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "Quantize a NanoGrid<float> or nanovdb.tools.build.FloatGrid into a NanoGrid<FpN> (variable "
@@ -481,7 +489,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
            tools::StatsMode sMode, CheckMode cMode, bool ditherOn, int verbose) {
             return asTyped<GridHandle<HostBuffer>>(createNanoGridFpNImpl(src, oracle, sMode, cMode, ditherOn, verbose));
         },
-        "src"_a, "oracle"_a,
+        "srcGrid"_a, "oracle"_a,
         "sMode"_a = tools::StatsMode::Default,
         "cMode"_a = CheckMode::Default, "ditherOn"_a = false, "verbose"_a = 0,
         "FpN overload accepting a RelDiff oracle for relative error.");
@@ -494,7 +502,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
                 src, channels, includeStats, includeTiles, verbose,
                 "createNanoGridIndex"));
         },
-        "src"_a, "channels"_a = 0u, "includeStats"_a = true,
+        "srcGrid"_a, "channels"_a = 0u, "includeStats"_a = true,
         "includeTiles"_a = true, "verbose"_a = 0,
         "Convert a source grid into a NanoGrid<ValueIndex>. Every voxel "
         "(active or inactive) gets a unique uint64 sequential index, with "
@@ -507,7 +515,7 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
                 src, channels, includeStats, includeTiles, verbose,
                 "createNanoGridOnIndex"));
         },
-        "src"_a, "channels"_a = 0u, "includeStats"_a = true,
+        "srcGrid"_a, "channels"_a = 0u, "includeStats"_a = true,
         "includeTiles"_a = true, "verbose"_a = 0,
         "Convert a source grid into a NanoGrid<ValueOnIndex>. Only the "
         "active voxels get a sequential index — the canonical input to "
@@ -557,10 +565,6 @@ void defineCreateNanoGridConversions(nb::module_& toolsModule)
              "BuildT, including any channels declared via addBlindData(). "
              "Each call bakes a fresh grid.");
 }
-
-#define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) \
-    template void defineCreateNanoGrid<T>(nb::module_&, const char*);
-#include "BuildTypes.def"
 
 template void defineOpenToNanoVDB<HostBuffer>(nb::module_&);
 

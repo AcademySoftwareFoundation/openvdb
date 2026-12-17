@@ -6,9 +6,9 @@ nanovdb.tools.build.<Suffix>Grid is the mutable CPU grid builder
 that mirrors nanovdb::tools::build::Grid<T>. This example shows the
 three construction loops you'll typically reach for (setValue
 directly, the cached ValueAccessor, and the thread-safe
-WriteAccessor), then bakes each build grid into a host NanoGrid via
-.toNanoVDB() and reads it back through the regular polymorphic
-handle.grid() API.
+WriteAccessor), then converts each build grid into a host NanoGrid
+with nanovdb.tools.createNanoGrid, as in C++, and reads it back
+through the regular polymorphic handle.grid() API.
 
 Run with: python build_grid.py
 """
@@ -64,15 +64,16 @@ def main():
         print(f"=== {g.getName()} ===")
         print(f"  nodeCount (leaf, lower, upper) = {g.nodeCount()}")
 
-        # Bake into a host NanoGrid<float>.
-        handle = g.toNanoVDB(sMode=nanovdb.tools.StatsMode.All)
+        # Convert into a host NanoGrid<float>.
+        handle = nanovdb.tools.createNanoGrid(
+            g, sMode=nanovdb.tools.StatsMode.All)
         ng = handle.grid()
-        print(f"  baked NanoGrid: type={ng.gridType()}, "
+        print(f"  NanoGrid: type={ng.gridType()}, "
               f"active={ng.activeVoxelCount()}, "
               f"worldBBox={ng.worldBBox()}")
 
-        # The build grid is left untouched — we can bake again.
-        handle2 = g.toNanoVDB()
+        # The build grid is left untouched, so it can be converted again.
+        handle2 = nanovdb.tools.createNanoGrid(g)
         assert handle2.grid().activeVoxelCount() == ng.activeVoxelCount()
 
 

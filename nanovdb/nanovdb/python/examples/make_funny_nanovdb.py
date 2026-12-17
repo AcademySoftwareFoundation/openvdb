@@ -3,8 +3,9 @@
 """Build a level set from a Python function evaluated at every voxel.
 
 Python port of ex_make_funny_nanovdb: a trigonometric interference
-pattern is CSG-intersected with a sphere and clamped to a narrow band,
-using the functor-based nanovdb.tools.createFloatGrid factory. The
+pattern is CSG-intersected with a sphere and clamped to a narrow band.
+As in C++, a tools.build.FloatGrid is called with the function and a
+bbox, then converted with tools.createNanoGrid. The
 callback is one Python call per voxel in the bbox, so this port uses a
 65^3 domain (~275k calls, a few seconds) where the C++ original fills
 [-500,500]^3 — scale `SIZE` up only if you are willing to wait.
@@ -37,8 +38,10 @@ def main():
     bbox = nanovdb.math.CoordBBox(nanovdb.math.Coord(-SIZE),
                                   nanovdb.math.Coord(SIZE))
     print(f"Evaluating funny() over {bbox} ...")
-    handle = nanovdb.tools.createFloatGrid(
-        BACKGROUND, "funny", nanovdb.GridClass.LevelSet, funny, bbox)
+    builder = nanovdb.tools.build.FloatGrid(
+        BACKGROUND, "funny", nanovdb.GridClass.LevelSet)
+    builder(funny, bbox)
+    handle = nanovdb.tools.createNanoGrid(builder)
 
     grid = handle.grid()
     print(f"activeVoxelCount = {grid.activeVoxelCount()}")

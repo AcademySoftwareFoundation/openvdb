@@ -37,10 +37,6 @@ void defineToolsModule(nb::module_& m)
 
     definePrimitives(m);
 
-#define NANOVDB_PY_FOR_EACH_SAMPLEABLE_BUILDT(T, Suffix) \
-    defineCreateNanoGrid<T>(m, "create" #Suffix "Grid");
-#include "BuildTypes.def"
-
 #ifdef NANOVDB_USE_OPENVDB
     defineOpenToNanoVDB<HostBuffer>(m);
     defineNanoToOpenVDB<HostBuffer>(m);

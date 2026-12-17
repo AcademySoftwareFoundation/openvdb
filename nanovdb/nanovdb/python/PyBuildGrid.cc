@@ -3,6 +3,7 @@
 #include "PyBuildGrid.h"
 
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/function.h>
 #include <nanobind/stl/string.h>
 
 #include <nanovdb/NanoVDB.h>
@@ -11,7 +12,13 @@
 #include <nanovdb/tools/GridBuilder.h>
 
 #include <array>
+#include <atomic>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -19,15 +26,26 @@ using namespace nanovdb;
 
 namespace pynanovdb {
 
+namespace {
+
+// build::Grid<BuildT>::operator() compares each value with the background,
+// so C++ can only instantiate it for value types with operator!= (math::Rgba8
+// has none).
+template<typename T, typename = void>
+struct HasNotEqual : std::false_type {};
+template<typename T>
+struct HasNotEqual<T, std::void_t<decltype(std::declval<const T&>() != std::declval<const T&>())>>
+    : std::true_type {};
+
+} // namespace
+
 // Bind nanovdb::tools::build::Grid<BuildT> together with its
-// ValueAccessor<BuildT> and Tree<BuildT>::WriteAccessor proxies, plus a
-// .toNanoVDB() shortcut that bakes the build grid into a host NanoGrid
-// via tools::createNanoGrid.
+// ValueAccessor<BuildT> and Tree<BuildT>::WriteAccessor proxies. A build grid
+// becomes a NanoGrid through nanovdb.tools.createNanoGrid, as in C++.
 //
 // One instantiation per scalar and vector BuildT in BuildTypes.def. All three
-// classes live under the nanovdb.tools.build submodule; the Python class names
-// mirror the existing typed-grid naming so nanovdb.tools.build.FloatGrid is the
-// mutable counterpart of the read-only nanovdb.FloatGrid.
+// classes live under the nanovdb.tools.build submodule and carry the C++
+// aliases' names: nanovdb.tools.build.FloatGrid is tools::build::FloatGrid.
 template<typename BuildT>
 static void defineBuildGrid(nb::module_& m,
                             const char*  gridName,
@@ -41,10 +59,12 @@ static void defineBuildGrid(nb::module_& m,
     using ValueT    = typename GridT::ValueType;
 
     // ----- build::Grid<BuildT> -----
-    nb::class_<GridT>(m, gridName,
+    nb::class_<GridT> gridClass(m, gridName,
         "Mutable host-side grid builder for this BuildT. Write voxels via "
-        "setValue / getAccessor / getWriteAccessor, then call toNanoVDB() "
-        "to bake a frozen NanoGrid GridHandle.")
+        "setValue / getAccessor / getWriteAccessor or by calling the grid "
+        "with a function and a bbox, then pass it to "
+        "nanovdb.tools.createNanoGrid to make a NanoGrid.");
+    gridClass
         .def(nb::init<const ValueT&, const std::string&, GridClass>(),
             "background"_a,
             "name"_a      = std::string(""),
@@ -127,25 +147,50 @@ static void defineBuildGrid(nb::module_& m,
             "buffers changes into a private root and merges them into the "
             "parent grid on destruction (or on an explicit merge() call). "
             "Held by nanobind on the heap so the accessor's internal "
-            "references stay valid.")
-        // Baking a large grid is the most expensive operation on this
-        // class; release the GIL so other Python threads can run during
-        // the conversion (the lambda only touches C++ state).
-        .def("toNanoVDB",
-            [](const GridT& self,
-               tools::StatsMode sMode,
-               CheckMode        cMode,
-               int              verbose) {
-                return tools::createNanoGrid<GridT, BuildT, HostBuffer>(
-                    self, sMode, cMode, verbose);
+            "references stay valid.");
+
+    // C++ operator()(func, bbox) evaluates func at every voxel of bbox on
+    // worker threads and inserts the values that differ from the background.
+    // Each call of func takes the GIL. An exception from func stops further
+    // calls and is re-raised once the workers finish: a worker thread must
+    // not throw when util::forEach runs on std::thread. The C++ delta
+    // parameter is unused there, so it is not bound.
+    if constexpr (HasNotEqual<ValueT>::value) {
+        gridClass.def("__call__",
+            [](GridT& self,
+               const std::function<ValueT(const Coord&)>& func,
+               const CoordBBox& bbox) {
+                const ValueT       background = self.mRoot.background();
+                std::exception_ptr error;
+                std::mutex         errorMutex;
+                std::atomic<bool>  failed{false};
+                self([&](const Coord& ijk) -> ValueT {
+                    if (failed.load(std::memory_order_relaxed)) return background;
+                    auto fail = [&](std::exception_ptr e) {
+                        std::lock_guard<std::mutex> lock(errorMutex);
+                        if (!error) error = e;
+                        failed.store(true, std::memory_order_relaxed);
+                        return background;
+                    };
+                    try {
+                        return func(ijk);
+                    } catch (const nb::cast_error&) {
+                        return fail(std::make_exception_ptr(nb::type_error(
+                            "func returned a value of the wrong type for this grid")));
+                    } catch (...) {
+                        return fail(std::current_exception());
+                    }
+                }, bbox);
+                if (error) std::rethrow_exception(error);
             },
             nb::call_guard<nb::gil_scoped_release>(),
-            "sMode"_a   = tools::StatsMode::Default,
-            "cMode"_a   = CheckMode::Default,
-            "verbose"_a = 0,
-            "Bake this mutable grid into a host NanoGrid<BuildT> and "
-            "return its GridHandle. The build grid is unchanged. "
-            "Releases the GIL during conversion.");
+            "func"_a, "bbox"_a,
+            "Set every voxel ijk in bbox to func(ijk), leaving voxels where "
+            "func returns the background untouched. func runs on several "
+            "threads, one call at a time under the GIL. If func raises, the "
+            "remaining voxels are skipped and the exception is re-raised; "
+            "voxels already written stay in the grid.");
+    }
 
     // ----- build::ValueAccessor<BuildT> -----
     //
@@ -218,8 +263,8 @@ void defineBuildGridModule(nb::module_& toolsModule)
         "Mutable, voxel-by-voxel CPU grid builder mirroring "
         "nanovdb::tools::build::*. Construct a typed Grid (e.g. "
         "FloatGrid(0.0, 'mygrid')), populate it with setValue / "
-        "ValueAccessor / WriteAccessor, then call .toNanoVDB() to bake "
-        "a host NanoGrid handle.";
+        "ValueAccessor / WriteAccessor or by calling it with a function and "
+        "a bbox, then convert it with nanovdb.tools.createNanoGrid.";
 
     // X-macro instantiation over every writable BuildT: scalars (full
     // arithmetic) and vectors. Read-only special BuildTs (Boolean, Fp*,
