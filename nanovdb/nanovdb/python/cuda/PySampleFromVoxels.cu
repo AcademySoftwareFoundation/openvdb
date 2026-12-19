@@ -98,7 +98,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             if (numPoints == 0) return;
             DeviceGridScope        scope(grid, "sampleFromVoxels");
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, "sampleFromVoxels");
+            const cudaStream_t     s = scope.stream(stream);
             sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data());
             finish(s, "sampleFromVoxels");
         },
@@ -118,7 +118,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             if (numPoints == 0) return;
             DeviceGridScope        scope(grid, "sampleFromVoxels");
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, "sampleFromVoxels");
+            const cudaStream_t     s = scope.stream(stream);
             sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data(),
                                                                          gradients.data());
             finish(s, "sampleFromVoxels");

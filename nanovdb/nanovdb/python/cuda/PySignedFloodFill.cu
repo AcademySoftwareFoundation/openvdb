@@ -23,7 +23,7 @@ template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char*
         [](const DeviceGrid<BuildT>& grid, bool verbose, StreamArg stream) {
             DeviceGridScope        scope(grid, "signedFloodFill");
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, "signedFloodFill");
+            const cudaStream_t     s = scope.stream(stream);
             tools::cuda::signedFloodFill(grid.grid(), verbose, s);
             finish(s, "signedFloodFill");
         },

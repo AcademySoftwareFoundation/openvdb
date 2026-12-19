@@ -77,7 +77,7 @@ CrossingsT crossings(const DeviceGrid<BuildT>& grid, const RaysT& origins, const
         throw nb::value_error((std::string(caller) + ": the arrays must be on the grid's device").c_str());
     DeviceGridScope        scope(grid, caller);
     nb::gil_scoped_release release;
-    const cudaStream_t     s = toStream(stream, grid.device, caller);
+    const cudaStream_t     s = scope.stream(stream);
     auto                   hit = zeroed<bool>(n, s, caller);
     auto                   ijk = zeroed<int32_t>(3 * n, s, caller);
     auto                   val = zeroed<BuildT>(n, s, caller);
@@ -91,10 +91,10 @@ CrossingsT crossings(const DeviceGrid<BuildT>& grid, const RaysT& origins, const
             reinterpret_cast<int32_t*>(ijk.data()), reinterpret_cast<BuildT*>(val.data()), reinterpret_cast<float*>(tim.data()));
     }
     finish(s, caller); // the outputs are freed on the default stream, so the work must be done
-    return {DeviceArray::owning<bool>(std::move(hit), {n}, grid.device),
-            DeviceArray::owning<int32_t>(std::move(ijk), {n, 3}, grid.device),
-            DeviceArray::owning<BuildT>(std::move(val), {n}, grid.device),
-            DeviceArray::owning<float>(std::move(tim), {n}, grid.device)};
+    return {DeviceArray::owning<bool>(std::move(hit), {n}, grid.device, s, caller),
+            DeviceArray::owning<int32_t>(std::move(ijk), {n, 3}, grid.device, s, caller),
+            DeviceArray::owning<BuildT>(std::move(val), {n}, grid.device, s, caller),
+            DeviceArray::owning<float>(std::move(tim), {n}, grid.device, s, caller)};
 }
 
 constexpr const char* resultDoc =

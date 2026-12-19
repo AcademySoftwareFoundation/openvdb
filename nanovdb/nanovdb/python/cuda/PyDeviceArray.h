@@ -20,6 +20,7 @@
 #include <memory>
 #include <numeric> // for std::accumulate
 #include <stdexcept> // for std::logic_error
+#include <string>
 #include <type_traits> // for std::is_lvalue_reference_v
 #include <utility>
 #include <vector>
@@ -52,16 +53,17 @@ class DeviceArray
 {
 public:
     /// @brief Takes ownership of a device buffer (a nanovdb::cuda::Buffer of any
-    ///        element type and resource) holding T elements with @a shape. The
-    ///        buffer is freed on @a device's default stream.
-    /// @warning Work on the buffer's previous stream must be complete.
+    ///        element type and resource) holding T elements with @a shape, which
+    ///        work queued on @a stream writes. The buffer is freed on @a device's
+    ///        legacy default stream, after that work.
     template<typename T, typename BufferT>
-    static DeviceArray owning(BufferT&& buffer, std::vector<size_t> shape, int device)
+    static DeviceArray owning(BufferT&& buffer, std::vector<size_t> shape, int device, cudaStream_t stream,
+                              const std::string& caller)
     {
         static_assert(!std::is_lvalue_reference_v<BufferT>, "DeviceArray::owning takes the buffer by move");
         if (count(shape) * sizeof(T) > buffer.size_bytes()) throw std::logic_error("DeviceArray: shape exceeds the buffer");
         buffer.set_stream(cudaStream_t(0));
-        auto  owned = shareOnDevice(std::move(buffer), device);
+        auto  owned = shareOnDevice(std::move(buffer), device, stream, caller);
         void* data = owned->data();
         return DeviceArray(std::move(owned), data, std::move(shape), nanobind::dtype<T>(), typestrOf<T>(), device, false);
     }

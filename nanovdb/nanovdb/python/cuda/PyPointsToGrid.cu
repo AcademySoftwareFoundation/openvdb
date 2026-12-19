@@ -80,7 +80,7 @@ DeviceGridHandle build(int device, StreamArg stream, const char* caller, MakeT&&
     const cudaStream_t     s = toStream(stream, device, caller);
     auto                   handle = make(s);
     finish(s, caller);
-    return DeviceGridHandle(std::move(handle));
+    return DeviceGridHandle(std::move(handle), s, caller);
 }
 
 } // namespace

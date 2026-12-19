@@ -91,7 +91,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, bool verbose, StreamArg stream) {
             DeviceGridScope scope(grid, "isValid");
             nb::gil_scoped_release release;
-            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, toStream(stream, grid.device, "isValid"));
+            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, scope.stream(stream));
         },
         "grid"_a, "mode"_a, "verbose"_a = false, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.isValid: True iff the device grid passes "
@@ -106,7 +106,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {
             DeviceGridScope scope(grid, "evalChecksum");
             nb::gil_scoped_release release;
-            return nanovdb::tools::cuda::evalChecksum(gridData(grid), mode, toStream(stream, grid.device, "evalChecksum"));
+            return nanovdb::tools::cuda::evalChecksum(gridData(grid), mode, scope.stream(stream));
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.evalChecksum: the Checksum of the device "
@@ -116,7 +116,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {
             DeviceGridScope scope(grid, "validateChecksum");
             nb::gil_scoped_release release;
-            return nanovdb::tools::cuda::validateChecksum(gridData(grid), mode, toStream(stream, grid.device, "validateChecksum"));
+            return nanovdb::tools::cuda::validateChecksum(gridData(grid), mode, scope.stream(stream));
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.validateChecksum: True iff the device "
@@ -126,7 +126,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {
             DeviceGridScope scope(grid, "updateChecksum");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream, grid.device, "updateChecksum");
+            const cudaStream_t s = scope.stream(stream);
             nanovdb::tools::cuda::updateChecksum(gridData(grid), mode, s);
             finish(s, "updateChecksum");
         },
@@ -139,7 +139,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, StreamArg stream) {
             DeviceGridScope scope(grid, "updateChecksum");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream, grid.device, "updateChecksum");
+            const cudaStream_t s = scope.stream(stream);
             nanovdb::tools::cuda::updateChecksum(gridData(grid), s);
             finish(s, "updateChecksum");
         },
@@ -156,7 +156,7 @@ void defineDeviceGridChecks(nb::module_& m)
             }
             DeviceGridScope scope(grid, "setGridClass");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream, grid.device, "setGridClass");
+            const cudaStream_t s = scope.stream(stream);
             setGridClassKernel<<<1, 1, 0, s>>>(gridData(grid), gridClass);
             finish(s, "setGridClass"); // raise a kernel error here: updateChecksum exits on one
             nanovdb::tools::cuda::updateChecksum(gridData(grid), s); // keeps the checksum's mode
@@ -173,7 +173,7 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::tools::StatsMode mode, StreamArg stream) {
             DeviceGridScope scope(grid, "updateGridStats");
             nb::gil_scoped_release release;
-            const cudaStream_t s = toStream(stream, grid.device, "updateGridStats");
+            const cudaStream_t s = scope.stream(stream);
             callPyBuildT<UpdateGridStatsOp>(grid.type, grid, mode, s);
             finish(s, "updateGridStats");
         },

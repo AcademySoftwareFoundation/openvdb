@@ -14,10 +14,13 @@
 
 #include <cstddef> // for offsetof
 #include <cstdint> // for uintptr_t, uint32_t, uint64_t
+#include <cstdio> // for std::fprintf
 #include <memory> // for std::shared_ptr
+#include <mutex>
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
 #include <string>
-#include <utility> // for std::move
+#include <utility> // for std::move, std::pair
+#include <vector>
 
 namespace pynanovdb {
 
@@ -62,12 +65,93 @@ void onDevice(int device, F&& f) noexcept
     if (restore) cudaSetDevice(previous);
 }
 
-/// @brief Shares @a object, destroying it with @a device current, as the
-///        stream-ordered frees of its device buffers require.
-template<typename T>
-std::shared_ptr<T> shareOnDevice(T&& object, int device)
+/// @brief Reports a CUDA error on stderr, where nothing can raise.
+inline void reportCuda(cudaError_t err, const char* what) noexcept
 {
-    return std::shared_ptr<T>(new T(std::move(object)), [device](T* p) { onDevice(device, [p] { delete p; }); });
+    if (err == cudaSuccess) return;
+    cudaGetLastError();
+    std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(err));
+}
+
+/// @brief True for the legacy default stream, on which the bindings free device memory.
+inline bool isLegacyStream(cudaStream_t stream)
+{
+    return stream == cudaStream_t(0) || stream == cudaStreamLegacy;
+}
+
+/// @brief The streams whose work uses a device allocation, so that freeing it
+///        on the legacy default stream can wait for that work on the device.
+/// @details One reusable event per stream: recording again moves it to the
+///          stream's latest work. Work on the legacy default stream needs no
+///          event, since the free follows it there. A stream may be destroyed
+///          after recording; its event stays valid.
+class StreamUses
+{
+public:
+    StreamUses() = default;
+    StreamUses(const StreamUses&) = delete;
+    StreamUses& operator=(const StreamUses&) = delete;
+    ~StreamUses()
+    {
+        for (const auto& use : mEvents) reportCuda(cudaEventDestroy(use.second), "releasing device memory");
+    }
+
+    /// @brief Records the work queued so far on @a stream, on the current device.
+    void record(cudaStream_t stream, const std::string& caller)
+    {
+        if (isLegacyStream(stream)) return;
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto                        it = mEvents.begin();
+        while (it != mEvents.end() && it->first != stream) ++it;
+        if (it == mEvents.end()) {
+            cudaEvent_t event = nullptr;
+            checkCuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), caller);
+            it = mEvents.insert(mEvents.end(), {stream, event});
+        }
+        checkCuda(cudaEventRecord(it->second, stream), caller);
+    }
+
+    /// @brief As record, but if the event cannot be recorded, waits for @a stream instead.
+    void recordNoexcept(cudaStream_t stream, const char* caller) noexcept
+    {
+        try {
+            this->record(stream, caller);
+        } catch (const std::exception&) {
+            reportCuda(cudaStreamSynchronize(stream), caller);
+        }
+    }
+
+    /// @brief Makes the legacy default stream wait for every recorded use; never throws.
+    void waitOnLegacyStream() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        for (const auto& use : mEvents) reportCuda(cudaStreamWaitEvent(cudaStream_t(0), use.second, 0), "releasing device memory");
+    }
+
+private:
+    std::mutex                                         mMutex;
+    std::vector<std::pair<cudaStream_t, cudaEvent_t>> mEvents;
+};
+
+/// @brief Shares @a object, whose device buffers free on the legacy default
+///        stream, so that it is destroyed with @a device current and only
+///        after the work queued so far on @a stream, which produced it.
+template<typename T>
+std::shared_ptr<T> shareOnDevice(T&& object, int device, cudaStream_t stream, const std::string& caller)
+{
+    struct Owned
+    {
+        T          object;
+        StreamUses uses;
+    };
+    std::shared_ptr<Owned> owned(new Owned{std::move(object), {}}, [device](Owned* p) {
+        onDevice(device, [p] {
+            p->uses.waitOnLegacyStream();
+            delete p;
+        });
+    });
+    owned->uses.record(stream, caller);
+    return std::shared_ptr<T>(owned, &owned->object);
 }
 
 /// @brief A CUDA stream passed from Python as an int, for work on @a device.

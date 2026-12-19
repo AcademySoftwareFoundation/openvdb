@@ -80,9 +80,9 @@ void defineInject(nb::module_& m)
             requireSameDevice(caller, srcGrid, srcSidecar.device_id());
             requireSameDevice(caller, srcGrid, dstSidecar.device_id());
             DeviceGridScope          scope(srcGrid, caller);
-            waitFor(dstGrid, caller);
+            scope.add(dstGrid);
             nb::gil_scoped_release   release;
-            const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
+            const cudaStream_t       s = scope.stream(stream);
             requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0));
             requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0));
             using Op = nanovdb::util::cuda::InjectGridDataFunctor<nanovdb::ValueOnIndex, T>;
@@ -108,9 +108,9 @@ void defineInject(nb::module_& m)
             requireSameDevice(caller, srcGrid, srcSidecar.device_id());
             requireSameDevice(caller, srcGrid, dstSidecar.device_id());
             DeviceGridScope          scope(srcGrid, caller);
-            waitFor(dstGrid, caller);
+            scope.add(dstGrid);
             nb::gil_scoped_release   release;
-            const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
+            const cudaStream_t       s = scope.stream(stream);
             requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0));
             requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0));
             using Op = nanovdb::util::cuda::InjectGridFeatureFunctor<nanovdb::ValueOnIndex, T>;
@@ -142,7 +142,7 @@ void defineInjectData(nb::module_& m)
             requireSameDevice(caller, grid, leafMasks.device_id());
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             requireValueCountRows(caller, "predicate", grid, predicate.shape(0));
             const uint32_t leaves = leafCount(grid);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
@@ -166,9 +166,9 @@ void defineInjectData(nb::module_& m)
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             requireSameDevice(caller, dstGrid, leafMasks.device_id());
             DeviceGridScope        scope(dstGrid, caller);
-            waitFor(srcGrid, caller);
+            scope.add(srcGrid);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, dstGrid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             const uint32_t         leaves = leafCount(dstGrid);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
             using Op = nanovdb::util::cuda::InjectGridMaskFunctor<nanovdb::ValueOnIndex>;

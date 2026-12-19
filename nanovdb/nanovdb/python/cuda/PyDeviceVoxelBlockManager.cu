@@ -146,9 +146,8 @@ struct PyDeviceVBMHandle
 };
 
 // Builds the VBM of the active voxels [firstOffset, lastOffset] of a grid
-// checked by requireVoxelBlockManagerGrid, on the current device. The buffers
-// are allocated on the default stream, which later frees them, and the build
-// runs on @a stream.
+// checked by requireVoxelBlockManagerGrid, on the current device and @a stream.
+// Its buffers are freed on the legacy default stream, after the build.
 template<int Log2BlockWidth>
 PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const GridCounts& counts, uint64_t firstOffset,
                         uint64_t lastOffset, uint64_t nBlocks, cudaStream_t stream)
@@ -182,12 +181,14 @@ PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const
     if (nBlocks == 0) nBlocks = minBlocks;
     requireLaunchable(caller, nBlocks);
 
-    DeviceBufferT firstLeafID(cudaStream_t(0), nBlocks * sizeof(uint32_t), nanovdb::cuda::noInit);
-    DeviceBufferT jumpMap(cudaStream_t(0), nBlocks * JumpMapLength * sizeof(uint64_t), nanovdb::cuda::noInit);
-    checkCuda(cudaStreamSynchronize(0), caller);
-    result.handle = shareOnDevice(VBMHandleT(std::move(firstLeafID), std::move(jumpMap), nBlocks, firstOffset, lastOffset), grid.device);
-    nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid.grid(), *result.handle, stream);
+    DeviceBufferT firstLeafID(stream, nBlocks * sizeof(uint32_t), nanovdb::cuda::noInit);
+    DeviceBufferT jumpMap(stream, nBlocks * JumpMapLength * sizeof(uint64_t), nanovdb::cuda::noInit);
+    firstLeafID.set_stream(cudaStream_t(0));
+    jumpMap.set_stream(cudaStream_t(0));
+    VBMHandleT handle(std::move(firstLeafID), std::move(jumpMap), nBlocks, firstOffset, lastOffset);
+    nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid.grid(), handle, stream);
     finish(stream, caller);
+    result.handle = shareOnDevice(std::move(handle), grid.device, stream, caller);
     return result;
 }
 
@@ -243,7 +244,7 @@ void defineGatherBoxStencil(nb::module_& m)
             requireDisjoint(caller, values.data(), values.shape(0), out.data(), out.size());
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             requireRows(caller, "values", values.shape(0), counts.valueCount());
             requireRows(caller, "out", out.shape(0), counts.valueCount());
@@ -320,7 +321,7 @@ void defineGatherBoxStencilColumns(nb::module_& m)
             requireDisjoint(caller, values.data(), values.shape(0), out.data(), out.size());
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             requireRows(caller, "values", values.shape(0), counts.valueCount());
             requireRows(caller, "out", out.shape(0), counts.valueCount());
@@ -387,7 +388,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             requireLog2BlockWidth(caller, log2BlockWidth);
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             return dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 return build<decltype(width)::value>(caller, grid, counts, firstOffset, lastOffset, nBlocks, s);
@@ -424,7 +425,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             if (out.device_id() != grid.device) fail(caller, "out must be on the grid's device");
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
-            const cudaStream_t     s = toStream(stream, grid.device, caller);
+            const cudaStream_t     s = scope.stream(stream);
             const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
