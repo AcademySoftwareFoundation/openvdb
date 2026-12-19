@@ -18,7 +18,6 @@ Run directly with: python TestGpuInterop.py -v
 """
 
 import os
-import tempfile
 import unittest
 
 # If on Windows, add required dll directories from our binary build tree
@@ -45,13 +44,7 @@ def _require_cupy(test):
 
 def _on_device(host_handle, sync=True):
     """A DeviceGridHandle holding host_handle's grids on both sides."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    try:
-        nanovdb.io.writeGrid(tmp.name, host_handle)
-        handle = nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
+    handle = nanovdb.DeviceGridHandle(host_handle)
     handle.deviceUpload(sync=sync)
     return handle
 

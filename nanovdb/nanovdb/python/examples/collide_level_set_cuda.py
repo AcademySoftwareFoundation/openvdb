@@ -15,9 +15,6 @@ Requires CuPy and a CUDA-capable GPU.
 
 Run with: python collide_level_set_cuda.py
 """
-import os
-import tempfile
-
 import nanovdb
 
 NUM_PARTICLES = 4000
@@ -42,13 +39,7 @@ def main():
 
     host_handle = nanovdb.tools.createLevelSetSphere(
         radius=RADIUS, voxelSize=VOXEL_SIZE, halfWidth=BAND, name="sphere")
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    nanovdb.io.writeGrid(tmp.name, host_handle)
-    try:
-        handle = nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
+    handle = nanovdb.DeviceGridHandle(host_handle)
     handle.deviceUpload()
     deviceGrid = handle.deviceGrid(0)
 

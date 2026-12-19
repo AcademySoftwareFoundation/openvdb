@@ -87,8 +87,18 @@ void defineDeviceGridHandle(nb::module_& m)
         "copy between them. grid(n), handle[i] and iteration return the "
         "host-side grids; deviceGrid(n) returns the device-side ones.");
     cls.def(nb::init<>(),
-            "Construct an empty handle. Use the nanovdb.tools.cuda.create* "
-            "factories or nanovdb.io.deviceReadGrid(s) instead in normal use.")
+            "Construct an empty handle. Use DeviceGridHandle(handle), the "
+            "nanovdb.tools.cuda.create* factories or nanovdb.io.deviceReadGrid(s) "
+            "instead in normal use.")
+        .def(
+            "__init__",
+            [](HandleT& handle, const GridHandle<HostBuffer>& host) { new (&handle) HandleT(host.copy<HostBuffer>()); },
+            "handle"_a,
+            "Construct a DeviceGridHandle holding a deep copy of a host "
+            "GridHandle's grids on its host side. It has no device side until "
+            "deviceUpload(), which copies the grids to the device as C++ "
+            "nanovdb::cuda::copyTo does. The source handle is left unchanged, "
+            "and later changes to it do not reach the copy.")
         .def(
             "__init__",
             [](HandleT&                                                           handle,

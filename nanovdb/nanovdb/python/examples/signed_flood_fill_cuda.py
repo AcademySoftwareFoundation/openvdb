@@ -20,8 +20,6 @@ Requires CuPy and a CUDA-capable GPU.
 Run with: python signed_flood_fill_cuda.py
 """
 import math
-import os
-import tempfile
 
 import nanovdb
 
@@ -47,13 +45,7 @@ def main():
                 sdf = math.sqrt(i * i + j * j + k * k) - radius
                 if abs(sdf) < background:
                     builder.setValue(nanovdb.math.Coord(i, j, k), sdf)
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    try:
-        nanovdb.io.writeGrid(tmp.name, nanovdb.tools.createNanoGrid(builder))
-        handle = nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
+    handle = nanovdb.DeviceGridHandle(nanovdb.tools.createNanoGrid(builder))
     handle.deviceUpload()
     deviceGrid = handle.deviceGrid(0)
 

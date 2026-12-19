@@ -3,7 +3,7 @@
 """Validate a grid, and its checksum and stats, entirely on the device.
 
 GPU counterpart to ``validate.py``. Once a grid is resident on the GPU
-(``deviceReadGrid`` + ``deviceUpload``), the quality-control tools run
+(``DeviceGridHandle`` + ``deviceUpload``), the quality-control tools run
 in place on the device grid — no download required:
 
 * ``tools.cuda.isValid(g, mode)``          — structural + checksum check.
@@ -19,9 +19,6 @@ Requires a CUDA-capable GPU.
 
 Run with: python validate_cuda.py
 """
-import os
-import tempfile
-
 import nanovdb
 
 
@@ -33,13 +30,7 @@ def main():
 
     host_handle = nanovdb.tools.createLevelSetSphere(
         radius=40.0, voxelSize=1.0, name="sphere")
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    nanovdb.io.writeGrid(tmp.name, host_handle)
-    try:
-        handle = nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
+    handle = nanovdb.DeviceGridHandle(host_handle)
     handle.deviceUpload()
     deviceGrid = handle.deviceGrid(0)
 

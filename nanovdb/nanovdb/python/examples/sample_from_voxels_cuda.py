@@ -21,9 +21,6 @@ Requires CuPy and a CUDA-capable GPU.
 
 Run with: python sample_from_voxels_cuda.py
 """
-import os
-import tempfile
-
 import nanovdb
 
 
@@ -38,17 +35,11 @@ def main():
         print("This example requires CuPy. Install it with: pip install cupy")
         return
 
-    # Level-set sphere (radius 50), read straight onto the device.
+    # Level-set sphere (radius 50), built on the host and copied to the device.
     radius = 50.0
     host_handle = nanovdb.tools.createLevelSetSphere(
         radius=radius, voxelSize=1.0, name="sphere")
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    nanovdb.io.writeGrid(tmp.name, host_handle)
-    try:
-        handle = nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
+    handle = nanovdb.DeviceGridHandle(host_handle)
     handle.deviceUpload()
     deviceGrid = handle.deviceGrid(0)
 

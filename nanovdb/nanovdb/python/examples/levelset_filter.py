@@ -143,18 +143,6 @@ def _require_contiguous(path, grid):
                          "source without active tiles).")
 
 
-def _device_handle(onIndexHandle):
-    """Upload a host OnIndex handle through a temporary file (the bindings read
-    device handles from files) -> its DeviceGridHandle."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".nvdb", delete=False)
-    tmp.close()
-    try:
-        nanovdb.io.writeGrid(tmp.name, onIndexHandle)
-        return nanovdb.io.deviceReadGrid(tmp.name)
-    finally:
-        os.unlink(tmp.name)
-
-
 def read_to_device(backend, path, band):
     """Read a .nvdb (FloatGrid OR OnIndex+SDF) -> (g, phi, vx, translation,
     half_width, style).
@@ -177,7 +165,7 @@ def read_to_device(backend, path, band):
                                       includeStats=False, includeTiles=False)
         _require_contiguous(path, onh.grid(0))
         sdf = np.array(onh.grid(0).getBlindData(0), dtype=np.float32)
-        dh = _device_handle(onh)
+        dh = nanovdb.DeviceGridHandle(onh)
     elif gtype == nanovdb.GridType.OnIndex:
         if host.grid(0).blindDataCount() == 0:
             raise SystemExit(f"{path}: OnIndex grid has no blind-data SDF channel.")
@@ -201,7 +189,7 @@ def sphere_on_device(backend, radius, voxel_size=1.0, band=BAND, name="sphere"):
     onh = T.createNanoGridOnIndex(fg.grid(0), channels=1,
                                   includeStats=False, includeTiles=False)
     sdf = np.array(onh.grid(0).getBlindData(0), dtype=np.float32)
-    g = backend.setup(_device_handle(onh))
+    g = backend.setup(nanovdb.DeviceGridHandle(onh))
     phi = cp.asarray(sdf)
     phi[0] = SENTINEL
     return g, phi, voxel_size, band * voxel_size

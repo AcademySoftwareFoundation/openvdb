@@ -1630,10 +1630,7 @@ class TestDeviceReadWriteGrids(unittest.TestCase):
 
 def _deviceHandle(hostHandle):
     """A DeviceGridHandle with the grids of a host handle on both sides."""
-    with tempfile.TemporaryDirectory() as tmp:
-        fileName = os.path.join(tmp, "grid.nvdb")
-        nanovdb.io.writeGrid(fileName, hostHandle)
-        handle = nanovdb.io.deviceReadGrid(fileName)
+    handle = nanovdb.DeviceGridHandle(hostHandle)
     handle.deviceUpload()
     return handle
 
@@ -1657,6 +1654,37 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertRaises(RuntimeError, nanovdb.tools.validateGrids, handle, nanovdb.CheckMode.Full, False)
         self.assertRaises(IndexError, handle.gridSize)
         self.assertRaises(IndexError, handle.gridData)
+
+    def test_from_host_handle(self):
+        sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20, name="sphere")
+        torus = nanovdb.tools.createLevelSetTorus(nanovdb.GridType.Float, name="torus")
+        source = nanovdb.mergeGrids([sphere, torus])
+        handle = nanovdb.DeviceGridHandle(source)
+        self.assertEqual(handle.gridCount(), 2)
+        self.assertEqual(handle.size(), source.size())
+        self.assertEqual([handle.grid(n).gridName() for n in range(2)], ["sphere", "torus"])
+        self.assertIsNone(handle.deviceGrid())
+
+        # A deep copy: writes to the source do not reach the handle.
+        ijk = nanovdb.math.Coord(20, 0, 0)
+        expected = handle.grid().getAccessor()(ijk)
+        source.grid().getAccessor().setVoxel(ijk, expected + 1.0)
+        self.assertEqual(handle.grid().getAccessor()(ijk), expected)
+
+        handle.deviceUpload()
+        for n in range(2):
+            self.assertTrue(nanovdb.tools.cuda.isValid(handle.deviceGrid(n), nanovdb.CheckMode.Full))
+        del handle
+        self.assertEqual(source.grid(1).gridName(), "torus")
+
+    def test_from_empty_host_handle(self):
+        handle = nanovdb.DeviceGridHandle(nanovdb.GridHandle())
+        self.assertTrue(handle.empty())
+        self.assertRaises(RuntimeError, handle.deviceUpload)
+
+    def test_from_device_handle_raises(self):
+        device = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+        self.assertRaises(TypeError, nanovdb.DeviceGridHandle, device)
 
     def test_download_before_upload_raises(self):
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -1754,10 +1782,7 @@ class TestDeviceGridHandle(unittest.TestCase):
         # Small host buffers share pages; each is pinned separately.
         empty = build_nano_grid(nanovdb.tools.build.FloatGrid, 0.0, "empty", nanovdb.GridClass.Unknown, lambda ijk: 1.0, nanovdb.math.CoordBBox()
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            fileName = os.path.join(tmp, "empty.nvdb")
-            nanovdb.io.writeGrid(fileName, empty)
-            handles = [nanovdb.io.deviceReadGrid(fileName) for _ in range(16)]
+        handles = [nanovdb.DeviceGridHandle(empty) for _ in range(16)]
         for handle in handles:
             handle.deviceUpload(sync=False)
         for handle in handles:
@@ -2109,10 +2134,7 @@ class TestInjectData(unittest.TestCase):
         # Without stats or tile values, the active voxels hold value indices 1..activeVoxelCount.
         sphere = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
         host = nanovdb.tools.createNanoGridOnIndex(sphere.grid(), includeStats=False, includeTiles=False)
-        with tempfile.TemporaryDirectory() as tmp:
-            fileName = os.path.join(tmp, "index.nvdb")
-            nanovdb.io.writeGrid(fileName, host)
-            self.handle = nanovdb.io.deviceReadGrid(fileName)
+        self.handle = nanovdb.DeviceGridHandle(host)
         self.handle.deviceUpload()
         self.grid = self.handle.deviceGrid()
         self.valueCount = self.handle.grid().valueCount()
