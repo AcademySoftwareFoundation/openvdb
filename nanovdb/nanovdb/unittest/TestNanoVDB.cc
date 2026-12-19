@@ -9459,6 +9459,25 @@ TEST_F(TestNanoVDB, mergeSplitRejectMismatchedMetaData)
     EXPECT_THROW((nanovdb::mergeGrids<nanovdb::HostBuffer, std::vector>(handles)), std::runtime_error);
 }//  mergeSplitRejectMismatchedMetaData
 
+TEST_F(TestNanoVDB, mergeGridsRejectMisalignedGrid)
+{
+    // A grid padded by 8 bytes is valid on its own and as the last grid of a
+    // merge, but any grid after it would start at a misaligned offset.
+    auto sphere = nanovdb::tools::createLevelSetSphere<float>(20.0);
+    const uint64_t bytes = sphere.bufferSize() + 8u;
+    auto buffer = nanovdb::HostBuffer::create(bytes);
+    std::memset(buffer.data(), 0, bytes);
+    std::memcpy(buffer.data(), sphere.data(), sphere.bufferSize());
+    reinterpret_cast<nanovdb::GridData*>(buffer.data())->mGridSize = bytes;
+    nanovdb::GridHandle<> padded(std::move(buffer));
+    ASSERT_EQ(bytes, padded.gridSize());
+
+    const nanovdb::GridHandle<>* lastIsPadded[] = {&sphere, &padded};
+    EXPECT_EQ(2u, nanovdb::mergeGrids(lastIsPadded, 2u).gridCount());
+    const nanovdb::GridHandle<>* firstIsPadded[] = {&padded, &sphere};
+    EXPECT_THROW(nanovdb::mergeGrids(firstIsPadded, 2u), std::runtime_error);
+}//  mergeGridsRejectMisalignedGrid
+
 TEST_F(TestNanoVDB, writeReadGridBuffer)
 {
     const nanovdb::Coord ijk(101,0,0);
