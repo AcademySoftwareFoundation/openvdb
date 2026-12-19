@@ -53,10 +53,14 @@ void defineToolsModule(nb::module_& m)
     cudaModule.doc() = "CUDA tools for device grids. Each function that runs GPU work takes a "
                        "stream argument (see nanovdb.cuda). Functions that write only into "
                        "grids or arrays the caller already holds queue their work on that "
-                       "stream and return without waiting for it. Functions that return a new "
-                       "DeviceGridHandle, a DeviceArray or a value read on the host wait for "
+                       "stream and return without waiting for it, as do zeroCrossing, "
+                       "isoCrossing and buildVoxelBlockManager: the DeviceArrays they return "
+                       "carry the stream through DLPack and the CUDA array interface. Functions "
+                       "that return a new DeviceGridHandle or a value read on the host wait for "
                        "the work to finish, because the host needs the result's size or value. "
-                       "The create* primitives build their grids on the host and run no GPU work.";
+                       "The VoxelBlockManager tools also wait once per grid, to check it for "
+                       "empty leaves. The create* primitives build their grids on the host and "
+                       "run no GPU work.";
 
     defineDeviceValidateGrids(m);
 

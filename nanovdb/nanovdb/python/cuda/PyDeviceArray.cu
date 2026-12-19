@@ -3,6 +3,7 @@
 #ifdef NANOVDB_USE_CUDA
 
 #include "PyDeviceArray.h"
+#include "PyStream.h"
 #include "../PyTyped.h"
 
 #include <nanobind/stl/string.h>
@@ -17,6 +18,11 @@ namespace pynanovdb {
 
 namespace {
 
+OrderBefore orderBefore(const DeviceArray& array, const char* caller)
+{
+    return [&array, caller](cudaStream_t stream) { array.orderBefore(stream, caller); };
+}
+
 nb::tuple toTuple(const std::vector<size_t>& shape)
 {
     nb::list list;
@@ -26,20 +32,24 @@ nb::tuple toTuple(const std::vector<size_t>& shape)
 
 } // namespace
 
-nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly)
+nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
+                            int device, const OrderBefore& order, const char* caller)
 {
+    DeviceGuard        guard(device, caller);
+    const cudaStream_t stream = toStream(currentStream(device), device, caller);
+    order(stream);
     nb::dict cai;
     cai["shape"] = toTuple(shape);
     cai["typestr"] = typestr;
     cai["data"] = nb::make_tuple(reinterpret_cast<uintptr_t>(data), readOnly);
     cai["version"] = 3;
     cai["strides"] = nb::none();
-    cai["stream"] = 1;
+    cai["stream"] = isLegacyStream(stream) ? uintptr_t(1) : reinterpret_cast<uintptr_t>(stream);
     return cai;
 }
 
 nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>& shape, nb::dlpack::dtype dtype,
-                         int device, const nb::kwargs& kwargs, const char* caller)
+                         int device, const nb::kwargs& kwargs, const OrderBefore& order, const char* caller)
 {
     if (kwargs.contains("copy") && !kwargs["copy"].is_none() && nb::cast<bool>(kwargs["copy"]))
         throw nb::buffer_error((std::string(caller) + ": copy=True is not supported; the export is zero-copy").c_str());
@@ -50,9 +60,18 @@ nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>
                                     " and cannot be exported to another device").c_str());
         }
     }
+    int64_t consumer = 1; // None: the legacy default stream
+    if (kwargs.contains("stream") && !kwargs["stream"].is_none()) consumer = nb::cast<int64_t>(kwargs["stream"]);
+    if (consumer == 0 || consumer < -1) {
+        throw nb::buffer_error((std::string(caller) + ": stream " + std::to_string(consumer) +
+                                " is not a DLPack stream; pass 1 for the legacy default stream").c_str());
+    }
+    if (consumer != -1) {
+        DeviceGuard guard(device, caller);
+        order(toStream(uintptr_t(consumer), device, caller));
+    }
     // A framework-less ndarray casts to an unversioned "dltensor" capsule, a
-    // valid answer to any DLPack request. The data is ready on every stream,
-    // so the stream argument needs no handling.
+    // valid answer to any DLPack request.
     return nb::cast(nb::ndarray<nb::device::cuda>(data, shape.size(), shape.data(), owner, nullptr, dtype, kDLCUDA, device));
 }
 
@@ -73,17 +92,24 @@ void defineDeviceArray(nb::module_& m)
              "Device address of the first element, as an int.")
         .def("device", &DeviceArray::device, "CUDA device that holds the array.")
         .def_prop_ro("__cuda_array_interface__",
-                     [](const DeviceArray& a) { return cudaArrayInterface(a.data(), a.shape(), a.typestr(), a.readOnly()); },
-                     "CUDA array interface (version 3), e.g. for cupy.asarray(array).")
+                     [](const DeviceArray& a) {
+                         return cudaArrayInterface(a.data(), a.shape(), a.typestr(), a.readOnly(), a.device(),
+                                                   orderBefore(a, "DeviceArray.__cuda_array_interface__"),
+                                                   "DeviceArray.__cuda_array_interface__");
+                     },
+                     "CUDA array interface (version 3), e.g. for cupy.asarray(array). Its "
+                     "stream is nanovdb.cuda.currentStream(), ordered after the work that "
+                     "writes the array.")
         .def(
             "__dlpack__",
             [](nb::handle self, nb::args, nb::kwargs kwargs) -> Typed<nb::capsule> {
                 const auto& a = nb::cast<const DeviceArray&>(self);
-                return asTyped<nb::capsule>(
-                    dlpackCapsule(self, a.data(), a.shape(), a.dtype(), a.device(), kwargs, "DeviceArray.__dlpack__"));
+                return asTyped<nb::capsule>(dlpackCapsule(self, a.data(), a.shape(), a.dtype(), a.device(), kwargs,
+                                                          orderBefore(a, "DeviceArray.__dlpack__"), "DeviceArray.__dlpack__"));
             },
-            "DLPack export, e.g. for torch.from_dlpack(array). The data is ready on "
-            "any stream. Raises BufferError for copy=True or another dl_device.")
+            "DLPack export, e.g. for torch.from_dlpack(array). The consumer's stream "
+            "waits on the device for the work that writes the array. Raises "
+            "BufferError for copy=True, another dl_device or stream 0.")
         .def("__dlpack_device__", [](const DeviceArray& a) { return nb::make_tuple(kDLCUDA, a.device()); },
              "DLPack device (kDLCUDA, device id).")
         .def("__repr__", [](nb::handle self) {

@@ -133,6 +133,36 @@ private:
     std::vector<std::pair<cudaStream_t, cudaEvent_t>> mEvents;
 };
 
+/// @brief An event recorded after the work, queued so far on a stream, that
+///        produces some data, so that another stream can wait for the data on
+///        the device.
+class ReadyEvent
+{
+public:
+    /// @brief Records the event on @a stream, with the stream's device current.
+    ReadyEvent(cudaStream_t stream, const std::string& caller)
+    {
+        checkCuda(cudaEventCreateWithFlags(&mEvent, cudaEventDisableTiming), caller);
+        const cudaError_t err = cudaEventRecord(mEvent, stream);
+        if (err != cudaSuccess) {
+            cudaEventDestroy(mEvent);
+            checkCuda(err, caller);
+        }
+    }
+    ~ReadyEvent() { reportCuda(cudaEventDestroy(mEvent), "releasing an event"); }
+    ReadyEvent(const ReadyEvent&) = delete;
+    ReadyEvent& operator=(const ReadyEvent&) = delete;
+
+    /// @brief Makes work queued on @a stream from now on wait for the data.
+    void orderBefore(cudaStream_t stream, const std::string& caller) const
+    {
+        checkCuda(cudaStreamWaitEvent(stream, mEvent, 0), caller);
+    }
+
+private:
+    cudaEvent_t mEvent = nullptr;
+};
+
 /// @brief Shares @a object, whose device buffers free on the legacy default
 ///        stream, so that it is destroyed with @a device current and only
 ///        after the work queued so far on @a stream, which produced it.

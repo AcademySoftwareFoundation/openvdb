@@ -66,7 +66,7 @@ def main():
     print(f"  deviceGrid(0) before upload = {handle.deviceGrid(0)}")
 
     # Queue the upload on the current stream. Tools on that stream run after
-    # it, and the CuPy export below waits for it.
+    # it, and the CuPy export below is ordered after it.
     handle.deviceUpload()
     print(f"  deviceData() after upload  = {hex(handle.deviceData())}")
 

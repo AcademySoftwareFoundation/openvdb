@@ -522,6 +522,86 @@ class TestAsyncTransfers(unittest.TestCase):
         self.assertRaises(TypeError, handle.deviceDownload, sync=False)
 
 
+class TestExportStreams(unittest.TestCase):
+    """Exports order their consumers after the work that writes the data."""
+
+    def setUp(self):
+        self.cp = _require_cupy(self)
+        handle = _sphere_on_device(100.0)
+        self.handle, self.grid = handle, handle.deviceGrid(0)
+        # Rays toward the sphere along -z, away from it, and past it, repeated.
+        cp = self.cp
+        self.origins = cp.tile(cp.asarray([[0, 0, 200], [0, 0, 200], [300, 300, 300]], dtype=cp.float32), (1000, 1))
+        self.directions = cp.tile(cp.asarray([[0, 0, -1], [0, 0, 1], [0, 0, -1]], dtype=cp.float32), (1000, 1))
+        self.expected = cp.asnumpy(cp.tile(cp.asarray([True, False, False]), 1000))
+        # Load the kernels first: a kernel's first launch can wait for the device.
+        # These rays all miss, so memory the tests reuse from them reads all False.
+        _spin(cp, cp.cuda.Stream.null, 1)
+        nanovdb.tools.cuda.zeroCrossing(self.grid, cp.full_like(self.origins, 300), self.directions)
+        cp.cuda.Device().synchronize()
+
+    def _crossings_behind_a_spin(self):
+        stream = self.cp.cuda.Stream(non_blocking=True)
+        _spin(self.cp, stream, 300)
+        # Keep every result: freeing one orders the legacy stream after the work.
+        self.results = nanovdb.tools.cuda.zeroCrossing(self.grid, self.origins, self.directions, stream=stream)
+        self.assertFalse(stream.done)
+        return self.results[0], stream
+
+    def _assertHits(self, got):
+        # A count, not a list diff: unittest's diff of long lists is very slow.
+        self.assertEqual(int((got != self.expected).sum()), 0, "rays with a wrong hit")
+
+    def test_dlpack_consumer_waits_for_the_crossings(self):
+        hit, _ = self._crossings_behind_a_spin()
+        self._assertHits(self.cp.asnumpy(self.cp.from_dlpack(hit)))
+
+    def test_cuda_array_interface_consumer_waits_for_the_crossings(self):
+        hit, _ = self._crossings_behind_a_spin()
+        self._assertHits(self.cp.asnumpy(self.cp.asarray(hit)))
+
+    def test_cuda_array_interface_reports_the_current_stream(self):
+        hit, stream = self._crossings_behind_a_spin()
+        self.assertEqual(hit.__cuda_array_interface__["stream"], 1)
+        self.assertEqual(self.handle.__cuda_array_interface__["stream"], 1)
+        with nanovdb.cuda.stream(stream):
+            self.assertEqual(hit.__cuda_array_interface__["stream"], stream.ptr)
+            self.assertEqual(self.handle.__cuda_array_interface__["stream"], stream.ptr)
+        with nanovdb.cuda.stream(2):
+            self.assertEqual(hit.__cuda_array_interface__["stream"], 2)
+
+    def test_dlpack_rejects_stream_zero(self):
+        hit, _ = self._crossings_behind_a_spin()
+        self.assertRaises(BufferError, hit.__dlpack__, stream=0)
+        self.assertRaises(BufferError, self.handle.__dlpack__, stream=0)
+        self.assertRaises(BufferError, hit.__dlpack__, stream=-2)
+
+    def test_dlpack_consumer_waits_for_an_upload(self):
+        # The upload and the read are on streams not ordered with each other.
+        cp = self.cp
+        host = nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0)
+        expected = bytes(host.gridData(0))
+        handle = nanovdb.DeviceGridHandle(host)
+        upload, read = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        _spin(cp, upload, 300)
+        handle.deviceUpload(stream=upload)
+        with read:
+            got = bytes(cp.asnumpy(cp.from_dlpack(handle)[: len(expected)]))
+        self.assertTrue(got == expected, "the read saw the device side before the upload")
+
+    def test_voxel_block_manager_returns_before_its_build(self):
+        cp = self.cp
+        _, grid, _, _ = _onindex_from_coords(cp, _block(20))
+        reference = nanovdb.tools.cuda.buildVoxelBlockManager(grid, log2BlockWidth=7)
+        expected = cp.asnumpy(cp.asarray(reference.jumpMap()))
+        stream = cp.cuda.Stream(non_blocking=True)
+        _spin(cp, stream, 300)
+        vbm = nanovdb.tools.cuda.buildVoxelBlockManager(grid, log2BlockWidth=7, stream=stream)
+        self.assertFalse(stream.done)
+        got = cp.asnumpy(cp.from_dlpack(vbm.jumpMap()))
+        self.assertEqual(int((got != expected).sum()), 0, "jumpMap words read before the build")
+
+
 class TestDeviceGridCounts(unittest.TestCase):
     """Grids built on the device report their counts without a download."""
 

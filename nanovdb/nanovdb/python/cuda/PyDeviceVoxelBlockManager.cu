@@ -128,11 +128,12 @@ void requireLaunchable(const char* caller, uint64_t blocks)
 // A built VBM that shares its buffers with the read-only DeviceArray views of them.
 struct PyDeviceVBMHandle
 {
-    std::shared_ptr<VBMHandleT> handle; // null when empty
-    int                         log2BlockWidth = 6;
-    int                         blockWidth = 64;
-    int                         jumpMapLength = 1;
-    int                         device = -1;
+    std::shared_ptr<VBMHandleT>       handle; // null when empty
+    std::shared_ptr<const ReadyEvent> ready; // marks the build, for a returned VBM
+    int                               log2BlockWidth = 6;
+    int                               blockWidth = 64;
+    int                               jumpMapLength = 1;
+    int                               device = -1;
 
     uint64_t blockCount() const { return handle ? handle->blockCount() : 0; }
     uint64_t firstOffset() const { return handle ? handle->firstOffset() : 0; }
@@ -141,13 +142,14 @@ struct PyDeviceVBMHandle
     template<typename T>
     DeviceArray view(const T* data, std::vector<size_t> shape) const
     {
-        return DeviceArray::view(std::shared_ptr<void>(handle, const_cast<T*>(data)), data, std::move(shape), device, true);
+        return DeviceArray::view(std::shared_ptr<void>(handle, const_cast<T*>(data)), data, std::move(shape), device, true,
+                                 ready);
     }
 };
 
 // Who frees a VBM's buffers: the call's stream when the call ends, after the
 // kernels that read it, or for a VBM returned to Python the legacy default
-// stream, once its build is done.
+// stream, after the work of every stream that used it.
 enum class VBMLifetime { Call, Returned };
 
 // Builds the VBM of the active voxels [firstOffset, lastOffset] of a grid
@@ -197,8 +199,8 @@ PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const
     if (lifetime == VBMLifetime::Call) {
         result.handle = std::make_shared<VBMHandleT>(std::move(handle));
     } else {
-        finish(stream, caller); // its arrays are exported with no stream to order them yet
         result.handle = shareOnDevice(std::move(handle), grid.device, stream, caller);
+        result.ready = std::make_shared<const ReadyEvent>(stream, caller);
     }
     return result;
 }
@@ -417,7 +419,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "width, lastOffset must lie between firstOffset and activeVoxelCount, and "
         "nBlocks must cover the offsets and be below 2^31. stream is a CUDA stream: "
         "an int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
-        "nanovdb.cuda.currentStream(). Returns once the work is done.");
+        "nanovdb.cuda.currentStream(). Queues the work on stream and returns without "
+        "waiting for it; the arrays' exports order their consumers after it.");
 
     defineGatherBoxStencil<float>(m);
     defineGatherBoxStencil<double>(m);

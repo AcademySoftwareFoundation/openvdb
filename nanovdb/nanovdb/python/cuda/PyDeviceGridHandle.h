@@ -184,8 +184,9 @@ private:
 ///   - Transfers are queued on a stream of that device, like the tools, and
 ///     an event marks the latest. A transfer on another stream waits for it
 ///     on the device; the host waits for it only to read or release the host
-///     side (grid, withHost, the exports, reset). Work on the device side
-///     orders itself by stream, as the tools do.
+///     side (grid, withHost, reset). The exports order their consumers'
+///     streams after it on the device. Work on the device side orders itself
+///     by stream, as the tools do.
 ///   - Once a side exists, later transfers copy into its storage rather than
 ///     reallocating it, so grids already handed to Python stay valid.
 ///   - CUDA errors in the handle's own calls raise std::runtime_error, except
@@ -263,6 +264,13 @@ public:
         if (!mTransferPending) return;
         mTransferPending = false;
         check(cudaEventSynchronize(mTransfer), caller);
+    }
+
+    /// @brief Makes work queued on @a stream from now on wait for the latest
+    ///        transfer, on the device.
+    void orderBefore(cudaStream_t stream, const char* caller) const
+    {
+        if (mTransferPending) check(cudaStreamWaitEvent(stream, mTransfer, 0), caller);
     }
 
 private:

@@ -99,17 +99,20 @@ void defineDeviceGrids(nb::module_& m)
 }
 
 // Start of the device side, which the exports present as a 1-D uint8 array.
-// The exports carry no stream yet, so they wait for the latest transfer.
 // @throw std::runtime_error if the handle has no device copy
 void* exportedData(DeviceGridHandle& handle, const char* caller)
 {
-    handle.synchronize(caller);
     void* data = handle.deviceData();
     if (data == nullptr) {
         throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
                                  ": the handle has no device copy of its grids; call deviceUpload() first");
     }
     return data;
+}
+
+OrderBefore orderBefore(const DeviceGridHandle& handle, const char* caller)
+{
+    return [&handle, caller](cudaStream_t stream) { handle.orderBefore(stream, caller); };
 }
 
 } // namespace
@@ -245,12 +248,16 @@ void defineDeviceGridHandle(nb::module_& m)
         .def_prop_ro(
             "__cuda_array_interface__",
             [](HandleT& handle) {
-                void* data = exportedData(handle, "__cuda_array_interface__");
-                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>(), false);
+                constexpr const char* caller = "DeviceGridHandle.__cuda_array_interface__";
+                void*                 data = exportedData(handle, "__cuda_array_interface__");
+                return cudaArrayInterface(data, {size_t(handle.bufferSize())}, typestrOf<uint8_t>(), false,
+                                          handle.deviceId(), orderBefore(handle, caller), caller);
             },
             "CUDA array interface (version 3) for the device side as a 1-D "
             "uint8 array, e.g. for cupy.asarray(handle) or "
-            "numba.cuda.as_cuda_array(handle). A consumer of this interface "
+            "numba.cuda.as_cuda_array(handle). Its stream is "
+            "nanovdb.cuda.currentStream(), ordered after the latest transfer. "
+            "A consumer of this interface "
             "keeps only the handle alive, so do not reset() or read() the "
             "handle while it is in use; the DLPack export has no such limit. "
             "Raises RuntimeError if the handle has no device copy.")
@@ -263,15 +270,18 @@ void defineDeviceGridHandle(nb::module_& m)
                 // read(); it also keeps the handle, which keeps viewed arrays alive.
                 auto* storage = new std::shared_ptr<DeviceStorage>(handle.deviceStorage());
                 nb::capsule shared(storage, [](void* p) noexcept { delete static_cast<std::shared_ptr<DeviceStorage>*>(p); });
+                constexpr const char* caller = "DeviceGridHandle.__dlpack__";
                 return asTyped<nb::capsule>(dlpackCapsule(nb::make_tuple(shared, self), data, {size_t(handle.bufferSize())},
-                                     nb::dtype<uint8_t>(), handle.deviceId(), kwargs, "DeviceGridHandle.__dlpack__"));
+                                                          nb::dtype<uint8_t>(), handle.deviceId(), kwargs,
+                                                          orderBefore(handle, caller), caller));
             },
             "DLPack export of the device side as a 1-D uint8 array, e.g. for "
-            "torch.from_dlpack(handle). The data is ready on any stream: "
-            "transfers and tools finish before they return. The array shares "
-            "the handle's device memory, so it stays valid after the handle is "
-            "reset or replaced. Raises RuntimeError if the handle has no device "
-            "copy, and BufferError for copy=True or another dl_device.")
+            "torch.from_dlpack(handle). The consumer's stream waits on the "
+            "device for the latest transfer; order it after tools that write "
+            "the grids on other streams. The array shares the handle's device "
+            "memory, so it stays valid after the handle is reset or replaced. "
+            "Raises RuntimeError if the handle has no device copy, and "
+            "BufferError for copy=True, another dl_device or stream 0.")
         .def(
             "__dlpack_device__",
             [](const HandleT& handle) {
@@ -289,8 +299,9 @@ void defineDeviceGridHandle(nb::module_& m)
              "waiting for it. The first upload allocates the device side on "
              "the current device; later transfers reuse it, so grids already "
              "returned stay valid. Tools on the same stream run after the "
-             "copy. grid(n), copy(), write() and the exports wait for it; "
-             "until then, do not modify host-side grids obtained earlier. "
+             "copy, and the exports order their consumers' streams after it. "
+             "grid(n), copy() and write() wait for it; until then, do not "
+             "modify host-side grids obtained earlier. "
              "Raises RuntimeError if there is no host copy.")
         .def("synchronize", [](const HandleT& handle) { handle.synchronize("synchronize"); },
              "Wait for the latest deviceUpload or deviceDownload. Raises "

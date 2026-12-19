@@ -90,7 +90,7 @@ CrossingsT crossings(const DeviceGrid<BuildT>& grid, const RaysT& origins, const
             grid.grid(), n, origins.data(), directions.data(), iso, reinterpret_cast<bool*>(hit.data()),
             reinterpret_cast<int32_t*>(ijk.data()), reinterpret_cast<BuildT*>(val.data()), reinterpret_cast<float*>(tim.data()));
     }
-    finish(s, caller); // the outputs are freed on the default stream, so the work must be done
+    checkLaunch(caller);
     return {DeviceArray::owning<bool>(std::move(hit), {n}, grid.device, s, caller),
             DeviceArray::owning<int32_t>(std::move(ijk), {n, 3}, grid.device, s, caller),
             DeviceArray::owning<BuildT>(std::move(val), {n}, grid.device, s, caller),
@@ -105,7 +105,8 @@ constexpr const char* resultDoc =
     "value and t the ray parameter of the crossing, so origin + t * direction is the hit "
     "point. Elsewhere ijk, v and t are 0. stream is a CUDA stream: an int cudaStream_t "
     "handle, a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(). "
-    "Returns once the work is done.";
+    "Queues the work on stream and returns without waiting for it; the arrays' "
+    "exports order their consumers after it.";
 
 template<typename BuildT> void defineFor(nb::module_& m)
 {

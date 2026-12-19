@@ -16,7 +16,7 @@
 
 #include <cstddef> // for std::byte, size_t
 #include <cstdint>
-#include <functional> // for std::multiplies
+#include <functional> // for std::function, std::multiplies
 #include <memory>
 #include <numeric> // for std::accumulate
 #include <stdexcept> // for std::logic_error
@@ -48,14 +48,16 @@ template<> inline const char* typestrOf<bool>() { return "|b1"; }
 /// @brief A C-contiguous array in device memory that a tools.cuda function
 ///        returns, e.g. meshToGrid's distances. Python sees it through
 ///        __cuda_array_interface__ and __dlpack__, so CuPy, Numba and PyTorch
-///        can use it without a copy, and it keeps its storage alive.
+///        can use it without a copy, and it keeps its storage alive. An event
+///        marks the end of the work that writes it, which the exports order
+///        their consumers' streams after.
 class DeviceArray
 {
 public:
     /// @brief Takes ownership of a device buffer (a nanovdb::cuda::Buffer of any
     ///        element type and resource) holding T elements with @a shape, which
     ///        work queued on @a stream writes. The buffer is freed on @a device's
-    ///        legacy default stream, after that work.
+    ///        legacy default stream, after that work. Call with @a device current.
     template<typename T, typename BufferT>
     static DeviceArray owning(BufferT&& buffer, std::vector<size_t> shape, int device, cudaStream_t stream,
                               const std::string& caller)
@@ -65,15 +67,18 @@ public:
         buffer.set_stream(cudaStream_t(0));
         auto  owned = shareOnDevice(std::move(buffer), device, stream, caller);
         void* data = owned->data();
-        return DeviceArray(std::move(owned), data, std::move(shape), nanobind::dtype<T>(), typestrOf<T>(), device, false);
+        return DeviceArray(std::move(owned), data, std::move(shape), nanobind::dtype<T>(), typestrOf<T>(), device, false,
+                           std::make_shared<const ReadyEvent>(stream, caller));
     }
 
-    /// @brief Presents T elements at @a data, which @a owner keeps alive.
+    /// @brief Presents T elements at @a data, which @a owner keeps alive and
+    ///        the work that @a ready marks writes.
     template<typename T>
-    static DeviceArray view(std::shared_ptr<void> owner, const T* data, std::vector<size_t> shape, int device, bool readOnly)
+    static DeviceArray view(std::shared_ptr<void> owner, const T* data, std::vector<size_t> shape, int device, bool readOnly,
+                            std::shared_ptr<const ReadyEvent> ready)
     {
         return DeviceArray(std::move(owner), const_cast<T*>(data), std::move(shape), nanobind::dtype<T>(), typestrOf<T>(),
-                           device, readOnly);
+                           device, readOnly, std::move(ready));
     }
 
     void*                      data() const { return mData; }
@@ -83,9 +88,15 @@ public:
     int                        device() const { return mDevice; }
     bool                       readOnly() const { return mReadOnly; }
 
+    /// @brief Makes work queued on @a stream from now on wait for the array's data.
+    void orderBefore(cudaStream_t stream, const std::string& caller) const
+    {
+        if (mReady) mReady->orderBefore(stream, caller);
+    }
+
 private:
     DeviceArray(std::shared_ptr<void> owner, void* data, std::vector<size_t> shape, nanobind::dlpack::dtype dtype,
-                const char* typestr, int device, bool readOnly)
+                const char* typestr, int device, bool readOnly, std::shared_ptr<const ReadyEvent> ready)
         : mOwner(std::move(owner))
         , mData(data)
         , mShape(std::move(shape))
@@ -93,6 +104,7 @@ private:
         , mTypestr(typestr)
         , mDevice(device)
         , mReadOnly(readOnly)
+        , mReady(std::move(ready))
     {
     }
 
@@ -108,20 +120,28 @@ private:
     const char*             mTypestr = "";
     int                     mDevice = -1;
     bool                    mReadOnly = false;
+    std::shared_ptr<const ReadyEvent> mReady; // null when the data needs no wait
 };
 
-/// @brief The CUDA array interface (version 3) of C-contiguous device memory.
-///        All tools finish before they return, so the legacy default stream
-///        (1) is a valid synchronization point.
-nanobind::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly);
+/// @brief Makes work queued on a stream from now on wait for an export's data.
+using OrderBefore = std::function<void(cudaStream_t)>;
+
+/// @brief The CUDA array interface (version 3) of C-contiguous device memory
+///        on @a device. Its stream is the device's current stream, which
+///        @a order first makes wait for the data, as PyTorch reports its own
+///        current stream.
+nanobind::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
+                                  int device, const OrderBefore& order, const char* caller);
 
 /// @brief A DLPack capsule over C-contiguous device memory on @a device that
-///        keeps @a owner alive.
-/// @throw nanobind::buffer_error naming @a caller if @a kwargs ask for a copy
-///        or for another device, which a zero-copy export cannot give
+///        keeps @a owner alive. @a order makes the stream the consumer names in
+///        @a kwargs wait for the data: None means the legacy default stream,
+///        and -1 that the consumer orders its own work.
+/// @throw nanobind::buffer_error naming @a caller if @a kwargs ask for a copy,
+///        for another device, or for stream 0, which DLPack leaves ambiguous
 nanobind::object dlpackCapsule(nanobind::handle owner, void* data, const std::vector<size_t>& shape,
                                nanobind::dlpack::dtype dtype, int device, const nanobind::kwargs& kwargs,
-                               const char* caller);
+                               const OrderBefore& order, const char* caller);
 
 /// @brief Register DeviceArray on module @a m.
 void defineDeviceArray(nanobind::module_& m);
