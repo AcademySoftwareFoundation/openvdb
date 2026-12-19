@@ -1,34 +1,66 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
-"""Consume a NanoVDB device grid from a Numba CUDA kernel.
+"""Process a NanoVDB device grid's leaves in a Numba CUDA kernel.
 
-Numba does not parse the C++ NanoVDB header, so it cannot use the
-``NanoGrid`` accessor types directly the way the CuPy RawKernel example
-(``cupy_rawkernel.py``) does. The realistic Numba pattern is therefore to
-operate on the zero-copy *device arrays* NanoVDB hands back — the whole
-grid buffer (CAI / DLPack on the handle) or a ``nanovdb.DeviceArray`` —
-rather than to dereference the ``NanoGrid`` ABI from JIT'd code.
+Numba cannot include the C++ NanoVDB headers, so a Numba kernel reaches a
+grid's voxels through the device arrays a device grid exposes. Each
+NanoVDB leaf is a dense 8x8x8 block, and the leaf arrays give one row per
+leaf:
 
-Device-pointer ABI recap (see cupy_rawkernel.py for the C++ ABI route):
+* ``leafValues()``: the (N, 512) voxel values, writable in place.
+* ``leafActiveMasks()``: the (N, 8) uint64 words of each leaf's active
+  mask; voxel ``v`` is active when bit ``v % 64`` of word ``v // 64`` is set.
+* ``leafOrigins()``: the (N, 3) index-space origin of each leaf.
 
-* ``handle.deviceGrid(n).data()`` is a raw DEVICE pointer (Python int)
-  to a ``nanovdb::NanoGrid<BuildT>``. Decoding the NanoGrid layout from a
-  Numba kernel means re-implementing the offset math by hand — out of
-  scope for this example.
-* The supported, zero-copy Numba path: wrap a NanoVDB buffer that already
-  exposes ``__cuda_array_interface__`` (the DeviceGridHandle, or a
-  ``nanovdb.DeviceArray`` such as meshToGrid's distances or a device
-  VoxelBlockManager's firstLeafID / jumpMap) with ``numba.cuda.as_cuda_array``
-  and process the raw bytes / indices in a kernel.
+The views are zero-copy and strided (the rows sit inside the grid's leaf
+nodes), and ``numba.cuda.as_cuda_array`` adopts them as they are. Voxel
+``v`` of a leaf sits at ``origin + (v >> 6, (v >> 3) & 7, v & 7)``.
 
-This example wraps the whole device grid buffer as a uint8 CUDA array and
-runs a trivial reduction over it to show the interop plumbing. Requires
-Numba (with CUDA support) and a CUDA-capable GPU; it skips with a message
-when Numba is not installed.
+The example runs one CUDA block per leaf and one thread per voxel to find
+each leaf's active-voxel count and smallest active value, and checks both
+against the host copy of the grid.
+
+Requires Numba (with CUDA support) and a CUDA-capable GPU; it skips with a
+message when either is missing.
 
 Run with: python numba_cuda.py
 """
+import math
+
 import nanovdb
+
+import numpy as np
+
+LEAF_VOXELS = nanovdb.LeafMask.bitCount()   # 512
+MASK_WORDS = nanovdb.LeafMask.wordCount()   # 8
+
+
+def make_kernels(cuda, float32, uint64):
+    """Define the Numba kernels once Numba has been imported."""
+
+    @cuda.jit
+    def leaf_stats(values, masks, counts, minima):
+        n = cuda.blockIdx.x
+        v = cuda.threadIdx.x
+        word = masks[n, v >> 6]
+        active = (word >> uint64(v & 63)) & uint64(1)
+
+        smallest = cuda.shared.array(LEAF_VOXELS, float32)
+        smallest[v] = values[n, v] if active else math.inf
+        if v < MASK_WORDS:
+            cuda.atomic.add(counts, n, cuda.popc(masks[n, v]))
+        cuda.syncthreads()
+
+        stride = LEAF_VOXELS // 2
+        while stride > 0:
+            if v < stride and smallest[v + stride] < smallest[v]:
+                smallest[v] = smallest[v + stride]
+            cuda.syncthreads()
+            stride //= 2
+        if v == 0:
+            minima[n] = smallest[0]
+
+    return leaf_stats
 
 
 def main():
@@ -37,7 +69,7 @@ def main():
               "Skipping.")
         return
     try:
-        from numba import cuda, uint32
+        from numba import cuda, float32, uint64
     except ImportError:
         print("This example requires Numba (with CUDA support). Install it "
               "with: pip install numba")
@@ -45,39 +77,42 @@ def main():
     if not cuda.is_available():
         print("Numba reports no CUDA device available. Skipping.")
         return
+    leaf_stats = make_kernels(cuda, float32, uint64)
 
-    # Build a float level-set sphere on the host and upload it to the device.
-    handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
+    handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float,
+                                                     radius=20.0)
     handle.deviceUpload()
-    print(f"Device grid buffer: {handle.size()} bytes at "
-          f"{hex(handle.deviceData())}")
+    grid = handle.deviceGrid(0)
 
-    # Zero-copy: Numba adopts the handle's __cuda_array_interface__ (the
-    # whole device buffer as 1-D uint8) with no copy.
-    dev_bytes = cuda.as_cuda_array(handle)
-    print(f"  numba CUDA array: shape={dev_bytes.shape}, "
-          f"dtype={dev_bytes.dtype}")
+    values = cuda.as_cuda_array(grid.leafValues())
+    masks = cuda.as_cuda_array(grid.leafActiveMasks())
+    origins = cuda.as_cuda_array(grid.leafOrigins())
+    leaves = values.shape[0]
+    print(f"Level set: {leaves} leaves; leafValues {values.shape} with "
+          f"strides {values.strides}, leafActiveMasks {masks.shape}")
 
-    # Trivial per-element kernel over the raw buffer (XOR-fold into a
-    # device scalar) just to demonstrate launching JIT'd Numba code on a
-    # NanoVDB-owned device buffer. Numba's atomic xor takes 32- and 64-bit
-    # integers, so each byte widens to uint32.
-    @cuda.jit
-    def fold_xor(buf, out):
-        i = cuda.grid(1)
-        if i < buf.size:
-            cuda.atomic.xor(out, 0, uint32(buf[i]))
+    counts = cuda.to_device(np.zeros(leaves, np.int32))
+    minima = cuda.device_array(leaves, np.float32)
+    leaf_stats[leaves, LEAF_VOXELS](values, masks, counts, minima)
+    counts = counts.copy_to_host()
+    minima = minima.copy_to_host()
 
-    import numpy as np
-    out = cuda.to_device(np.zeros(1, dtype=np.uint32))
-    threads = 256
-    blocks = (dev_bytes.size + threads - 1) // threads
-    fold_xor[blocks, threads](dev_bytes, out)
-    cuda.synchronize()
-    print(f"  XOR-fold of device buffer = {int(out.copy_to_host()[0])}")
-    print("  (Decoding the NanoGrid ABI itself from Numba requires hand-"
-          "rolled offset math; use the CuPy RawKernel route for C++ "
-          "accessor access — see cupy_rawkernel.py.)")
+    deepest = int(np.argmin(minima))
+    print(f"  {int(counts.sum())} active voxels (device grid reports "
+          f"{grid.activeVoxelCount()}); deepest leaf at "
+          f"{origins.copy_to_host()[deepest].tolist()} reaches "
+          f"{minima[deepest]:.3f}")
+    assert counts.sum() == grid.activeVoxelCount()
+
+    # Check against the host copy of the same leaves.
+    handle.deviceDownload()
+    host = handle.grid(0)
+    bits = np.unpackbits(host.leafActiveMasks().view(np.uint8), axis=1,
+                         bitorder="little").astype(bool)
+    host_minima = np.where(bits, host.leafValues(), np.inf).min(axis=1)
+    assert np.array_equal(counts, bits.sum(axis=1))
+    assert np.array_equal(minima, host_minima)
+    print("  Per-leaf counts and minima match the host grid")
 
 
 if __name__ == "__main__":
