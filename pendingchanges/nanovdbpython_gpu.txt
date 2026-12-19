@@ -10,9 +10,24 @@ NanoVDB:
     indexToGrid;
     voxelsToOnIndexGrid, voxelsToIndexGrid and pointsToGrid; meshToGrid; and
     buildVoxelBlockManager with gatherBoxStencil, gatherBoxStencilColumns and
-    activeVoxelCoords. Each runs on the device of its grid or input arrays,
-    takes an optional stream, and returns once its work is done; CUDA errors in
-    the bindings raise.
+    activeVoxelCoords. Each runs on the device of its grid or input arrays;
+    CUDA errors in the bindings raise.
+  - Device work is asynchronous, as in CuPy and PyTorch. Every tools.cuda
+    function, deviceUpload and deviceDownload take stream=: an int, a CuPy or
+    PyTorch stream, any object with __cuda_stream__, or None for the current
+    stream, which the new nanovdb.cuda.stream(s) context manager sets per
+    thread (nanovdb.cuda.currentStream() reads it). Calls that write only
+    into grids or arrays the caller holds, and zeroCrossing, isoCrossing and
+    buildVoxelBlockManager, queue their work and return without waiting;
+    calls that return a new DeviceGridHandle or a value read on the host
+    wait. Work on one stream runs in order, ordering across streams is the
+    caller's job, and device memory is freed only after the work of every
+    stream that used it. The examples gain cuda_streams.py.
+  - DeviceGridHandle(handle) takes a host GridHandle, e.g. from a host
+    primitive or createNanoGrid, ready for deviceUpload().
+  - Device grids report activeVoxelCount(), nodeCount(level),
+    activeTileCount(level), and valueCount() or pointCount() for index and
+    point grids, read once when the grid reaches the device.
   - nanovdb.math.zeroCrossing and isoCrossing, with device counterparts in
     nanovdb.tools.cuda, run nanovdb::math::zeroCrossing and isoCrossing for
     an (N, 3) array of index-space rays and return (hit, ijk, v, t) as arrays:
@@ -23,6 +38,10 @@ NanoVDB:
   - nanovdb.DeviceArray is the device array that tools return, e.g. meshToGrid's
     distances and the device VoxelBlockManager's read-only firstLeafID() and
     jumpMap(), with the same exports.
+  - The exports carry streams: __dlpack__ makes the consumer's stream wait on
+    the device for the work that writes the data, and
+    __cuda_array_interface__ reports the current stream after ordering it
+    the same way.
 
   API Changes:
   - DeviceGridHandle.deviceGrid(n) returns a device grid type, e.g.
@@ -33,11 +52,15 @@ NanoVDB:
     stay valid after the handle is reset or replaced.
   - tools.cuda.signedFloodFill and sampleFromVoxels take the device grid as
     grid instead of d_grid, and take an optional stream.
+  - DeviceGridHandle.deviceUpload and deviceDownload take stream= instead of
+    sync= and return without waiting for the copy. grid(n), copy() and
+    write() wait for it, and DeviceGridHandle.synchronize() waits
+    explicitly.
 
   Bug Fixes:
-  - Reading a DeviceGridHandle while a deviceUpload or deviceDownload with
-    sync=False was still running could return partly copied data; every access
-    to the handle, and every tools.cuda function given one of its device grids,
-    now waits for a pending transfer.
+  - Reading a DeviceGridHandle's host grids while a deviceUpload or
+    deviceDownload with sync=False was still running could return partly
+    copied data; host-side reads now wait for the latest transfer, and the
+    exports order their consumers after it.
   - Passing a device grid to a host method or tool, or a host grid to a
     tools.cuda function, crashed the interpreter; it now raises TypeError.

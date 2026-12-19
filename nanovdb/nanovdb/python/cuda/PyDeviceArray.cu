@@ -83,7 +83,11 @@ void defineDeviceArray(nb::module_& m)
         "interface or DLPack, e.g. torch.from_dlpack(array); it keeps its "
         "memory alive while any of them uses it. A read-only array, such as a "
         "VoxelBlockManager's, is marked read-only in the CUDA array interface; "
-        "the DLPack export cannot carry that flag, so do not write through it.")
+        "the DLPack export cannot carry that flag, so do not write through it. "
+        "When the last reference goes, the memory is freed after the work that "
+        "wrote it but not after work a consumer queued on a non-blocking "
+        "stream: keep the consumer's array alive until that work is done, as "
+        "PyTorch asks of its tensors with record_stream.")
         .def_prop_ro("shape", [](const DeviceArray& a) { return toTuple(a.shape()); }, "Shape of the array.")
         .def_prop_ro("dtype", [](const DeviceArray& a) { return std::string(a.typestr()); },
                      "Element type as a CUDA array interface typestr, e.g. '<f4' for float32.")

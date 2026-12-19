@@ -42,10 +42,13 @@ PYTHONPATH=. python /path/to/<example>.py
 
 These require a CUDA build of `nanovdb` and a CUDA-capable GPU; each
 skips with a printed message when the build, the GPU, or the GPU
-library it uses is unavailable.
+library it uses is unavailable. Device calls queue their work on a CUDA
+stream and return without waiting, as CuPy and PyTorch calls do;
+[`cuda_streams.py`](cuda_streams.py) shows the model.
 
 | Script | What it shows |
 | --- | --- |
+| [`cuda_streams.py`](cuda_streams.py) | The stream model: four CuPy streams each upload a grid, cast rays with `tools.cuda.zeroCrossing` and reduce the hits with CuPy, all queued without a host wait under `with stream, nanovdb.cuda.stream(stream):`; then one stream's CuPy output feeds `tools.cuda.sampleFromVoxels` on another, ordered by an event. Requires CuPy. |
 | [`gpu_load_inspect.py`](gpu_load_inspect.py) | `nanovdb.io.deviceReadGrid` → `handle.deviceUpload()` → zero-copy `cupy.asarray(handle)` view of the device buffer; the host `grid(n)` (a `FloatGrid`) vs the device `deviceGrid(n)` (a `FloatDeviceGrid`), and a host tool rejecting the device grid. Requires CuPy. |
 | [`cupy_rawkernel.py`](cupy_rawkernel.py) | A `cupy.RawKernel` that `#include <nanovdb/NanoVDB.h>` (compiled against `nanovdb.get_include()`) and reads a `const nanovdb::NanoGrid<float>*` straight from `deviceGrid.data()`. Documents the device-pointer ABI. Requires CuPy + NanoVDB headers. |
 | [`numba_cuda.py`](numba_cuda.py) | Adopting a NanoVDB device buffer as a zero-copy `numba.cuda` array through `__cuda_array_interface__` (Numba can't parse the C++ ABI, so it operates on the raw buffer). Requires Numba. |

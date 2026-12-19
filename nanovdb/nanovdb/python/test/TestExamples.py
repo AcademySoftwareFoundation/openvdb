@@ -44,6 +44,7 @@ EXAMPLE_SCRIPTS = [
     "validate.py",
     # GPU examples
     "collide_level_set_cuda.py",
+    "cuda_streams.py",
     "cupy_rawkernel.py",
     "device_topology_ops.py",
     "gpu_load_inspect.py",

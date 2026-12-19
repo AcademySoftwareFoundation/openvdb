@@ -8,7 +8,9 @@ equivalent of the host ``createTrilinearSampler`` used by
 grid (``FloatDeviceGrid`` or ``DoubleDeviceGrid``) and an ``(N, 3)`` CuPy
 array of WORLD-space query points, it writes trilinear samples into an
 ``(N,)`` array and (optionally) analytic gradients into an ``(N, 3)``
-array, all on the GPU, and returns once done:
+array, all on the GPU. It queues the work on the current stream and returns
+without waiting; reading ``values`` through CuPy on the same stream orders
+the read after it:
 
     tools.cuda.sampleFromVoxels(points, grid, values)
     tools.cuda.sampleFromVoxels(points, grid, values, gradients)

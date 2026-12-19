@@ -10,8 +10,9 @@ CUDA Array Interface (``cupy.asarray(handle)``).
 
 Key facts demonstrated:
 
-* ``handle.deviceUpload()`` copies on the device's default stream and, by
-  default, returns once the copy is done.
+* ``handle.deviceUpload()`` queues the copy on the current stream
+  (``nanovdb.cuda.currentStream()``) and returns without waiting for it;
+  tools on that stream and the exports are ordered after it.
 * ``handle.__cuda_array_interface__`` (and ``__dlpack__``) expose the
   whole device buffer as a 1-D ``uint8`` array; ``handle.deviceData()``
   is ``None`` until ``deviceUpload`` runs.
