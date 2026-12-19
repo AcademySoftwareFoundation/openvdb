@@ -32,8 +32,9 @@ namespace pynanovdb {
 /// @brief The device side of a DeviceGridHandle: its grids in device memory,
 ///        either owned or a view of a caller's device array, the topology
 ///        counts of each grid, and the streams whose work has used it. The
-///        handle shares it with the device grids and DLPack exports taken from
-///        it, so they keep it alive after the handle is reset or replaced.
+///        handle shares it with the device grids, their leaf views and the
+///        DLPack exports taken from it, so they keep it alive after the handle
+///        is reset or replaced.
 ///        Owned grids are freed on the legacy default stream once the work the
 ///        bindings queued on them, tools and transfers, is done. Consumers of
 ///        the exports keep them alive until their own work on them is done.
@@ -181,8 +182,8 @@ private:
 ///   - The host side is pinned in place (cudaHostRegister) at its first
 ///     transfer, so later transfers are asynchronous, and a handle built or
 ///     read on the host that never transfers never calls CUDA.
-///   - The device side is a DeviceStorage shared with the device grids and
-///     DLPack exports taken from it, which keep it alive after the handle is
+///   - The device side is a DeviceStorage shared with the device grids, their
+///     leaf views and DLPack exports taken from it, which keep it alive after the handle is
 ///     reset or replaced. It lives on the device where the grids were built
 ///     or first uploaded (for viewed arrays, the device of the device array).
 ///   - Transfers are queued on a stream of that device, like the tools, and

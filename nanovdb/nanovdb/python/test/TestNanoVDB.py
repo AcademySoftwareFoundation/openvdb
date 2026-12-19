@@ -1050,6 +1050,7 @@ class TestTreeNodeWalking(unittest.TestCase):
         offsets = index.leafFirstOffsets()
         self.assertEqual(offsets.shape, (index.tree().nodeCount(0),))
         self.assertEqual(offsets.dtype, np.uint64)
+        self.assertFalse(offsets.flags.writeable)
         counts = np.unpackbits(index.leafActiveMasks().view(np.uint8), axis=1).sum(axis=1)
         self.assertTrue(np.array_equal(offsets[1:], offsets[:-1] + counts[:-1]))
         # The first active voxel of a leaf has the leaf's first offset.

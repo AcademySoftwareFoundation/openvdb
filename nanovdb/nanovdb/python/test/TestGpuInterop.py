@@ -657,8 +657,9 @@ class TestDeviceLeafArrays(unittest.TestCase):
         values = grid.leafValues()
         masks = grid.leafActiveMasks()
         n = grid.nodeCount(0)
-        self.assertEqual(values.shape, (n, 512))
-        self.assertEqual(masks.shape, (n, 8))
+        words = nanovdb.LeafMask.wordCount()
+        self.assertEqual(values.shape, (n, nanovdb.LeafMask.bitCount()))
+        self.assertEqual(masks.shape, (n, words))
         self.assertFalse(values.readOnly)
         self.assertTrue(masks.readOnly)
         self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(values)), host.leafValues()))
@@ -669,8 +670,8 @@ class TestDeviceLeafArrays(unittest.TestCase):
         itemsize = cp.dtype(values.dtype).itemsize
         leafBytes = values.__cuda_array_interface__["strides"][0]
         self.assertEqual(values.__cuda_array_interface__["strides"], (leafBytes, itemsize))
-        self.assertEqual(masks.__cuda_array_interface__["strides"], (leafBytes, 8))
-        self.assertGreater(leafBytes, 512 * itemsize)
+        self.assertEqual(masks.__cuda_array_interface__["strides"], (leafBytes, cp.dtype(cp.uint64).itemsize))
+        self.assertGreater(leafBytes, nanovdb.LeafMask.bitCount() * itemsize)
         self.assertTrue(masks.__cuda_array_interface__["data"][1])
 
     def test_float_grid(self):
@@ -688,10 +689,10 @@ class TestDeviceLeafArrays(unittest.TestCase):
         handle = _sphere_on_device()
         values = cp.asarray(handle.deviceGrid(0).leafValues())
         values[0, 0] = 123.0
-        values[-1, 511] = -7.0
+        values[-1, -1] = -7.0
         handle.deviceDownload()
         self.assertEqual(handle.grid(0).leafValues()[0, 0], 123.0)
-        self.assertEqual(handle.grid(0).leafValues()[-1, 511], -7.0)
+        self.assertEqual(handle.grid(0).leafValues()[-1, -1], -7.0)
 
     def test_index_grid(self):
         cp = _require_cupy(self)
@@ -718,10 +719,11 @@ class TestDeviceLeafArrays(unittest.TestCase):
     def test_empty_grid(self):
         cp = _require_cupy(self)
         grid = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.zeros((0, 3), dtype=cp.int32)).deviceGrid(0)
-        self.assertEqual(grid.leafActiveMasks().shape, (0, 8))
+        words = nanovdb.LeafMask.wordCount()
+        self.assertEqual(grid.leafActiveMasks().shape, (0, words))
         self.assertEqual(grid.leafOrigins().shape, (0, 3))
         self.assertEqual(grid.leafFirstOffsets().shape, (0,))
-        self.assertEqual(cp.asarray(grid.leafActiveMasks()).shape, (0, 8))
+        self.assertEqual(cp.asarray(grid.leafActiveMasks()).shape, (0, words))
 
     def test_views_keep_grid_alive(self):
         cp = _require_cupy(self)

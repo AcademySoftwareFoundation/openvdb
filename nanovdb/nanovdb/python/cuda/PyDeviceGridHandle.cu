@@ -19,7 +19,7 @@
 #include <memory> // for std::shared_ptr, std::make_shared
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
 #include <string>
-#include <type_traits> // for std::is_same_v
+#include <type_traits> // for std::is_same_v, std::is_invocable_r_v
 #include <vector>
 
 namespace nb = nanobind;
@@ -53,6 +53,7 @@ DeviceArray leafView(const DeviceGrid<BuildT>& grid, MemberT member, size_t colu
 {
     using LeafT = nanovdb::NanoLeaf<BuildT>;
     static_assert(sizeof(LeafT) % sizeof(T) == 0, "a leaf's size must be a whole number of elements");
+    static_assert(std::is_invocable_r_v<const T*, MemberT, const LeafT*>, "member maps a leaf to its T elements");
     const LeafT* leaves = firstLeaf(grid, caller);
     DeviceGuard  guard(grid.device, caller);
     auto         ready = std::make_shared<const ReadyEvent>(toStream(stream, grid.device, caller), caller);
@@ -72,7 +73,7 @@ DeviceArray leafView(const DeviceGrid<BuildT>& grid, MemberT member, size_t colu
 template<typename BuildT>
 __global__ void leafOriginsKernel(const nanovdb::NanoLeaf<BuildT>* leaves, uint32_t count, int32_t* out)
 {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const nanovdb::Coord origin = leaves[i].origin();
     out[3 * i] = origin[0], out[3 * i + 1] = origin[1], out[3 * i + 2] = origin[2];
@@ -101,8 +102,9 @@ void defineDeviceGrid(nb::module_& m, const char* name, const char* doc)
             "n-th voxel. The DeviceArray is strided, one leaf apart per row. Writing "
             "through it changes the grid but not its statistics or checksum. Its "
             "exports wait for the work queued on stream before the call. As for "
-            "Grid.leafValues(), only for grids whose leaves store their values "
-            "(not Fp*, Index, Mask, bool or Point; Half grids give float16) and "
+            "Grid.leafValues(), only for scalar grids whose leaves store their "
+            "values (not vector, Fp*, Index, Mask, bool or Point; Half grids give "
+            "float16) and "
             "only on breadth-first grids; a grid with no leaves gives (0, 512).");
     }
     cls.def(

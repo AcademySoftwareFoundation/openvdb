@@ -14,8 +14,10 @@
 #include "PyHalf.h"
 #include "PyTyped.h"
 
+#include <cstddef>      // size_t
 #include <cstdint>      // int32_t, int64_t, uint64_t
 #include <memory>       // std::unique_ptr
+#include <optional>     // std::optional
 #include <tuple>        // std::make_tuple
 #include <type_traits>  // std::is_arithmetic_v, std::is_same_v, std::enable_if
 
@@ -631,7 +633,9 @@ struct PyLeafLayoutBinder
             "breadth-first grids.");
 
         if constexpr (nanovdb::BuildTraits<BuildT>::is_index) {
-            using ViewT = nb::ndarray<nb::numpy, uint64_t, nb::shape<-1>>;
+            static_assert(sizeof(LeafT) % sizeof(uint64_t) == 0,
+                          "leafFirstOffsets() expresses the per-leaf stride in uint64 words");
+            using ViewT = nb::ndarray<nb::numpy, const uint64_t, nb::shape<-1>>;
             cls.def("leafFirstOffsets",
                 [](nb::handle py_self) -> Typed<ViewT> {
                     auto& grid = nb::cast<GridT&>(py_self);
@@ -646,12 +650,12 @@ struct PyLeafLayoutBinder
                     const void* data = first ? static_cast<const void*>(&first->data()->mOffset)
                                              : static_cast<const void*>(&grid);
                     return asTyped<ViewT>(nb::cast(
-                        nb::ndarray<nb::numpy, uint64_t, nb::ndim<1>, nb::device::cpu>(
-                            const_cast<void*>(data), size_t(1), shape, py_self, strides),
+                        nb::ndarray<nb::numpy, const uint64_t, nb::ndim<1>, nb::device::cpu>(
+                            data, size_t(1), shape, py_self, strides),
                         nb::rv_policy::reference));
                 },
                 nb::keep_alive<0, 1>(),
-                "Return a zero-copy (N_leaves,) uint64 NumPy view of every leaf's "
+                "Return a zero-copy, read-only (N_leaves,) uint64 NumPy view of every leaf's "
                 "first value index, in breadth-first leaf order. In an OnIndex grid "
                 "voxel n of a leaf has value index offset + (active voxels before n "
                 "in the leaf's mask), if it is active; in an Index grid, offset + n. "

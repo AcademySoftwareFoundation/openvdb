@@ -36,6 +36,7 @@ nb::tuple toTuple(const std::vector<size_t>& shape)
 nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
                             int device, const OrderBefore& order, const char* caller, const std::vector<int64_t>& strides)
 {
+    requireStrides(shape, strides, caller);
     DeviceGuard        guard(device, caller);
     const cudaStream_t stream = toStream(currentStream(device), device, caller);
     order(stream);
@@ -47,10 +48,9 @@ nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, 
     if (strides.empty()) {
         cai["strides"] = nb::none();
     } else {
-        const int64_t itemsize = std::stoll(typestr + 2); // a typestr ends in the item size, e.g. "<f4"
-        nb::list      bytes;
-        for (int64_t stride : strides) bytes.append(stride * itemsize);
-        cai["strides"] = nb::tuple(bytes);
+        nb::list list;
+        for (int64_t stride : strides) list.append(stride);
+        cai["strides"] = nb::tuple(list);
     }
     cai["stream"] = isLegacyStream(stream) ? kLegacyStream : reinterpret_cast<uintptr_t>(stream);
     return cai;
@@ -60,6 +60,7 @@ nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>
                          int device, const nb::kwargs& kwargs, const OrderBefore& order, const char* caller,
                          const std::vector<int64_t>& strides)
 {
+    requireStrides(shape, strides, caller);
     if (kwargs.contains("copy") && !kwargs["copy"].is_none() && nb::cast<bool>(kwargs["copy"]))
         throw nb::buffer_error((std::string(caller) + ": copy=True is not supported; the export is zero-copy").c_str());
     if (kwargs.contains("dl_device") && !kwargs["dl_device"].is_none()) {
@@ -120,7 +121,7 @@ void defineDeviceArray(nb::module_& m)
                      [](const DeviceArray& a) {
                          return cudaArrayInterface(a.data(), a.shape(), a.typestr(), a.readOnly(), a.device(),
                                                    orderBefore(a, "DeviceArray.__cuda_array_interface__"),
-                                                   "DeviceArray.__cuda_array_interface__", a.strides());
+                                                   "DeviceArray.__cuda_array_interface__", a.byteStrides());
                      },
                      "CUDA array interface (version 3), e.g. for cupy.asarray(array). Its "
                      "stream is nanovdb.cuda.currentStream(), ordered after the work that "

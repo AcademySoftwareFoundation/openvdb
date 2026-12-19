@@ -49,6 +49,14 @@ template<> inline const char* typestrOf<uint64_t>() { return "<u8"; }
 template<> inline const char* typestrOf<uint8_t>() { return "|u1"; }
 template<> inline const char* typestrOf<bool>() { return "|b1"; }
 
+/// @brief Checks that @a strides, if any, give one stride per dimension of @a shape.
+/// @throw std::logic_error naming @a caller otherwise
+inline void requireStrides(const std::vector<size_t>& shape, const std::vector<int64_t>& strides, const std::string& caller)
+{
+    if (!strides.empty() && strides.size() != shape.size())
+        throw std::logic_error(caller + ": strides and shape differ in length");
+}
+
 /// @brief An array in device memory that a tools.cuda function returns, e.g.
 ///        meshToGrid's distances, or that views a device grid, e.g. its leaf
 ///        values. Python sees it through __cuda_array_interface__ and
@@ -83,8 +91,7 @@ public:
     static DeviceArray view(std::shared_ptr<void> owner, const T* data, std::vector<size_t> shape, int device, bool readOnly,
                             std::shared_ptr<const ReadyEvent> ready, std::vector<int64_t> strides = {})
     {
-        if (!strides.empty() && strides.size() != shape.size())
-            throw std::logic_error("DeviceArray: strides and shape differ in length");
+        requireStrides(shape, strides, "DeviceArray");
         return DeviceArray(std::move(owner), const_cast<T*>(data), std::move(shape), std::move(strides),
                            nanobind::dtype<T>(), typestrOf<T>(), device, readOnly, std::move(ready));
     }
@@ -92,6 +99,14 @@ public:
     void*                      data() const { return mData; }
     const std::vector<size_t>& shape() const { return mShape; }
     const std::vector<int64_t>& strides() const { return mStrides; } // in elements; empty if C-contiguous
+
+    /// @brief The strides in bytes, as the CUDA array interface gives them; empty if C-contiguous.
+    std::vector<int64_t> byteStrides() const
+    {
+        std::vector<int64_t> bytes;
+        for (int64_t stride : mStrides) bytes.push_back(stride * int64_t(mDtype.bits / 8));
+        return bytes;
+    }
     nanobind::dlpack::dtype    dtype() const { return mDtype; }
     const char*                typestr() const { return mTypestr; }
     int                        device() const { return mDevice; }
@@ -139,7 +154,7 @@ private:
 using OrderBefore = std::function<void(cudaStream_t)>;
 
 /// @brief The CUDA array interface (version 3) of device memory on @a device,
-///        with @a strides in elements, or C-contiguous if they are empty. Its
+///        with @a strides in bytes, or C-contiguous if they are empty. Its
 ///        stream is the device's current stream, which @a order first makes
 ///        wait for the data, as PyTorch reports its own current stream.
 nanobind::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
