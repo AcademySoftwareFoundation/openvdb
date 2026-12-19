@@ -60,8 +60,9 @@ template<typename TreeT, int Order> void defineCreateSampler(nb::module_& m, con
 {
     m.def(
         name, [](const Grid<TreeT>& grid) { return math::createSampler<Order, TreeT, false>(grid.tree()); }, "grid"_a,
+        nb::keep_alive<0, 1>(),
         "Build a sampler of the matching order that reads values from the "
-        "given grid's tree.");
+        "given grid's tree. The sampler keeps the grid alive.");
 }
 
 } // namespace

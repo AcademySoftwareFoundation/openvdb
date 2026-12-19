@@ -16,4 +16,5 @@ NanoVDB:
   - Added a borrowing mergeGrids(const GridHandle<BufferT>* const*, size_t, pool) overload to GridHandle.h; the VectorT overload delegates to it and now returns an empty handle when the inputs hold no grids. The borrowing overload throws std::invalid_argument for a null handle pointer, and std::runtime_error when a grid other than the last has a size that is not a multiple of NANOVDB_DATA_ALIGNMENT or the merge would exceed UINT32_MAX grids, as cuda::mergeGridHandles does.
 
   Bug Fixes:
+  - Accessors from Grid.getAccessor() and samplers from the math.create*Sampler() factories now keep their grid alive; one taken from a temporary handle read freed memory once the handle was collected.
   - tools::Extrema and Stats on vector value types store each value's squared length in the type lengthSqr() returns rather than the component type. Rgba8 grids truncated it to uint8_t, so their recorded min/max were arbitrary.

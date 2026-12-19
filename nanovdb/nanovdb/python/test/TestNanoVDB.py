@@ -543,6 +543,32 @@ class TestGridHandle(unittest.TestCase):
         self.assertFalse(hasattr(nanovdb.GridHandle(), "isEmpty"))
 
 
+class TestGridLifetime(unittest.TestCase):
+    def test_accessors_and_samplers_keep_their_grid_alive(self):
+        # Each reader outlives every Python reference to its grid and handle.
+        ijk = nanovdb.math.Coord(20, 0, 0)
+
+        def sphere(value):
+            handle = nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20)
+            handle.grid().getAccessor().setVoxel(ijk, value)
+            return handle
+
+        accessor = sphere(7.0).copy().grid().getAccessor()
+        samplers = [create(sphere(7.0).grid()) for create in (
+            nanovdb.math.createNearestNeighborSampler,
+            nanovdb.math.createTrilinearSampler,
+            nanovdb.math.createTriquadraticSampler,
+            nanovdb.math.createTricubicSampler,
+        )]
+        gc.collect()
+        # Reuse any freed memory for grids holding a different value.
+        others = [sphere(-3.0) for _ in range(8)]
+        self.assertEqual(accessor(ijk), 7.0)
+        for sampler in samplers:
+            self.assertEqual(sampler(ijk), 7.0)
+        del others
+
+
 class TestGridHandleExchange(unittest.TestCase):
     def test_list_to_vector(self):
         handle = nanovdb.tools.createLevelSetTorus(nanovdb.GridType.Double)

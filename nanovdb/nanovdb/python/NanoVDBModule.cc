@@ -494,7 +494,9 @@ template<typename BuildT> void defineNanoGrid(nb::module_& m, const char* name)
         "header / transform / blind data, and adds the typed tree and "
         "accessor API for the underlying value type.")
         .def("getAccessor", &NanoGrid<BuildT>::getAccessor,
-             "Return a DefaultReadAccessor caching the most recently visited path.")
+             nb::keep_alive<0, 1>(),
+             "Return a DefaultReadAccessor caching the most recently visited "
+             "path. The accessor keeps the grid alive.")
         .def("activeVoxelCount", &NanoGrid<BuildT>::activeVoxelCount,
              "Total number of active voxels in this grid. See nanovdb::Grid::activeVoxelCount in NanoVDB.h.")
         .def("isSequential", [](const NanoGrid<BuildT>& grid) { return grid.isSequential(); },
