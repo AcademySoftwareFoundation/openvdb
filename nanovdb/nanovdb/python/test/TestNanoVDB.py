@@ -1803,11 +1803,32 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertNotEqual(grid.data(), 0)
         self.assertEqual(repr(grid), "<nanovdb.FloatDeviceGrid: device 0, %d bytes>" % handle.gridSize(0))
         # Nothing that would read device memory on the host is bound.
-        for name in ("tree", "getAccessor", "activeVoxelCount", "leafValues", "gridName"):
+        for name in ("tree", "getAccessor", "leafValues", "gridName", "valueCount"):
             self.assertFalse(hasattr(grid, name), name)
         double = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Double, 20)
         double.deviceUpload()
         self.assertIsInstance(double.deviceGrid(), nanovdb.DoubleDeviceGrid)
+
+    def test_device_grid_counts(self):
+        # Read when the grid reaches the device: from the host grids on upload,
+        # from the grid headers for a grid built on the device.
+        sphere = _deviceHandle(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Float, 20))
+        index = _deviceHandle(nanovdb.tools.createNanoGridOnIndex(
+            sphere.grid(), includeStats=False, includeTiles=False))
+        coarse = nanovdb.tools.cuda.coarsenGrid(index.deviceGrid())
+        coarse.deviceDownload()
+        for handle in (sphere, index, coarse):
+            grid, host = handle.deviceGrid(), handle.grid()
+            self.assertEqual(grid.activeVoxelCount(), host.activeVoxelCount())
+            for level in range(3):
+                self.assertEqual(grid.nodeCount(level), host.tree().nodeCount(level))
+            for level in range(1, 4):
+                self.assertEqual(grid.activeTileCount(level), host.tree().activeTileCount(level))
+            self.assertRaises(ValueError, grid.nodeCount, 3)
+            self.assertRaises(ValueError, grid.activeTileCount, 0)
+        for handle in (index, coarse):
+            self.assertEqual(handle.deviceGrid().valueCount(), handle.grid().valueCount())
+        self.assertLess(coarse.deviceGrid().activeVoxelCount(), index.deviceGrid().activeVoxelCount())
 
     def test_host_and_device_grids_do_not_mix(self):
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
@@ -2518,6 +2539,10 @@ class TestDeviceVoxelBlockManager(unittest.TestCase):
         handle = nanovdb.DeviceGridHandle(host, device)
         with self.assertRaisesRegex(ValueError, "leaves with no active voxels"):
             nanovdb.tools.cuda.buildVoxelBlockManager(handle.deviceGrid())
+        # The handle's storage keeps the answer for every device grid taken from it.
+        coords = torch.zeros((self.valueCount, 3), dtype=torch.int32, device=self.cuda)
+        with self.assertRaisesRegex(ValueError, "leaves with no active voxels"):
+            nanovdb.tools.cuda.activeVoxelCoords(handle.deviceGrid(), coords)
 
     def test_active_voxel_coords_and_box_stencil(self):
         torch = self.torch

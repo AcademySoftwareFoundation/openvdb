@@ -25,7 +25,6 @@ namespace pynanovdb {
 namespace {
 
 using OnIndexDeviceGrid = DeviceGrid<nanovdb::ValueOnIndex>;
-using Header = DeviceGridHeader<nanovdb::ValueOnIndex>;
 
 constexpr size_t MaskWords = nanovdb::Mask<3>::WORD_COUNT; // uint64 words per leaf mask
 
@@ -39,16 +38,16 @@ void requireSameDevice(const char* caller, const OnIndexDeviceGrid& grid, int ar
     if (arrayDevice != grid.device) fail(caller, "the arrays must be on the grids' device");
 }
 
-uint32_t leafCount(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
+uint32_t leafCount(const OnIndexDeviceGrid& grid)
 {
-    return Header::leafCount(grid.grid(), stream, caller);
+    return grid.counts.nodeCount[0];
 }
 
 // The kernels index sidecars by value index, so a shorter array would be read
 // or written out of bounds.
-void requireValueCountRows(const char* caller, const char* name, const OnIndexDeviceGrid& grid, size_t rows, cudaStream_t stream)
+void requireValueCountRows(const char* caller, const char* name, const OnIndexDeviceGrid& grid, size_t rows)
 {
-    const uint64_t valueCount = Header::valueCount(grid.grid(), stream, caller);
+    const uint64_t valueCount = grid.counts.valueCount();
     if (rows < valueCount) {
         fail(caller, std::string(name) + " has " + std::to_string(rows) + " rows but its grid has " +
                          std::to_string(valueCount) + " value indices (grid.valueCount()); it needs one row for each");
@@ -84,10 +83,10 @@ void defineInject(nb::module_& m)
             waitFor(dstGrid, caller);
             nb::gil_scoped_release   release;
             const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
-            requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0), s);
-            requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0), s);
+            requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0));
+            requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0));
             using Op = nanovdb::util::cuda::InjectGridDataFunctor<nanovdb::ValueOnIndex, T>;
-            if (const uint32_t leaves = leafCount(caller, srcGrid, s)) {
+            if (const uint32_t leaves = leafCount(srcGrid)) {
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data());
             }
@@ -112,10 +111,10 @@ void defineInject(nb::module_& m)
             waitFor(dstGrid, caller);
             nb::gil_scoped_release   release;
             const cudaStream_t       s = toStream(stream, srcGrid.device, caller);
-            requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0), s);
-            requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0), s);
+            requireValueCountRows(caller, "srcSidecar", srcGrid, srcSidecar.shape(0));
+            requireValueCountRows(caller, "dstSidecar", dstGrid, dstSidecar.shape(0));
             using Op = nanovdb::util::cuda::InjectGridFeatureFunctor<nanovdb::ValueOnIndex, T>;
-            if (const uint32_t leaves = leafCount(caller, srcGrid, s)) {
+            if (const uint32_t leaves = leafCount(srcGrid)) {
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data(), srcSidecar.shape(1));
             }
@@ -144,8 +143,8 @@ void defineInjectData(nb::module_& m)
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
-            requireValueCountRows(caller, "predicate", grid, predicate.shape(0), s);
-            const uint32_t leaves = leafCount(caller, grid, s);
+            requireValueCountRows(caller, "predicate", grid, predicate.shape(0));
+            const uint32_t leaves = leafCount(grid);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
             using Op = nanovdb::util::cuda::InjectPredicateToMaskFunctor<nanovdb::ValueOnIndex>;
             if (leaves) {
@@ -170,7 +169,7 @@ void defineInjectData(nb::module_& m)
             waitFor(srcGrid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, dstGrid.device, caller);
-            const uint32_t         leaves = leafCount(caller, dstGrid, s);
+            const uint32_t         leaves = leafCount(dstGrid);
             requireMaskWords(caller, leafMasks.shape(0), leaves);
             using Op = nanovdb::util::cuda::InjectGridMaskFunctor<nanovdb::ValueOnIndex>;
             constexpr unsigned threads = 128;

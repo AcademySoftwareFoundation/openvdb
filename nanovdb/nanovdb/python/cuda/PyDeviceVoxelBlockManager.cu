@@ -33,7 +33,6 @@ namespace {
 using OnIndexDeviceGrid = DeviceGrid<nanovdb::ValueOnIndex>;
 using DeviceBufferT = nanovdb::cuda::Buffer<std::byte>;
 using VBMHandleT = nanovdb::tools::VoxelBlockManagerHandle<DeviceBufferT>;
-using Header = DeviceGridHeader<nanovdb::ValueOnIndex>;
 
 [[noreturn]] void fail(const char* caller, const std::string& message)
 {
@@ -67,35 +66,40 @@ __global__ void emptyLeafKernel(const nanovdb::NanoGrid<nanovdb::ValueOnIndex>* 
     }
 }
 
-struct GridCounts
-{
-    uint64_t valueCount;
-    uint64_t activeVoxelCount;
-};
-
 // The device VBM addresses active voxels by value index 1..activeVoxelCount in
 // leaf order, which needs one value index per active voxel plus the background
 // (no stats, tile values or active tiles) and no empty leaves. The rest of the
 // layout, sequential leaves, holds for every OnIndex grid NanoVDB builds.
-GridCounts requireVoxelBlockManagerGrid(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
+// Whether the grid has a leaf with no active voxel. A kernel checks once per
+// grid and the grid's storage keeps the answer, so only the first call waits.
+bool hasEmptyLeaves(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
 {
-    const GridCounts counts{Header::valueCount(grid.grid(), stream, caller), Header::activeVoxelCount(grid.grid(), stream, caller)};
-    if (counts.valueCount != counts.activeVoxelCount + 1) {
-        fail(caller, "the grid has " + std::to_string(counts.valueCount) + " value indices for " +
-                         std::to_string(counts.activeVoxelCount) +
-                         " active voxels; it needs exactly one per active voxel plus the background, so no stats, "
-                         "tile values or active tiles. Use voxelsToOnIndexGrid, or createNanoGridOnIndex(src, "
-                         "includeStats=False, includeTiles=False) on a source without active tiles");
-    }
-    if (const uint32_t leafCount = Header::leafCount(grid.grid(), stream, caller)) {
+    if (const auto known = grid.storage->emptyLeaves(grid.index)) return *known;
+    bool found = false;
+    if (const uint32_t leafCount = grid.counts.nodeCount[0]) {
         DeviceBufferT flag(stream, sizeof(int), nanovdb::cuda::noInit);
         checkCuda(cudaMemsetAsync(flag.data(), 0, sizeof(int), stream), caller);
         constexpr unsigned threads = 256;
         const unsigned     blocks = unsigned(std::min<uint64_t>((uint64_t(leafCount) + threads - 1) / threads, 4096));
         emptyLeafKernel<<<blocks, threads, 0, stream>>>(grid.grid(), leafCount, reinterpret_cast<int*>(flag.data()));
         checkCuda(cudaGetLastError(), caller);
-        if (readDevice<int>(flag.data(), stream, caller)) fail(caller, "the grid has leaves with no active voxels");
+        found = readDevice<int>(flag.data(), stream, caller) != 0;
     }
+    grid.storage->setEmptyLeaves(grid.index, found);
+    return found;
+}
+
+const GridCounts& requireVoxelBlockManagerGrid(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
+{
+    const GridCounts& counts = grid.counts;
+    if (counts.valueCount() != counts.activeVoxelCount + 1) {
+        fail(caller, "the grid has " + std::to_string(counts.valueCount()) + " value indices for " +
+                         std::to_string(counts.activeVoxelCount) +
+                         " active voxels; it needs exactly one per active voxel plus the background, so no stats, "
+                         "tile values or active tiles. Use voxelsToOnIndexGrid, or createNanoGridOnIndex(src, "
+                         "includeStats=False, includeTiles=False) on a source without active tiles");
+    }
+    if (hasEmptyLeaves(caller, grid, stream)) fail(caller, "the grid has leaves with no active voxels");
     return counts;
 }
 
@@ -240,9 +244,9 @@ void defineGatherBoxStencil(nb::module_& m)
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
-            const GridCounts       counts = requireVoxelBlockManagerGrid(caller, grid, s);
-            requireRows(caller, "values", values.shape(0), counts.valueCount);
-            requireRows(caller, "out", out.shape(0), counts.valueCount);
+            const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
+            requireRows(caller, "values", values.shape(0), counts.valueCount());
+            requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
@@ -317,9 +321,9 @@ void defineGatherBoxStencilColumns(nb::module_& m)
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
-            const GridCounts       counts = requireVoxelBlockManagerGrid(caller, grid, s);
-            requireRows(caller, "values", values.shape(0), counts.valueCount);
-            requireRows(caller, "out", out.shape(0), counts.valueCount);
+            const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
+            requireRows(caller, "values", values.shape(0), counts.valueCount());
+            requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
@@ -384,7 +388,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
-            const GridCounts       counts = requireVoxelBlockManagerGrid(caller, grid, s);
+            const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             return dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 return build<decltype(width)::value>(caller, grid, counts, firstOffset, lastOffset, nBlocks, s);
             });
@@ -421,8 +425,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             DeviceGridScope        scope(grid, caller);
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, caller);
-            const GridCounts       counts = requireVoxelBlockManagerGrid(caller, grid, s);
-            requireRows(caller, "out", out.shape(0), counts.valueCount);
+            const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
+            requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
                 const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);

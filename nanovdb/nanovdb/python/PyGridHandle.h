@@ -39,8 +39,9 @@ struct PyGridOp
         if constexpr (OnDevice) {
             auto* grid = handle.template deviceGrid<BuildT>(n);
             if (!grid) return nb::none();
-            return nb::cast(DeviceGrid<BuildT>(grid, handle.deviceId(), handle.gridType(n), handle.gridSize(n),
-                                               handle.deviceStorage()));
+            const auto& storage = handle.deviceStorage();
+            return nb::cast(DeviceGrid<BuildT>(grid, handle.deviceId(), handle.gridType(n), handle.gridSize(n), n,
+                                               storage->counts(n), storage));
         } else {
             auto* grid = handle.template grid<BuildT>(n);
             return grid ? nb::cast(grid, nb::rv_policy::reference) : nb::none();

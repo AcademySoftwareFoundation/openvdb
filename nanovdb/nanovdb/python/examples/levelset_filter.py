@@ -98,8 +98,7 @@ class GatherBackend:
         if grid is None:
             handle.deviceUpload()
             grid = handle.deviceGrid(0)
-        n = int(nanovdb.tools.cuda.buildVoxelBlockManager(
-            grid, log2BlockWidth=LOG2_BLOCK_WIDTH).lastOffset())
+        n = grid.activeVoxelCount()
         return {"handle": handle, "grid": grid, "n": n}
 
     def active_coords(self, g):

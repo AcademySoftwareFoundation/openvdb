@@ -5,7 +5,7 @@
 
 #include <nanovdb/NanoVDB.h>
 
-#include <cstdint> // for uint64_t
+#include <cstdint> // for uint32_t, uint64_t
 #include <memory> // for std::shared_ptr
 #include <utility> // for std::move
 
@@ -13,6 +13,36 @@ namespace pynanovdb {
 
 /// @brief The device side of a DeviceGridHandle (see cuda/PyDeviceGridHandle.h).
 class DeviceStorage;
+
+/// @brief A grid's topology counts, from its GridData and TreeData headers.
+///        No tools.cuda function changes a grid's topology in place, so they
+///        are read once, when the grid reaches the device.
+struct GridCounts
+{
+    uint64_t data1 = 0; // GridData::mData1: valueCount of an index grid, pointCount of a point grid
+    uint64_t activeVoxelCount = 0;
+    uint32_t nodeCount[3] = {}; // leaf, lower, upper
+    uint32_t activeTileCount[3] = {}; // lower, upper, root
+
+    /// @brief Values indexed by an index grid, including the background.
+    uint64_t valueCount() const { return data1; }
+    /// @brief Points of a point grid.
+    uint64_t pointCount() const { return data1; }
+
+    /// @brief The counts of the grid whose headers start at @a grid, in host memory.
+    static GridCounts of(const nanovdb::GridData* grid)
+    {
+        const auto* tree = static_cast<const nanovdb::TreeData*>(grid->treePtr());
+        GridCounts  counts;
+        counts.data1 = grid->mData1;
+        counts.activeVoxelCount = tree->mVoxelCount;
+        for (int i = 0; i < 3; ++i) {
+            counts.nodeCount[i] = tree->mNodeCount[i];
+            counts.activeTileCount[i] = tree->mTileCount[i];
+        }
+        return counts;
+    }
+};
 
 /// @brief A grid on a CUDA device as Python sees it: its device pointer and
 ///        what is known about it without reading device memory.
@@ -28,6 +58,8 @@ struct DeviceGridBase
     int                            device = -1; // CUDA device that holds the grid
     nanovdb::GridType              type = nanovdb::GridType::Unknown;
     uint64_t                       size = 0; // bytes, without padding
+    uint32_t                       index = 0; // of the grid in its storage
+    GridCounts                     counts;
     std::shared_ptr<DeviceStorage> storage;
 };
 
@@ -35,9 +67,9 @@ struct DeviceGridBase
 template<typename BuildT>
 struct DeviceGrid : DeviceGridBase
 {
-    DeviceGrid(nanovdb::NanoGrid<BuildT>* grid, int device, nanovdb::GridType type, uint64_t size,
-               std::shared_ptr<DeviceStorage> storage)
-        : DeviceGridBase{grid, device, type, size, std::move(storage)}
+    DeviceGrid(nanovdb::NanoGrid<BuildT>* grid, int device, nanovdb::GridType type, uint64_t size, uint32_t index,
+               const GridCounts& counts, std::shared_ptr<DeviceStorage> storage)
+        : DeviceGridBase{grid, device, type, size, index, counts, std::move(storage)}
     {
         NANOVDB_ASSERT(type == nanovdb::toGridType<BuildT>());
     }

@@ -16,22 +16,26 @@
 
 #include <cuda_runtime_api.h>
 
+#include <atomic>
 #include <cstddef> // for std::byte, size_t
 #include <cstdint> // for uint32_t, uint64_t
 #include <cstdio> // for std::fprintf
-#include <memory> // for std::shared_ptr, std::make_shared
+#include <memory> // for std::shared_ptr, std::make_shared, std::unique_ptr
+#include <optional>
 #include <stdexcept> // for std::invalid_argument, std::out_of_range, std::runtime_error
 #include <string>
 #include <utility> // for std::move, std::swap
+#include <vector>
 
 namespace pynanovdb {
 
 /// @brief The device side of a DeviceGridHandle: its grids in device memory,
-///        either owned or a view of a caller's device array, and whether a
-///        transfer issued with sync=False is still running on its device's
-///        default stream. The handle shares it with the device grids and DLPack
-///        exports taken from it, so they keep it alive after the handle is
-///        reset or replaced, and they wait for that transfer before using it.
+///        either owned or a view of a caller's device array, the topology
+///        counts of each grid, and whether a transfer issued with sync=False
+///        is still running on its device's default stream. The handle shares
+///        it with the device grids and DLPack exports taken from it, so they
+///        keep it alive after the handle is reset or replaced, and they wait
+///        for that transfer before using it.
 /// @note A view does not own its array: the Python handle that made it keeps
 ///       the array alive, and the device grids and exports keep that handle alive.
 class DeviceStorage
@@ -41,18 +45,20 @@ public:
     using ViewT = nanovdb::cuda::BufferView<std::byte>;
 
     /// @brief Owns @a grids, which it frees on @a device's default stream.
-    DeviceStorage(nanovdb::GridHandle<DeviceBufferT>&& grids, int device)
+    DeviceStorage(nanovdb::GridHandle<DeviceBufferT>&& grids, int device, std::vector<GridCounts> counts)
         : mGrids(std::move(grids))
         , mDevice(device)
     {
         mGrids.buffer().set_stream(cudaStream_t(0));
+        this->setCounts(std::move(counts));
     }
 
     /// @brief Views a caller's device array on @a device.
-    DeviceStorage(ViewT view, int device)
+    DeviceStorage(ViewT view, int device, std::vector<GridCounts> counts)
         : mView(view)
         , mDevice(device)
     {
+        this->setCounts(std::move(counts));
     }
 
     DeviceStorage(const DeviceStorage&) = delete;
@@ -77,6 +83,17 @@ public:
     nanovdb::GridHandle<DeviceBufferT>&       grids() { return mGrids; }
     const nanovdb::GridHandle<DeviceBufferT>& grids() const { return mGrids; }
 
+    /// @brief The topology counts of grid @a n.
+    const GridCounts& counts(uint32_t n) const { return mCounts[n]; }
+
+    /// @brief Whether grid @a n has leaves with no active voxel, once a tool has checked.
+    std::optional<bool> emptyLeaves(uint32_t n) const
+    {
+        const int8_t known = mEmptyLeaves[n].load(std::memory_order_relaxed);
+        return known < 0 ? std::nullopt : std::optional<bool>(known != 0);
+    }
+    void setEmptyLeaves(uint32_t n, bool empty) const { mEmptyLeaves[n].store(empty ? 1 : 0, std::memory_order_relaxed); }
+
     /// @brief Records a transfer left running by sync=False.
     void setInFlight(bool inFlight) const { mInFlight = inFlight; }
 
@@ -99,6 +116,13 @@ public:
     }
 
 private:
+    void setCounts(std::vector<GridCounts> counts)
+    {
+        mCounts = std::move(counts);
+        mEmptyLeaves = std::make_unique<std::atomic<int8_t>[]>(mCounts.size());
+        for (size_t n = 0; n < mCounts.size(); ++n) mEmptyLeaves[n].store(-1, std::memory_order_relaxed);
+    }
+
     static void report(cudaError_t err) noexcept
     {
         if (err == cudaSuccess) return;
@@ -110,6 +134,9 @@ private:
     ViewT                              mView;
     int                                mDevice = -1;
     mutable bool                       mInFlight = false;
+    std::vector<GridCounts>            mCounts;
+    // Per grid: -1 until a tool checks for leaves with no active voxel, then 0 or 1.
+    std::unique_ptr<std::atomic<int8_t>[]> mEmptyLeaves;
 };
 
 /// @brief Waits for a transfer of @a grid's storage left running by sync=False.
@@ -174,14 +201,17 @@ public:
     }
 
     /// @brief Takes grids built on the device; the host side stays empty until deviceDownload.
-    ///        The buffer is then freed on the device's default stream, like the
-    ///        handle's transfers, rather than on the stream it was built on.
+    ///        Reads each grid's topology counts from its headers, waiting for
+    ///        the reads. The buffer is then freed on the device's default
+    ///        stream, like the handle's transfers, rather than on the stream
+    ///        it was built on.
     /// @warning Work on the buffer's previous stream must be complete.
     explicit DeviceGridHandle(nanovdb::GridHandle<DeviceBufferT>&& device)
     {
         if (device.empty()) return;
         const int id = deviceOf(device.deviceData());
-        mStorage = std::make_shared<DeviceStorage>(std::move(device), id);
+        auto counts = deviceCounts(device);
+        mStorage = std::make_shared<DeviceStorage>(std::move(device), id, std::move(counts));
     }
 
     /// @brief Views a caller's host and device arrays of @a bytes each; the host
@@ -191,7 +221,8 @@ public:
     ///        valid grids, or the device array is not device memory
     DeviceGridHandle(void* hostData, void* deviceData, size_t bytes)
         : mExternalHost(externalHost(hostData, bytes))
-        , mStorage(std::make_shared<DeviceStorage>(externalView(deviceData, bytes, "cuda_t"), externalDevice(deviceData)))
+        , mStorage(std::make_shared<DeviceStorage>(externalView(deviceData, bytes, "cuda_t"), externalDevice(deviceData),
+                                                   hostCounts(mExternalHost)))
         , mExternal(true)
     {
     }
@@ -331,7 +362,8 @@ public:
         } else {
             this->pin("deviceUpload");
             if (!mStorage) {
-                mStorage = std::make_shared<DeviceStorage>(nanovdb::cuda::copyTo<DeviceBufferT>(mHost, cudaStream_t(0)), device);
+                mStorage = std::make_shared<DeviceStorage>(nanovdb::cuda::copyTo<DeviceBufferT>(mHost, cudaStream_t(0)), device,
+                                                           hostCounts(mHost));
             } else {
                 check(cudaMemcpyAsync(mStorage->data(), mHost.data(), mHost.bufferSize(), cudaMemcpyDefault, 0), "deviceUpload");
             }
@@ -373,6 +405,28 @@ private:
     }
 
     static int deviceOf(const void* ptr) { return attributesOf(ptr).device; }
+
+    template<typename BufferT>
+    static std::vector<GridCounts> hostCounts(const nanovdb::GridHandle<BufferT>& grids)
+    {
+        std::vector<GridCounts> counts(grids.gridCount());
+        for (uint32_t n = 0; n < counts.size(); ++n) counts[n] = GridCounts::of(grids.gridData(n));
+        return counts;
+    }
+
+    // Reads the headers of each grid, which the work that built them has finished writing.
+    static std::vector<GridCounts> deviceCounts(const nanovdb::GridHandle<DeviceBufferT>& grids)
+    {
+        constexpr size_t bytes = sizeof(nanovdb::GridData) + sizeof(nanovdb::TreeData);
+        alignas(NANOVDB_DATA_ALIGNMENT) std::byte headers[bytes];
+        std::vector<GridCounts> counts(grids.gridCount());
+        for (uint32_t n = 0; n < counts.size(); ++n) {
+            const void* grid = nanovdb::util::PtrAdd(grids.deviceData(), grids.metaData()[n].offset);
+            check(cudaMemcpy(headers, grid, bytes, cudaMemcpyDeviceToHost), "DeviceGridHandle");
+            counts[n] = GridCounts::of(reinterpret_cast<const nanovdb::GridData*>(headers));
+        }
+        return counts;
+    }
 
     static ViewT externalView(void* data, size_t bytes, const char* name)
     {

@@ -111,35 +111,6 @@ T readDevice(const void* address, cudaStream_t stream, const std::string& caller
     return value;
 }
 
-/// @brief Header fields of a grid in device memory, read as util::cuda::DeviceGridTraits
-///        reads them but raising on a CUDA error.
-template<typename BuildT>
-struct DeviceGridHeader
-{
-    using GridT = nanovdb::NanoGrid<BuildT>;
-    using TreeDataT = typename nanovdb::NanoTree<BuildT>::DataType;
-
-    /// @brief Number of value indices of an index grid, including the background.
-    static uint64_t valueCount(const GridT* grid, cudaStream_t stream, const std::string& caller)
-    {
-        return readDevice<uint64_t>(nanovdb::util::PtrAdd(grid, offsetof(nanovdb::GridData, mData1)), stream, caller);
-    }
-    static uint64_t activeVoxelCount(const GridT* grid, cudaStream_t stream, const std::string& caller)
-    {
-        return readDevice<uint64_t>(nanovdb::util::PtrAdd(grid, GridT::memUsage() + offsetof(TreeDataT, mVoxelCount)),
-                                    stream, caller);
-    }
-    static TreeDataT treeData(const GridT* grid, cudaStream_t stream, const std::string& caller)
-    {
-        return readDevice<TreeDataT>(nanovdb::util::PtrAdd(grid, GridT::memUsage()), stream, caller);
-    }
-    static uint32_t leafCount(const GridT* grid, cudaStream_t stream, const std::string& caller)
-    {
-        return readDevice<uint32_t>(nanovdb::util::PtrAdd(grid, GridT::memUsage() + offsetof(TreeDataT, mNodeCount)),
-                                    stream, caller);
-    }
-};
-
 } // namespace pynanovdb
 
 #endif // NANOVDB_USE_CUDA

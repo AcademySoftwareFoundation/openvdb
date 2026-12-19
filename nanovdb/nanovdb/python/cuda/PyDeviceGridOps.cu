@@ -115,7 +115,7 @@ void defineTopologyOps(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, "pruneGrid");
             constexpr size_t words = nanovdb::Mask<3>::WORD_COUNT;
-            const uint64_t   leaves = DeviceGridHeader<nanovdb::ValueOnIndex>::leafCount(grid.grid(), s, "pruneGrid");
+            const uint64_t   leaves = grid.counts.nodeCount[0];
             if (leafMasks.shape(0) < leaves * words) {
                 fail("pruneGrid", "leafMasks needs " + std::to_string(words) + " uint64 words per leaf, " +
                                       std::to_string(leaves * words) + " in all");
@@ -157,12 +157,11 @@ void defineTopologyOps(nb::module_& m)
             const cudaStream_t     s = toStream(stream, grid.device, "connectedComponents");
             // C++ rejects active tiles with a runtime_error and checks the value
             // layout in debug builds only: check both here, as ValueError.
-            using Header = DeviceGridHeader<nanovdb::ValueOnIndex>;
-            const auto tree = Header::treeData(grid.grid(), s, "connectedComponents");
-            if (tree.mTileCount[0] || tree.mTileCount[1] || tree.mTileCount[2])
+            const GridCounts& counts = grid.counts;
+            if (counts.activeTileCount[0] || counts.activeTileCount[1] || counts.activeTileCount[2])
                 fail("connectedComponents", "the grid has active tiles; only active voxels can be labeled");
-            const uint64_t values = Header::valueCount(grid.grid(), s, "connectedComponents");
-            if (values != tree.mVoxelCount + 1) {
+            const uint64_t values = counts.valueCount();
+            if (values != counts.activeVoxelCount + 1) {
                 fail("connectedComponents", "the grid must index exactly its active voxels, with no stats "
                                             "(as the tools.cuda builders make it)");
             }
@@ -210,11 +209,11 @@ void defineAddBlindData(nb::module_& m)
                      "for an invalid class and semantics combination.") + streamDoc).c_str());
 }
 
-// Value-count rows of an index grid, read from its device header.
+// One row of values for each value index of an index grid.
 template<typename SrcBuildT>
-void requireValueCountRows(const DeviceGrid<SrcBuildT>& grid, size_t rows, cudaStream_t stream)
+void requireValueCountRows(const DeviceGrid<SrcBuildT>& grid, size_t rows)
 {
-    const uint64_t valueCount = DeviceGridHeader<SrcBuildT>::valueCount(grid.grid(), stream, "indexToGrid");
+    const uint64_t valueCount = grid.counts.valueCount();
     if (rows < valueCount) {
         fail("indexToGrid", "values has " + std::to_string(rows) + " rows but the grid has " + std::to_string(valueCount) +
                                 " value indices (grid.valueCount()); it needs one row for each");
@@ -241,7 +240,7 @@ void defineIndexToGrid(nb::module_& m)
             DeviceGridScope        scope(grid, "indexToGrid");
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, "indexToGrid");
-            requireValueCountRows(grid, values.shape(0), s);
+            requireValueCountRows(grid, values.shape(0));
             return adopt(nanovdb::tools::cuda::indexToGrid<DstBuildT, SrcBuildT>(
                              grid.grid(), reinterpret_cast<const ScalarT*>(values.data()), DeviceBufferT(), s),
                          s, "indexToGrid");

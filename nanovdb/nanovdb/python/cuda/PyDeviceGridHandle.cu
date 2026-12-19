@@ -14,6 +14,7 @@
 #include <cstdint> // for uintptr_t, uint8_t
 #include <memory> // for std::shared_ptr
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
+#include <type_traits> // for std::is_same_v
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -23,13 +24,32 @@ namespace pynanovdb {
 
 namespace {
 
+// The typed class of one BuildT, adding the count C++ Grid gates to it.
+template<typename BuildT>
+void defineDeviceGrid(nb::module_& m, const char* name, const char* doc)
+{
+    nb::class_<DeviceGrid<BuildT>, DeviceGridBase> cls(m, name, doc);
+    if constexpr (nanovdb::BuildTraits<BuildT>::is_index) {
+        cls.def("valueCount", [](const DeviceGrid<BuildT>& g) { return g.counts.valueCount(); },
+                "Total number of values indexed by this grid, including the background at index 0: "
+                "the rows a sidecar array of the grid needs.");
+    }
+    if constexpr (std::is_same_v<BuildT, nanovdb::Point>) {
+        cls.def("pointCount", [](const DeviceGrid<BuildT>& g) { return g.counts.pointCount(); },
+                "Total number of points indexed by this PointGrid.");
+    }
+}
+
 // One Python class per BuildT, e.g. FloatDeviceGrid, all derived from
 // DeviceGridBase. They bind nothing that reads grid memory.
 void defineDeviceGrids(nb::module_& m)
 {
     nb::class_<DeviceGridBase>(m, "DeviceGridBase",
         "A grid on a CUDA device, as returned by DeviceGridHandle.deviceGrid(n). "
-        "It exposes only what is known without reading device memory, and only "
+        "It exposes only what is known without reading device memory: its "
+        "address, type and size, and its topology counts, read once when the "
+        "grid reached the device (tools never change a grid's topology in "
+        "place). Only "
         "nanovdb.tools.cuda functions accept it; host methods and tools take "
         "the host grid from DeviceGridHandle.grid(n) instead. It shares its "
         "handle's device memory, so it stays valid after the handle is reset or "
@@ -43,6 +63,24 @@ void defineDeviceGrids(nb::module_& m)
              "GridType enumerator of the grid.")
         .def("gridSize", [](const DeviceGridBase& g) { return g.size; },
              "Byte size of the grid (without padding).")
+        .def("activeVoxelCount", [](const DeviceGridBase& g) { return g.counts.activeVoxelCount; },
+             "Total number of active voxels in the grid.")
+        // The counts index fixed-size arrays.
+        .def(
+            "activeTileCount",
+            [](const DeviceGridBase& g, uint32_t level) {
+                if (level < 1 || level > 3)
+                    throw nb::value_error("DeviceGridBase.activeTileCount(level): level must be 1, 2, or 3");
+                return g.counts.activeTileCount[level - 1];
+            },
+            "level"_a, "Number of active tiles at the given tree level (1=lower, 2=upper, 3=root).")
+        .def(
+            "nodeCount",
+            [](const DeviceGridBase& g, uint32_t level) {
+                if (level >= 3) throw nb::value_error("DeviceGridBase.nodeCount(level): level must be 0, 1, or 2");
+                return g.counts.nodeCount[level];
+            },
+            "level"_a, "Number of nodes at the given tree level (0=leaf, 1=lower, 2=upper).")
         .def("__repr__", [](nb::handle self) {
             // <nanovdb.FloatDeviceGrid: device 0, 2773856 bytes>, from what the
             // handle knows: the grid's own memory is never read on the host.
@@ -51,7 +89,7 @@ void defineDeviceGrids(nb::module_& m)
         });
 
 #define NANOVDB_PY_DEVICE_GRID(T, Suffix) \
-    nb::class_<DeviceGrid<T>, DeviceGridBase>(m, #Suffix "DeviceGrid", "A " #Suffix " grid on a CUDA device; see DeviceGridBase.");
+    defineDeviceGrid<T>(m, #Suffix "DeviceGrid", "A " #Suffix " grid on a CUDA device; see DeviceGridBase.");
 #define NANOVDB_PY_FOR_EACH_SCALAR_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
 #define NANOVDB_PY_FOR_EACH_VECTOR_BUILDT(T, Suffix, AccessorName, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)
 #define NANOVDB_PY_FOR_EACH_HALF_BUILDT(T, Suffix, GridTypeEnum) NANOVDB_PY_DEVICE_GRID(T, Suffix)

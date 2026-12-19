@@ -63,7 +63,7 @@ def _onindex_from_coords(cp, coords):
     import numpy as np
     handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(np.ascontiguousarray(coords, dtype=np.int32)))
     grid = handle.deviceGrid(0)
-    n = int(nanovdb.tools.cuda.buildVoxelBlockManager(grid).lastOffset())
+    n = grid.activeVoxelCount()
     byIndex = cp.zeros((n + 1, 3), dtype=cp.int32)
     nanovdb.tools.cuda.activeVoxelCoords(grid, byIndex)
     return handle, grid, n, byIndex
@@ -267,8 +267,7 @@ class TestStreams(unittest.TestCase):
         self.assertEqual(pointGrid.gridType(0), nanovdb.GridType.PointIndex)
         handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords, 1.0, stream.ptr)
         grid = handle.deviceGrid(0)
-        handle.deviceDownload()
-        n = handle.grid(0).activeVoxelCount()
+        n = grid.activeVoxelCount()
         with stream:
             values = cp.arange(n + 1, dtype=cp.float32)
             table = cp.empty((n + 1, 27), dtype=cp.float32)
@@ -363,12 +362,48 @@ class TestStreams(unittest.TestCase):
         with nanovdb.cuda.stream(stream):
             handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords)
             grid = handle.deviceGrid(0)
-            n = int(nanovdb.tools.cuda.buildVoxelBlockManager(grid).lastOffset())
+            n = grid.activeVoxelCount()
             with stream:
                 values = cp.arange(n + 1, dtype=cp.float32)
                 table = cp.empty((n + 1, 27), dtype=cp.float32)
             nanovdb.tools.cuda.gatherBoxStencil(grid, values, table)
         self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestDeviceGridCounts(unittest.TestCase):
+    """Grids built on the device report their counts without a download."""
+
+    def test_index_grid(self):
+        cp = _require_cupy(self)
+        coords = _block(9)
+        handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(coords, dtype=cp.int32))
+        grid = handle.deviceGrid(0)
+        self.assertEqual(grid.activeVoxelCount(), len(coords))
+        self.assertEqual(grid.valueCount(), len(coords) + 1)
+        handle.deviceDownload()
+        host = handle.grid(0)
+        self.assertEqual(grid.valueCount(), host.valueCount())
+        for level in range(3):
+            self.assertEqual(grid.nodeCount(level), host.tree().nodeCount(level))
+        for level in range(1, 4):
+            self.assertEqual(grid.activeTileCount(level), host.tree().activeTileCount(level))
+
+    def test_point_grid(self):
+        cp = _require_cupy(self)
+        points = cp.asarray([[0, 0, 0], [0.5, 0.5, 0.5], [40, 0, 0]], dtype=cp.float32)
+        grid = nanovdb.tools.cuda.pointsToGrid(points, 1.0).deviceGrid(0)
+        self.assertEqual(grid.pointCount(), 3)
+        self.assertFalse(hasattr(grid, "valueCount"))
+
+    def test_derived_grids(self):
+        cp = _require_cupy(self)
+        handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(_block(4), dtype=cp.int32))
+        dilated = nanovdb.tools.cuda.dilateGrid(handle.deviceGrid(0), neighbors=6).deviceGrid(0)
+        # A 4^3 block grows by one voxel across each of its 6 faces.
+        self.assertEqual(dilated.activeVoxelCount(), 4 ** 3 + 6 * 4 ** 2)
+        self.assertEqual(dilated.valueCount(), dilated.activeVoxelCount() + 1)
 
 
 @CUDA_REQUIRED
