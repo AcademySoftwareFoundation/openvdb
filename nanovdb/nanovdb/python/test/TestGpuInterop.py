@@ -252,8 +252,6 @@ class TestValueTypes(unittest.TestCase):
         self.assertEqual(out.grid(0).activeVoxelCount(), n)
 
 
-@CUDA_REQUIRED
-@GPU_REQUIRED
 def _spin(cp, stream, milliseconds):
     """Queue a kernel on stream that keeps it busy for about milliseconds."""
     kernel = cp.RawKernel(r"""
@@ -265,6 +263,8 @@ def _spin(cp, stream, milliseconds):
     kernel((1,), (1,), (cp.int64(rate * milliseconds),), stream=stream)
 
 
+@CUDA_REQUIRED
+@GPU_REQUIRED
 class TestStreams(unittest.TestCase):
     """Tools take a CUDA stream, or None for nanovdb.cuda.currentStream(), and
     queue their work on it: as in CuPy and PyTorch, work on one stream is
@@ -522,6 +522,8 @@ class TestAsyncTransfers(unittest.TestCase):
         self.assertRaises(TypeError, handle.deviceDownload, sync=False)
 
 
+@CUDA_REQUIRED
+@GPU_REQUIRED
 class TestExportStreams(unittest.TestCase):
     """Exports order their consumers after the work that writes the data."""
 
@@ -602,6 +604,8 @@ class TestExportStreams(unittest.TestCase):
         self.assertEqual(int((got != expected).sum()), 0, "jumpMap words read before the build")
 
 
+@CUDA_REQUIRED
+@GPU_REQUIRED
 class TestDeviceGridCounts(unittest.TestCase):
     """Grids built on the device report their counts without a download."""
 
