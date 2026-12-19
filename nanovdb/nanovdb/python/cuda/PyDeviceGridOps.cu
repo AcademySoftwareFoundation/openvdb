@@ -176,8 +176,8 @@ void defineTopologyOps(nb::module_& m)
         "voxel's component id in [0, count) and 0xFFFFFFFF everywhere else, "
         "including entry 0 (the background). Raises ValueError for a grid with "
         "active tiles or stats. stream is a CUDA stream: an int cudaStream_t handle, "
-        "a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(); the "
-        "labels are ready when the call returns.");
+        "a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(). Returns "
+        "once the work is done, since count is read on the host.");
 }
 
 template<typename BuildT, typename BlindDataT>

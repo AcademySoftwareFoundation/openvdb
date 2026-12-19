@@ -152,7 +152,10 @@ void defineCudaModule(nb::module_& m)
               "handle, a CuPy or PyTorch stream, any object with __cuda_stream__, or None. "
               "None selects the current stream of the work's device, which "
               "nanovdb.cuda.stream(s) sets on this thread for the duration of a with "
-              "block. Outside any such block it is the legacy default stream, 0.";
+              "block. Outside any such block it is the legacy default stream, 0. Work "
+              "queued on one stream runs in order. Ordering work across streams is the "
+              "caller's job, with events or a synchronize, as in PyTorch and CuPy. NanoVDB "
+              "frees device memory only once the work of every stream that used it is done.";
 
     // A typing.Protocol, so signatures name the stream objects they accept.
     nb::dict scope;

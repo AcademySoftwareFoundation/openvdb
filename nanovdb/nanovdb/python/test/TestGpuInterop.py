@@ -400,6 +400,14 @@ class TestStreams(unittest.TestCase):
         handle.deviceDownload()
         self.assertEqual(checksum, handle.grid(0).checksum())
 
+    def test_points_to_rgba8_grid_on_a_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        with stream:
+            coords = cp.asarray([[0, 0, 0], [1, 2, 3], [40, 0, 0]], dtype=cp.int32)
+        handle = nanovdb.tools.cuda.pointsToRGBA8Grid(coords, stream=stream)
+        self.assertEqual(handle.deviceGrid(0).activeVoxelCount(), 3)
+
     def test_tools_return_before_their_work(self):
         cp = _require_cupy(self)
         stream = cp.cuda.Stream(non_blocking=True)

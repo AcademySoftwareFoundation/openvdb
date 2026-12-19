@@ -50,7 +50,13 @@ void defineToolsModule(nb::module_& m)
 
 #ifdef NANOVDB_USE_CUDA
     nb::module_ cudaModule = m.def_submodule("cuda");
-    cudaModule.doc() = "A submodule that implements CUDA-accelerated tools";
+    cudaModule.doc() = "CUDA tools for device grids. Each function that runs GPU work takes a "
+                       "stream argument (see nanovdb.cuda). Functions that write only into "
+                       "grids or arrays the caller already holds queue their work on that "
+                       "stream and return without waiting for it. Functions that return a new "
+                       "DeviceGridHandle, a DeviceArray or a value read on the host wait for "
+                       "the work to finish, because the host needs the result's size or value. "
+                       "The create* primitives build their grids on the host and run no GPU work.";
 
     defineDeviceValidateGrids(m);
 

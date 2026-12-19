@@ -417,7 +417,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "width, lastOffset must lie between firstOffset and activeVoxelCount, and "
         "nBlocks must cover the offsets and be below 2^31. stream is a CUDA stream: "
         "an int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
-        "nanovdb.cuda.currentStream(). Returns once done.");
+        "nanovdb.cuda.currentStream(). Returns once the work is done.");
 
     defineGatherBoxStencil<float>(m);
     defineGatherBoxStencil<double>(m);

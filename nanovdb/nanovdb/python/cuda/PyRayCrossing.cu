@@ -104,8 +104,8 @@ constexpr const char* resultDoc =
     "it is True, ijk (int32, (N, 3)) is the first active voxel past the crossing, v its "
     "value and t the ray parameter of the crossing, so origin + t * direction is the hit "
     "point. Elsewhere ijk, v and t are 0. stream is a CUDA stream: an int cudaStream_t "
-    "handle, a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(); the "
-    "results are ready when the call returns.";
+    "handle, a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(). "
+    "Returns once the work is done.";
 
 template<typename BuildT> void defineFor(nb::module_& m)
 {

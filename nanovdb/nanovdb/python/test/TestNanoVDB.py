@@ -506,6 +506,26 @@ class TestSignatures(unittest.TestCase):
         visit(nanovdb, "nanovdb")
         self.assertEqual(untyped, [])
 
+    def test_device_tools_say_whether_they_wait(self):
+        # Each tools.cuda function either queues its work on a stream argument or
+        # says it waits; the create* primitives say they build on the host.
+        if not hasattr(nanovdb.tools, "cuda"):
+            self.skipTest("built without CUDA")
+        cuda = nanovdb.tools.cuda
+        for name in dir(cuda):
+            fn = getattr(cuda, name)
+            if name.startswith("_") or isinstance(fn, type):
+                continue
+            with self.subTest(name):
+                doc = fn.__doc__
+                if name.startswith("create"):
+                    self.assertIn("Builds the grid on the host", doc)
+                    self.assertNotIn("Builds the grid on the host", getattr(nanovdb.tools, name).__doc__)
+                    continue
+                for sig in fn.__nb_signature__:
+                    self.assertIn("stream: int | nanovdb.cuda.CudaStream | None = ", sig[0])
+                self.assertTrue("returns without waiting" in doc or "once the work is done" in doc)
+
     def test_openvdb_types_are_python_names(self):
         if not hasattr(nanovdb.tools, "openToNanoVDB"):
             self.skipTest("built without NANOVDB_USE_OPENVDB")

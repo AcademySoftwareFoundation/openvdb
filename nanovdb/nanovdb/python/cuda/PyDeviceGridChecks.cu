@@ -105,7 +105,8 @@ void defineDeviceGridChecks(nb::module_& m)
         "header, tree and root only, even with mode CheckMode.Full; call "
         "updateChecksum(grid, CheckMode.Full) first to have node data verified. "
         "stream is a CUDA stream: an int cudaStream_t handle, a CuPy or PyTorch "
-        "stream, or None for nanovdb.cuda.currentStream().");
+        "stream, or None for nanovdb.cuda.currentStream(). Returns once the work "
+        "is done, since the answer is read on the host.");
     m.def(
         "evalChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {
@@ -115,7 +116,10 @@ void defineDeviceGridChecks(nb::module_& m)
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.evalChecksum: the Checksum of the device "
-        "grid for mode, without storing it.");
+        "grid for mode, without storing it. stream is a CUDA stream: an int "
+        "cudaStream_t handle, a CuPy or PyTorch stream, or None for "
+        "nanovdb.cuda.currentStream(). Returns once the work is done, since the "
+        "checksum is read on the host.");
     m.def(
         "validateChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {
@@ -125,7 +129,10 @@ void defineDeviceGridChecks(nb::module_& m)
         },
         "grid"_a, "mode"_a = nanovdb::CheckMode::Default, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.validateChecksum: True iff the device "
-        "grid's stored checksum matches a fresh one; an empty stored checksum is valid.");
+        "grid's stored checksum matches a fresh one; an empty stored checksum is valid. "
+        "stream is a CUDA stream: an int cudaStream_t handle, a CuPy or PyTorch "
+        "stream, or None for nanovdb.cuda.currentStream(). Returns once the work is "
+        "done, since the answer is read on the host.");
     m.def(
         "updateChecksum",
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, StreamArg stream) {

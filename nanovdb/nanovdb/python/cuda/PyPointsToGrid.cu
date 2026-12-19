@@ -130,16 +130,18 @@ template<typename BuildT> void definePointsToGrid(nb::module_& m, const char* na
 {
     m.def(
         name,
-        [](CoordsT tensor) {
-            return build(tensor.device_id(), StreamArg{0}, "pointsToGrid", [&](cudaStream_t) {
+        [](CoordsT tensor, StreamArg stream) {
+            return build(tensor.device_id(), stream, "pointsToGrid", [&](cudaStream_t s) {
                 NdArrayCoordPtr                            points(tensor.data(), tensor.stride(0), tensor.stride(1));
-                nanovdb::tools::cuda::PointsToGrid<BuildT> converter;
+                nanovdb::tools::cuda::PointsToGrid<BuildT> converter(1.0, nanovdb::Vec3d(0.0), s);
                 return converter.getHandle(points, tensor.shape(0), DeviceGridHandle::DeviceBufferT());
             });
         },
-        "tensor"_a,
-        "Rasterize the index-space coordinates in an (N, 3) int32 CUDA array into a "
-        "new DeviceGridHandle with only a device side, once the work is done.");
+        "tensor"_a, "stream"_a = nb::none(),
+        "Rasterize the index-space coordinates in an (N, 3) int32 CUDA array. "
+        "stream is a CUDA stream: an int cudaStream_t handle, a CuPy or PyTorch "
+        "stream, or None for nanovdb.cuda.currentStream(). Returns a new "
+        "DeviceGridHandle with only a device side, once the work is done.");
 }
 
 template void definePointsToGrid<nanovdb::math::Rgba8>(nb::module_&, const char*);

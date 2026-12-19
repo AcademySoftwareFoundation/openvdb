@@ -4,6 +4,8 @@
 
 #include <nanobind/stl/string.h>
 
+#include <deque>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -303,6 +305,21 @@ GridHandle<BufferT> createPointScatter(const NanoGrid<float>& srcGrid,
         srcGrid, pointsPerVoxel, name, mode);
 }
 
+// The device primitives share the host docstrings, plus a note that they build
+// on the host.
+template<typename OutT> const char* primitiveDoc(const char* doc)
+{
+    if constexpr (std::is_same_v<OutT, GridHandle<HostBuffer>>) {
+        return doc;
+    } else {
+        static std::deque<std::string> docs; // stable addresses for nanobind
+        return docs.emplace_back(std::string(doc) +
+                                 " Builds the grid on the host with no GPU work: the returned "
+                                 "DeviceGridHandle has only a host side until deviceUpload().")
+            .c_str();
+    }
+}
+
 // Primitives are built on the host. Returns @a fn itself when the Python
 // result is the host handle, otherwise a wrapper that moves the built handle
 // into an OutT, e.g. a DeviceGridHandle.
@@ -333,7 +350,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "sphere_ls",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Narrow-band level set of a sphere of the given radius and center.");
+          primitiveDoc<OutT>("Narrow-band level set of a sphere of the given radius and center."));
 
     m.def("createLevelSetTorus",
           returning<OutT>(nb::overload_cast<GridType,
@@ -356,7 +373,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "torus_ls",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Narrow-band level set of a torus with the given major and minor radii.");
+          primitiveDoc<OutT>("Narrow-band level set of a torus with the given major and minor radii."));
 
     m.def("createFogVolumeSphere",
           returning<OutT>(nb::overload_cast<GridType, double, const Vec3d&, double, double, const Vec3d&, const std::string&, tools::StatsMode, CheckMode>(&createFogVolumeSphere<HostBuffer>)),
@@ -369,7 +386,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "sphere_fog",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Sparse fog volume of a sphere of the given radius and center.");
+          primitiveDoc<OutT>("Sparse fog volume of a sphere of the given radius and center."));
 
     m.def("createFogVolumeTorus",
           returning<OutT>(nb::overload_cast<GridType,
@@ -392,7 +409,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "torus_fog",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Sparse fog volume of a torus with the given major and minor radii.");
+          primitiveDoc<OutT>("Sparse fog volume of a torus with the given major and minor radii."));
 
     // ---------- Level-set / fog-volume box / bbox / octahedron primitives ----
     m.def("createLevelSetBox", returning<OutT>(&createLevelSetBox<HostBuffer>),
@@ -407,7 +424,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "box_ls",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Narrow-band level set of an axis-aligned box.");
+          primitiveDoc<OutT>("Narrow-band level set of an axis-aligned box."));
 
     m.def("createLevelSetBBox", returning<OutT>(&createLevelSetBBox<HostBuffer>),
           "gridType"_a = GridType::Float,
@@ -422,8 +439,8 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "bbox_ls",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Narrow-band level set of a hollow box wireframe (BBox = bounding "
-          "box edges with the given thickness).");
+          primitiveDoc<OutT>("Narrow-band level set of a hollow box wireframe (BBox = bounding "
+                             "box edges with the given thickness)."));
 
     m.def("createLevelSetOctahedron", returning<OutT>(&createLevelSetOctahedron<HostBuffer>),
           "gridType"_a = GridType::Float,
@@ -438,7 +455,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "octahedron_ls",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Narrow-band level set of an octahedron.");
+          primitiveDoc<OutT>("Narrow-band level set of an octahedron."));
 
     m.def("createFogVolumeBox", returning<OutT>(&createFogVolumeBox<HostBuffer>),
           "gridType"_a = GridType::Float,
@@ -452,8 +469,8 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "box_fog",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Sparse fog volume of a box (exterior 0/inactive, interior active "
-          "with values smoothly varying from 0 at the surface to 1 inside).");
+          primitiveDoc<OutT>("Sparse fog volume of a box (exterior 0/inactive, interior active "
+                             "with values smoothly varying from 0 at the surface to 1 inside)."));
 
     m.def("createFogVolumeOctahedron", returning<OutT>(&createFogVolumeOctahedron<HostBuffer>),
           "gridType"_a = GridType::Float,
@@ -465,7 +482,7 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "name"_a = "octahedron_fog",
           "sMode"_a = tools::StatsMode::Default,
           "cMode"_a = CheckMode::Default,
-          "Sparse fog volume of an octahedron.");
+          primitiveDoc<OutT>("Sparse fog volume of an octahedron."));
 
     // ---------- Point primitives ----------
     m.def("createPointSphere", returning<OutT>(&createPointSphere<HostBuffer>),
@@ -476,9 +493,9 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "origin"_a = Vec3d(0.0),
           "name"_a = "sphere_points",
           "cMode"_a = CheckMode::Default,
-          "PointDataGrid of points scattered on the surface of a sphere. "
-          "The output grid is always a UInt32 PointDataGrid; the "
-          "intermediate level-set's value type is hard-coded to float.");
+          primitiveDoc<OutT>("PointDataGrid of points scattered on the surface of a sphere. "
+                             "The output grid is always a UInt32 PointDataGrid; the "
+                             "intermediate level-set's value type is hard-coded to float."));
 
     m.def("createPointTorus", returning<OutT>(&createPointTorus<HostBuffer>),
           "pointsPerVoxel"_a = 1,
@@ -489,8 +506,8 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "origin"_a = Vec3d(0.0),
           "name"_a = "torus_points",
           "cMode"_a = CheckMode::Default,
-          "PointDataGrid of points scattered on the surface of a torus. "
-          "Always returns a UInt32 PointDataGrid.");
+          primitiveDoc<OutT>("PointDataGrid of points scattered on the surface of a torus. "
+                             "Always returns a UInt32 PointDataGrid."));
 
     m.def("createPointBox", returning<OutT>(&createPointBox<HostBuffer>),
           "pointsPerVoxel"_a = 1,
@@ -502,8 +519,8 @@ template<typename OutT> static void definePrimitivesAs(nb::module_& m)
           "origin"_a = Vec3d(0.0),
           "name"_a = "box_points",
           "cMode"_a = CheckMode::Default,
-          "PointDataGrid of points scattered on the surface of a box. "
-          "Always returns a UInt32 PointDataGrid.");
+          primitiveDoc<OutT>("PointDataGrid of points scattered on the surface of a box. "
+                             "Always returns a UInt32 PointDataGrid."));
 
     // Host only: srcGrid is read on the host, and a deviceGrid() would pass
     // the NanoGrid<float> type check.
