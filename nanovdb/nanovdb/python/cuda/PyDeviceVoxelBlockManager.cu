@@ -82,7 +82,7 @@ bool hasEmptyLeaves(const char* caller, const OnIndexDeviceGrid& grid, cudaStrea
         constexpr unsigned threads = 256;
         const unsigned     blocks = unsigned(std::min<uint64_t>((uint64_t(leafCount) + threads - 1) / threads, 4096));
         emptyLeafKernel<<<blocks, threads, 0, stream>>>(grid.grid(), leafCount, reinterpret_cast<int*>(flag.data()));
-        checkCuda(cudaGetLastError(), caller);
+        checkLaunch(caller);
         found = readDevice<int>(flag.data(), stream, caller) != 0;
     }
     grid.storage->setEmptyLeaves(grid.index, found);
@@ -145,12 +145,16 @@ struct PyDeviceVBMHandle
     }
 };
 
+// Who frees a VBM's buffers: the call's stream when the call ends, after the
+// kernels that read it, or for a VBM returned to Python the legacy default
+// stream, once its build is done.
+enum class VBMLifetime { Call, Returned };
+
 // Builds the VBM of the active voxels [firstOffset, lastOffset] of a grid
 // checked by requireVoxelBlockManagerGrid, on the current device and @a stream.
-// Its buffers are freed on the legacy default stream, after the build.
 template<int Log2BlockWidth>
 PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const GridCounts& counts, uint64_t firstOffset,
-                        uint64_t lastOffset, uint64_t nBlocks, cudaStream_t stream)
+                        uint64_t lastOffset, uint64_t nBlocks, cudaStream_t stream, VBMLifetime lifetime)
 {
     using Base = nanovdb::tools::VoxelBlockManagerBase<Log2BlockWidth>;
     constexpr uint64_t BlockWidth = Base::BlockWidth;
@@ -183,12 +187,19 @@ PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const
 
     DeviceBufferT firstLeafID(stream, nBlocks * sizeof(uint32_t), nanovdb::cuda::noInit);
     DeviceBufferT jumpMap(stream, nBlocks * JumpMapLength * sizeof(uint64_t), nanovdb::cuda::noInit);
-    firstLeafID.set_stream(cudaStream_t(0));
-    jumpMap.set_stream(cudaStream_t(0));
+    if (lifetime == VBMLifetime::Returned) {
+        firstLeafID.set_stream(cudaStream_t(0));
+        jumpMap.set_stream(cudaStream_t(0));
+    }
     VBMHandleT handle(std::move(firstLeafID), std::move(jumpMap), nBlocks, firstOffset, lastOffset);
     nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid.grid(), handle, stream);
-    finish(stream, caller);
-    result.handle = shareOnDevice(std::move(handle), grid.device, stream, caller);
+    checkLaunch(caller);
+    if (lifetime == VBMLifetime::Call) {
+        result.handle = std::make_shared<VBMHandleT>(std::move(handle));
+    } else {
+        finish(stream, caller); // its arrays are exported with no stream to order them yet
+        result.handle = shareOnDevice(std::move(handle), grid.device, stream, caller);
+    }
     return result;
 }
 
@@ -250,13 +261,13 @@ void defineGatherBoxStencil(nb::module_& m)
             requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
-                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
+                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s, VBMLifetime::Call);
                 if (const auto blocks = vbm.blockCount()) {
                     gatherBoxStencilKernel<LBW, T><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(),
                         values.data(), out.data());
                 }
-                finish(s, caller);
+                checkLaunch(caller);
                 return 0;
             });
         },
@@ -269,7 +280,7 @@ void defineGatherBoxStencil(nb::module_& m)
         "column 13 is the voxel itself and columns 4, 10, 12, 14, 16 and 22 its faces. "
         "Inactive neighbors read values[0]. The grid must suit a VoxelBlockManager (see "
         "buildVoxelBlockManager). log2BlockWidth sets the block width of the "
-        "VoxelBlockManager built internally. Returns once done.");
+        "VoxelBlockManager built internally. Queues the work on stream and returns without waiting for it.");
 }
 
 // The spokes a gatherBoxStencilColumns call keeps, passed to the kernel by value.
@@ -327,13 +338,13 @@ void defineGatherBoxStencilColumns(nb::module_& m)
             requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
-                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
+                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s, VBMLifetime::Call);
                 if (const auto blocks = vbm.blockCount()) {
                     gatherBoxStencilColumnsKernel<LBW, T><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(),
                         values.data(), out.data(), chosen);
                 }
-                finish(s, caller);
+                checkLaunch(caller);
                 return 0;
             });
         },
@@ -342,7 +353,7 @@ void defineGatherBoxStencilColumns(nb::module_& m)
         "(N, K) instead of (N, 27): out[k, c] is the value at spoke spokes[c] of voxel "
         "k. spokes is a 1-D host int32 array of 1 to 27 spoke indices in [0, 27), "
         "where spoke j = (di+1)*9 + (dj+1)*3 + (dk+1) and 13 is the voxel itself. "
-        "Inactive neighbors read values[0]. Returns once done.");
+        "Inactive neighbors read values[0]. Queues the work on stream and returns without waiting for it.");
 }
 
 } // namespace
@@ -391,7 +402,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             const cudaStream_t     s = scope.stream(stream);
             const GridCounts&      counts = requireVoxelBlockManagerGrid(caller, grid, s);
             return dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
-                return build<decltype(width)::value>(caller, grid, counts, firstOffset, lastOffset, nBlocks, s);
+                return build<decltype(width)::value>(caller, grid, counts, firstOffset, lastOffset, nBlocks, s,
+                                                     VBMLifetime::Returned);
             });
         },
         "grid"_a, "log2BlockWidth"_a = 6, "firstOffset"_a = 0, "lastOffset"_a = 0, "nBlocks"_a = 0, "stream"_a = nb::none(),
@@ -430,12 +442,12 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
             requireRows(caller, "out", out.shape(0), counts.valueCount());
             dispatchLog2BlockWidth(log2BlockWidth, [&](auto width) {
                 constexpr int LBW = decltype(width)::value;
-                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s);
+                const auto    vbm = build<LBW>(caller, grid, counts, 0, 0, 0, s, VBMLifetime::Call);
                 if (const auto blocks = vbm.blockCount()) {
                     activeVoxelCoordsKernel<LBW><<<unsigned(blocks), nanovdb::tools::cuda::VoxelBlockManager<LBW>::BlockWidth, 0, s>>>(
                         grid.grid(), vbm.handle->deviceFirstLeafID(), vbm.handle->deviceJumpMap(), vbm.firstOffset(), out.data());
                 }
-                finish(s, caller);
+                checkLaunch(caller);
                 return 0;
             });
         },
@@ -443,8 +455,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "Write the index-space coordinate of every active voxel of an OnIndex device "
         "grid into out, an (N, 3) int32 CUDA array with a row per value index: out[k] "
         "is the coordinate of the voxel with value index k; row 0 is left unchanged. "
-        "The grid must suit a VoxelBlockManager (see buildVoxelBlockManager). Returns "
-        "once done.");
+        "The grid must suit a VoxelBlockManager (see buildVoxelBlockManager). Queues the "
+        "work on stream and returns without waiting for it.");
 }
 
 } // namespace pynanovdb

@@ -90,14 +90,14 @@ void defineInject(nb::module_& m)
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data());
             }
-            finish(s, caller);
+            checkLaunch(caller);
         },
         "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = nb::none(),
         "For every voxel active in both OnIndex device grids, copy its value from "
         "srcSidecar to its slot in dstSidecar; other destination values are left "
         "unchanged. Each sidecar is a 1-D CUDA array indexed by its grid's value "
-        "index, with a row per index (grid.valueCount() on the host grid). "
-        "Returns once done.");
+        "index, with a row per index (grid.valueCount()). "
+        "Queues the work on stream and returns without waiting for it.");
     m.def(
         "inject",
         [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, FeaturesT<const T> srcSidecar,
@@ -118,7 +118,7 @@ void defineInject(nb::module_& m)
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     srcGrid.grid(), dstGrid.grid(), srcSidecar.data(), dstSidecar.data(), srcSidecar.shape(1));
             }
-            finish(s, caller);
+            checkLaunch(caller);
         },
         "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = nb::none(),
         "Feature form of inject: the sidecars are 2-D CUDA arrays with a row per "
@@ -151,14 +151,14 @@ void defineInjectData(nb::module_& m)
                 nanovdb::util::cuda::operatorKernel<Op><<<leaves, Op::MaxThreadsPerBlock, 0, s>>>(
                     grid.grid(), predicate.data(), reinterpret_cast<nanovdb::Mask<3>*>(leafMasks.data()));
             }
-            finish(s, caller);
+            checkLaunch(caller);
         },
         "grid"_a, "predicate"_a, "leafMasks"_a, "stream"_a = nb::none(),
         "Write a per-leaf mask of the OnIndex device grid's active voxels whose "
         "predicate entry is true, for pruneGrid. predicate is a 1-D bool CUDA array "
         "indexed by value index; leafMasks is a 1-D uint64 CUDA array with 8 words "
-        "per leaf, in leaf order (leaf count * 8; grid.tree().nodeCount(0) on the "
-        "host grid gives the leaf count). Returns once done.");
+        "per leaf, in leaf order (grid.nodeCount(0) * 8 words). Queues the work on "
+        "stream and returns without waiting for it.");
     m.def(
         "injectGridMask",
         [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, MasksT leafMasks, StreamArg stream) {
@@ -177,13 +177,13 @@ void defineInjectData(nb::module_& m)
                 nanovdb::util::cuda::lambdaKernel<<<nanovdb::util::cuda::blocksPerGrid(leaves, threads), threads, 0, s>>>(
                     leaves, Op{}, srcGrid.grid(), dstGrid.grid(), reinterpret_cast<nanovdb::Mask<3>*>(leafMasks.data()));
             }
-            finish(s, caller);
+            checkLaunch(caller);
         },
         "srcGrid"_a, "dstGrid"_a, "leafMasks"_a, "stream"_a = nb::none(),
         "Write a per-leaf mask over the destination OnIndex device grid of its "
         "voxels that are also active in the source grid, for pruneGrid. leafMasks "
         "is a 1-D uint64 CUDA array with 8 words per destination leaf, in leaf "
-        "order. Returns once done.");
+        "order. Queues the work on stream and returns without waiting for it.");
 }
 
 } // namespace pynanovdb

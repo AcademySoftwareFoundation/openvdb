@@ -25,7 +25,7 @@ template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char*
             nb::gil_scoped_release release;
             const cudaStream_t     s = scope.stream(stream);
             tools::cuda::signedFloodFill(grid.grid(), verbose, s);
-            finish(s, "signedFloodFill");
+            checkLaunch("signedFloodFill");
         },
         "grid"_a,
         "verbose"_a = false,
@@ -33,8 +33,9 @@ template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char*
         "Set the sign of the inactive values of a level set on the device from "
         "the active values around them, in place. stream is a CUDA stream: an int "
         "cudaStream_t handle, a CuPy or PyTorch stream, or None for "
-        "nanovdb.cuda.currentStream(). Returns once done; call "
-        "deviceDownload() to refresh the handle's host side.");
+        "nanovdb.cuda.currentStream(). Returns once done: the fill processes the "
+        "root's tiles on the host. Call deviceDownload() to refresh the handle's "
+        "host side.");
 }
 
 template void defineSignedFloodFill<float>(nb::module_&, const char*);

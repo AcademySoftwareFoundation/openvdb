@@ -252,9 +252,21 @@ class TestValueTypes(unittest.TestCase):
 
 @CUDA_REQUIRED
 @GPU_REQUIRED
+def _spin(cp, stream, milliseconds):
+    """Queue a kernel on stream that keeps it busy for about milliseconds."""
+    kernel = cp.RawKernel(r"""
+    extern "C" __global__ void spin(long long cycles) {
+        const long long start = clock64();
+        while (clock64() - start < cycles) {}
+    }""", "spin")
+    rate = cp.cuda.Device().attributes["ClockRate"]  # kHz
+    kernel((1,), (1,), (cp.int64(rate * milliseconds),), stream=stream)
+
+
 class TestStreams(unittest.TestCase):
     """Tools take a CUDA stream, or None for nanovdb.cuda.currentStream(), and
-    return once their work is done."""
+    queue their work on it: as in CuPy and PyTorch, work on one stream is
+    ordered, and the caller orders work across streams."""
 
     def test_tools_on_a_non_blocking_stream(self):
         cp = _require_cupy(self)
@@ -272,7 +284,7 @@ class TestStreams(unittest.TestCase):
             values = cp.arange(n + 1, dtype=cp.float32)
             table = cp.empty((n + 1, 27), dtype=cp.float32)
         nanovdb.tools.cuda.gatherBoxStencil(grid, values, table, stream=stream.ptr)
-        # No synchronization of stream: the gather has finished when it returns.
+        stream.synchronize()
         self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
 
     def test_level_set_tools_on_a_non_blocking_stream(self):
@@ -285,6 +297,7 @@ class TestStreams(unittest.TestCase):
             points = cp.asarray([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0]], dtype=cp.float32)
             values = cp.zeros(3, dtype=cp.float32)
         nanovdb.tools.cuda.sampleFromVoxels(points, grid, values, stream=stream.ptr)
+        stream.synchronize()
         inside, surface, outside = cp.asnumpy(values).tolist()
         self.assertLess(inside, 0.0)
         self.assertAlmostEqual(surface, 0.0, places=4)
@@ -367,7 +380,65 @@ class TestStreams(unittest.TestCase):
                 values = cp.arange(n + 1, dtype=cp.float32)
                 table = cp.empty((n + 1, 27), dtype=cp.float32)
             nanovdb.tools.cuda.gatherBoxStencil(grid, values, table)
+        stream.synchronize()
         self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
+
+    def test_grid_checks_on_a_non_blocking_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        tools = nanovdb.tools.cuda
+        tools.updateGridStats(grid, stream=stream)
+        tools.setGridClass(grid, nanovdb.GridClass.LevelSet, stream=stream)
+        tools.updateChecksum(grid, nanovdb.CheckMode.Full, stream=stream)
+        self.assertTrue(tools.validateChecksum(grid, nanovdb.CheckMode.Full, stream=stream))
+        self.assertTrue(tools.isValid(grid, nanovdb.CheckMode.Full, stream=stream))
+        checksum = tools.evalChecksum(grid, nanovdb.CheckMode.Full, stream=stream)
+        handle.deviceDownload()
+        self.assertEqual(checksum, handle.grid(0).checksum())
+
+    def test_tools_return_before_their_work(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        with stream:
+            points = cp.zeros((1, 3), dtype=cp.float32)
+            values = cp.full(1, 7.0, dtype=cp.float32)
+        _spin(cp, stream, 300)
+        nanovdb.tools.cuda.sampleFromVoxels(points, grid, values, stream=stream)
+        self.assertFalse(stream.done)
+        stream.synchronize()
+        self.assertLess(float(values[0]), 0.0)
+
+    def test_grid_dropped_while_its_work_is_queued(self):
+        # The coordinates are written after the spin; the dropped grid's memory
+        # must not be freed, and reused by the grids built below, before then.
+        # Grids built on the device have no pinned host side, whose release
+        # would wait for the device anyway.
+        cp = _require_cupy(self)
+
+        def block(x):  # the same topology, so the same size, wherever it is placed
+            return nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(_block(8, origin=x), dtype=cp.int32))
+
+        stream = cp.cuda.Stream(non_blocking=True)
+        handle = block(0)
+        grid = handle.deviceGrid(0)
+        n = grid.activeVoxelCount()
+        with stream:
+            coords = cp.zeros((n + 1, 3), dtype=cp.int32)
+        nanovdb.tools.cuda.activeVoxelCoords(grid, coords, stream=stream)  # caches the grid's checks
+        stream.synchronize()
+        expected = cp.asnumpy(coords)
+        coords[:] = 0
+        _spin(cp, stream, 300)
+        nanovdb.tools.cuda.activeVoxelCoords(grid, coords, stream=stream)
+        del handle, grid
+        others = [block(64 * (i + 1)) for i in range(4)]
+        stream.synchronize()
+        self.assertTrue((cp.asnumpy(coords) == expected).all())
+        self.assertEqual(len(others), 4)
 
 
 @CUDA_REQUIRED

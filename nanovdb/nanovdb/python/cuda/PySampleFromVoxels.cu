@@ -100,7 +100,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             nb::gil_scoped_release release;
             const cudaStream_t     s = scope.stream(stream);
             sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data());
-            finish(s, "sampleFromVoxels");
+            checkLaunch("sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
@@ -109,7 +109,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
         "Trilinearly sample the device grid at each world-space point (an (N, 3) "
         "CUDA array) into values (N or more entries). stream is a CUDA stream: an "
         "int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
-        "nanovdb.cuda.currentStream(). Returns once done.");
+        "nanovdb.cuda.currentStream(). Queues the work on stream and returns without waiting for it.");
     m.def(
         name,
         [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, PointsT<BuildT> gradients,
@@ -121,7 +121,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
             const cudaStream_t     s = scope.stream(stream);
             sampleFromVoxels<<<blocksFor(numPoints), numThreads, 0, s>>>(numPoints, points.data(), grid.grid(), values.data(),
                                                                          gradients.data());
-            finish(s, "sampleFromVoxels");
+            checkLaunch("sampleFromVoxels");
         },
         "points"_a,
         "grid"_a,
@@ -130,7 +130,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
         "stream"_a = nb::none(),
         "Trilinearly sample the device grid and its world-space gradient at each "
         "world-space point into values (N or more) and gradients ((N or more, 3)). "
-        "Returns once done.");
+        "Queues the work on stream and returns without waiting for it.");
 }
 
 template void defineSampleFromVoxels<float>(nb::module_&, const char*);

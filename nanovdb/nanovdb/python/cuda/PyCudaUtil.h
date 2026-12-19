@@ -177,8 +177,15 @@ inline cudaStream_t toStream(uintptr_t stream, int device, const std::string& ca
     return s;
 }
 
-/// @brief Raises on a failed kernel launch, then waits for @a stream: tools.cuda
-///        functions return once their work is done.
+/// @brief Raises on a failed kernel launch. The work runs on asynchronously,
+///        ordered on its stream.
+inline void checkLaunch(const std::string& caller)
+{
+    checkCuda(cudaGetLastError(), caller);
+}
+
+/// @brief Raises on a failed kernel launch, then waits for @a stream, for the
+///        tools.cuda functions whose results the host needs before returning.
 inline void finish(cudaStream_t stream, const std::string& caller)
 {
     checkCuda(cudaGetLastError(), caller);

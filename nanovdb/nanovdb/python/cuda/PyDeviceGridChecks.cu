@@ -91,7 +91,12 @@ void defineDeviceGridChecks(nb::module_& m)
         [](const DeviceGridBase& grid, nanovdb::CheckMode mode, bool verbose, StreamArg stream) {
             DeviceGridScope scope(grid, "isValid");
             nb::gil_scoped_release release;
-            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, scope.stream(stream));
+            // tools::cuda::isValid allocates its scratch string on the legacy default
+            // stream but writes it on the stream given, which races on a non-blocking
+            // stream. The answer needs a wait anyway: wait for stream, then check on
+            // the legacy default stream.
+            checkCuda(cudaStreamSynchronize(scope.stream(stream)), "isValid");
+            return callPyBuildT<IsValidOp>(grid.type, grid, mode, verbose, cudaStream_t(0));
         },
         "grid"_a, "mode"_a, "verbose"_a = false, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.isValid: True iff the device grid passes "
@@ -128,12 +133,13 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t s = scope.stream(stream);
             nanovdb::tools::cuda::updateChecksum(gridData(grid), mode, s);
-            finish(s, "updateChecksum");
+            checkLaunch("updateChecksum");
         },
         "grid"_a, "mode"_a, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.updateChecksum: recompute and store the device "
-        "grid's checksum for mode, in place. Returns once done; call deviceDownload() "
-        "to refresh the handle's host side.");
+        "grid's checksum for mode, in place. Queues the work on stream and returns "
+        "without waiting for it; call deviceDownload() to refresh the handle's host "
+        "side.");
     m.def(
         "updateChecksum",
         [](const DeviceGridBase& grid, StreamArg stream) {
@@ -141,12 +147,12 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t s = scope.stream(stream);
             nanovdb::tools::cuda::updateChecksum(gridData(grid), s);
-            finish(s, "updateChecksum");
+            checkLaunch("updateChecksum");
         },
         "grid"_a, "stream"_a = nb::none(),
-        "Recompute and store the device grid's checksum in the CheckMode of its "
-        "current checksum, in place. Returns once done; call deviceDownload() to "
-        "refresh the handle's host side.");
+        "Recompute and store the device grid's checksum in the CheckMode of its current "
+        "checksum, in place. Queues the work on stream and returns without waiting for "
+        "it; call deviceDownload() to refresh the handle's host side.");
     m.def(
         "setGridClass",
         [](const DeviceGridBase& grid, nanovdb::GridClass gridClass, StreamArg stream) {
@@ -158,16 +164,16 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t s = scope.stream(stream);
             setGridClassKernel<<<1, 1, 0, s>>>(gridData(grid), gridClass);
-            finish(s, "setGridClass"); // raise a kernel error here: updateChecksum exits on one
+            checkLaunch("setGridClass"); // raise a launch error here: updateChecksum exits on one
             nanovdb::tools::cuda::updateChecksum(gridData(grid), s); // keeps the checksum's mode
-            finish(s, "setGridClass");
+            checkLaunch("setGridClass");
         },
         "grid"_a, "gridClass"_a, "stream"_a = nb::none(),
-        "Set the device grid's GridClass, e.g. GridClass.LevelSet for a float grid "
-        "made by indexToGrid, and refresh its checksum in the mode it already has. "
-        "Raises ValueError for a class the grid's type cannot have, e.g. LevelSet on "
-        "an index grid. Returns once done; call deviceDownload() to refresh the "
-        "handle's host side.");
+        "Set the device grid's GridClass, e.g. GridClass.LevelSet for a float grid made "
+        "by indexToGrid, and refresh its checksum in the mode it already has. Raises "
+        "ValueError for a class the grid's type cannot have, e.g. LevelSet on an index "
+        "grid. Queues the work on stream and returns without waiting for it; call "
+        "deviceDownload() to refresh the handle's host side.");
     m.def(
         "updateGridStats",
         [](const DeviceGridBase& grid, nanovdb::tools::StatsMode mode, StreamArg stream) {
@@ -175,13 +181,14 @@ void defineDeviceGridChecks(nb::module_& m)
             nb::gil_scoped_release release;
             const cudaStream_t s = scope.stream(stream);
             callPyBuildT<UpdateGridStatsOp>(grid.type, grid, mode, s);
-            finish(s, "updateGridStats");
+            checkLaunch("updateGridStats");
         },
         "grid"_a, "mode"_a = nanovdb::tools::StatsMode::Default, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.updateGridStats: recompute the device "
         "grid's bounding boxes and, for value grids, its statistics, in place. The "
         "checksum is not updated; call updateChecksum(grid) if it must stay valid. "
-        "Returns once done; call deviceDownload() to refresh the handle's host side.");
+        "Queues the work on stream and returns without waiting for it; call "
+        "deviceDownload() to refresh the handle's host side.");
 }
 
 } // namespace pynanovdb
