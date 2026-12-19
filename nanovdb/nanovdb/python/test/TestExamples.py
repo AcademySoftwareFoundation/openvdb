@@ -12,9 +12,9 @@ The script list is deliberately explicit rather than a glob so that a
 missing listed example fails loudly and unrelated files placed under
 examples/ are not executed. The GPU examples skip themselves without a
 CUDA build, a GPU or their GPU library (CuPy, Numba, Triton with PyTorch,
-cuda.tile),
-and the ones that compile kernels against the NanoVDB headers skip
-without them (an in-tree build has none; set NANOVDB_INCLUDE).
+cuda.tile, Warp), and the ones that compile kernels against the NanoVDB
+headers skip without them (an in-tree build has none; set
+NANOVDB_INCLUDE).
 """
 
 import os
@@ -61,6 +61,7 @@ EXAMPLE_SCRIPTS = [
     "triton_kernel.py",
     "validate_cuda.py",
     "voxels_to_grid_cuda.py",
+    "warp_volume.py",
 ]
 
 
