@@ -53,7 +53,7 @@ endif()
 ##########################################################################
 
 # Suppress nanobind warnings (which can be treated as errors)
-nanobind_add_module(openvdb_python NB_SUPPRESS_WARNINGS NB_STATIC
+nanobind_add_module(openvdb_python NB_SUPPRESS_WARNINGS NB_STATIC STABLE_ABI
   pyFloatGrid.cc
   pyGridBase.cc
   pyIntGrid.cc

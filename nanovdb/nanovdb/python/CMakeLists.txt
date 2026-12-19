@@ -4,7 +4,7 @@ option(NANOVDB_BUILD_PYTHON_UNITTESTS [=[
   "Include the NanoVDB Python unit test. Requires a python interpreter]=]
 ${NANOVDB_BUILD_UNITTESTS})
 
-nanobind_add_module(nanovdb_python NB_STATIC
+nanobind_add_module(nanovdb_python NB_STATIC STABLE_ABI
     NanoVDBModule.cc
     PyCreateNanoGrid.cc
     PyGridChecksum.cc

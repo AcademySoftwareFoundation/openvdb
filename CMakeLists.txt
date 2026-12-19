@@ -506,7 +506,10 @@ endif()
 # Locate Python and nanobind if necessary
 if(OPENVDB_BUILD_PYTHON_MODULE OR (OPENVDB_BUILD_NANOVDB AND NANOVDB_BUILD_PYTHON_MODULE))
 
-  find_package(Python ${MINIMUM_PYTHON_VERSION} REQUIRED COMPONENTS Development Interpreter)
+  # nanobind needs Python::SABIModule to enable STABLE_ABI on Python >= 3.12.
+  # Keep this optional for older Python and CMake versions.
+  find_package(Python ${MINIMUM_PYTHON_VERSION} REQUIRED COMPONENTS Development Interpreter
+    OPTIONAL_COMPONENTS Development.SABIModule)
   if(OPENVDB_FUTURE_DEPRECATION AND FUTURE_MINIMUM_PYTHON_VERSION)
     if(Python_VERSION VERSION_LESS ${FUTURE_MINIMUM_PYTHON_VERSION})
       message(DEPRECATION "Support for Python versions < ${FUTURE_MINIMUM_PYTHON_VERSION} "

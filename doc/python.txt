@@ -4,6 +4,12 @@
 
 This section describes the OpenVDB Python module and includes Python code
 snippets and some complete programs that illustrate how to perform common tasks.
+The OpenVDB and NanoVDB bindings use nanobind's stable ABI when built with
+CPython 3.12 or newer and CMake 3.26 or newer. These builds produce @c abi3
+extensions that can be used across compatible CPython minor versions starting
+with 3.12. Python 3.11 builds retain a version-specific ABI. Wheel builds select
+the corresponding ABI tag automatically.
+
 The Python module exposes most of the functionality of the C++
 @vdblink::Grid Grid@endlink class, including I/O, metadata
 management, voxel access and iteration, but almost none of the many
