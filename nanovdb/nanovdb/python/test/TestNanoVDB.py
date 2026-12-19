@@ -1697,17 +1697,21 @@ class TestDeviceGridHandle(unittest.TestCase):
         accessor = handle.grid().getAccessor()
         ijk = nanovdb.math.Coord(20, 0, 0)
         accessor.setVoxel(ijk, 7.0)
-        handle.deviceUpload(sync=False)
-        handle.deviceDownload(sync=True)
+        handle.deviceUpload()
+        handle.deviceDownload()
+        handle.synchronize()
         self.assertEqual(accessor(ijk), 7.0)
         deviceGrid = handle.deviceGrid()
         self.assertIsNotNone(deviceGrid)
 
         # Later transfers copy into the existing storage, so grids already
-        # returned to Python keep pointing at the current data.
+        # returned to Python keep pointing at the current data. Accessors taken
+        # earlier do not wait for transfers: synchronize before using them.
         handle.deviceUpload()
+        handle.synchronize()
         accessor.setVoxel(ijk, 1.0)
         handle.deviceDownload()
+        handle.synchronize()
         self.assertEqual(accessor(ijk), 7.0)
         nanovdb.tools.cuda.signedFloodFill(deviceGrid)
 
@@ -1784,7 +1788,7 @@ class TestDeviceGridHandle(unittest.TestCase):
         )
         handles = [nanovdb.DeviceGridHandle(empty) for _ in range(16)]
         for handle in handles:
-            handle.deviceUpload(sync=False)
+            handle.deviceUpload()
         for handle in handles:
             handle.deviceDownload()
             self.assertIsNotNone(handle.deviceGrid())
@@ -1910,27 +1914,27 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertEqual(tensor[: len(hostBytes)].cpu().numpy().tobytes(), hostBytes)
 
     def test_reads_wait_for_a_pending_transfer(self):
-        # The next access to the handle waits for a transfer issued with sync=False.
+        # Host-side reads wait for the latest transfer; device-side access does not.
         handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
         ijk = nanovdb.math.Coord(20, 0, 0)
         handle.grid().getAccessor().setVoxel(ijk, 7.0)
         handle.deviceUpload()
         handle.grid().getAccessor().setVoxel(ijk, 1.0)
-        handle.deviceDownload(sync=False)
+        handle.deviceDownload()
         self.assertEqual(handle.copy().grid().getAccessor()(ijk), 7.0)
         handle.grid().getAccessor().setVoxel(ijk, 2.0)
-        handle.deviceUpload(sync=False)
-        self.assertIsNotNone(handle.deviceGrid())  # waits for the upload
-        handle.grid().getAccessor().setVoxel(ijk, 3.0)
-        handle.deviceDownload(sync=False)
+        handle.deviceUpload()
+        self.assertIsNotNone(handle.deviceGrid())
+        handle.grid().getAccessor().setVoxel(ijk, 3.0)  # grid() waits for the upload
+        handle.deviceDownload()
         self.assertEqual(handle.grid().getAccessor()(ijk), 2.0)
 
     def test_release_with_a_pending_transfer(self):
-        # A transfer issued with sync=False completes before its storage is released.
+        # A queued transfer completes before its storage is released.
         for release in ("reset", "replace", "delete"):
             handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float, 20)
             handle.deviceUpload()
-            handle.deviceDownload(sync=False)
+            handle.deviceDownload()
             if release == "reset":
                 handle.reset()
             elif release == "replace":
@@ -1955,7 +1959,7 @@ class TestDeviceGridHandle(unittest.TestCase):
             self.assertRaises(RuntimeError, nanovdb.io.deviceWriteGrid, fileName, handle)
             self.assertRaises(RuntimeError, nanovdb.io.deviceWriteGrids, fileName, [handle])
             self.assertFalse(os.path.exists(fileName))
-            handle.deviceDownload(sync=False)
+            handle.deviceDownload()
             handle.deviceDownload()
             self.assertIsNotNone(handle.grid())
             nanovdb.io.deviceWriteGrids(fileName, [handle])

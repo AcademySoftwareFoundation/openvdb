@@ -65,7 +65,8 @@ def main():
           f"(None == not uploaded yet)")
     print(f"  deviceGrid(0) before upload = {handle.deviceGrid(0)}")
 
-    # Upload to the device on the default stream, synchronously.
+    # Queue the upload on the current stream. Tools on that stream run after
+    # it, and the CuPy export below waits for it.
     handle.deviceUpload()
     print(f"  deviceData() after upload  = {hex(handle.deviceData())}")
 

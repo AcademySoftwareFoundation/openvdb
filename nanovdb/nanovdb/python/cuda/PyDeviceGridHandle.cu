@@ -53,8 +53,7 @@ void defineDeviceGrids(nb::module_& m)
         "nanovdb.tools.cuda functions accept it; host methods and tools take "
         "the host grid from DeviceGridHandle.grid(n) instead. It shares its "
         "handle's device memory, so it stays valid after the handle is reset or "
-        "replaced, and tools wait for a transfer of it left running by "
-        "sync=False.")
+        "replaced.")
         .def("data", [](const DeviceGridBase& g) { return reinterpret_cast<uintptr_t>(g.data); },
              "Device address of the grid, as an int, e.g. to pass to a CuPy or Numba kernel.")
         .def("device", [](const DeviceGridBase& g) { return g.device; },
@@ -100,9 +99,11 @@ void defineDeviceGrids(nb::module_& m)
 }
 
 // Start of the device side, which the exports present as a 1-D uint8 array.
+// The exports carry no stream yet, so they wait for the latest transfer.
 // @throw std::runtime_error if the handle has no device copy
 void* exportedData(DeviceGridHandle& handle, const char* caller)
 {
+    handle.synchronize(caller);
     void* data = handle.deviceData();
     if (data == nullptr) {
         throw std::runtime_error(std::string("DeviceGridHandle.") + caller +
@@ -282,23 +283,26 @@ void defineDeviceGridHandle(nb::module_& m)
                 return nb::make_tuple(kDLCUDA, handle.deviceId());
             },
             "DLPack device (kDLCUDA, device id) of the device side.")
-        .def("deviceUpload", &HandleT::upload, "sync"_a = true,
-             "Copy the host-side grids to the device, allocating the device "
-             "side on the current device the first time. Later transfers "
-             "reuse the existing storage, so grids already returned stay "
-             "valid. If sync is True the call blocks until the copy "
-             "completes. If sync is False the copy overlaps other host work, "
-             "and the next access to the handle (grid(n), deviceGrid(n), "
-             "copy(), write(), ...) waits for it; until then, do not modify "
-             "host-side grids obtained earlier. Raises RuntimeError if there "
-             "is no host copy.")
-        .def("deviceDownload", &HandleT::download, "sync"_a = true,
-             "Copy the device-side grids back to the host side. If sync is "
-             "True the call blocks until the copy completes. If sync is False "
-             "the copy overlaps other host work, and the next access to the "
-             "handle (grid(n), deviceGrid(n), copy(), write(), ...) waits for "
-             "it; until then, do not read host-side grids obtained earlier. "
-             "Raises RuntimeError if there is no device copy.");
+        .def("deviceUpload", &HandleT::upload, "stream"_a = nb::none(),
+             "Queue a copy of the host-side grids to the device on stream "
+             "(default: nanovdb.cuda.currentStream()) and return without "
+             "waiting for it. The first upload allocates the device side on "
+             "the current device; later transfers reuse it, so grids already "
+             "returned stay valid. Tools on the same stream run after the "
+             "copy. grid(n), copy(), write() and the exports wait for it; "
+             "until then, do not modify host-side grids obtained earlier. "
+             "Raises RuntimeError if there is no host copy.")
+        .def("synchronize", [](const HandleT& handle) { handle.synchronize("synchronize"); },
+             "Wait for the latest deviceUpload or deviceDownload. Raises "
+             "RuntimeError if it failed.")
+        .def("deviceDownload", &HandleT::download, "stream"_a = nb::none(),
+             "Queue a copy of the device-side grids back to the host side on "
+             "stream (default: nanovdb.cuda.currentStream()) and return "
+             "without waiting for it; the first download waits, since it "
+             "allocates the host side. Tools on the same stream queued "
+             "earlier finish before the copy. grid(n), copy() and write() "
+             "wait for it; until then, do not read host-side grids obtained "
+             "earlier. Raises RuntimeError if there is no device copy.");
     // splitGrids / mergeGrids are host-only: defineGridHandleUtilities is
     // registered for HostBuffer alone. A DeviceGridHandle overload cannot
     // share the module-level name because both would take a Python sequence

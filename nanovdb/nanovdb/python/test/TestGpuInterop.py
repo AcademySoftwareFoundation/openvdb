@@ -42,10 +42,12 @@ def _require_cupy(test):
     return cp
 
 
-def _on_device(host_handle, sync=True):
-    """A DeviceGridHandle holding host_handle's grids on both sides."""
+def _on_device(host_handle, wait=True):
+    """A DeviceGridHandle holding host_handle's grids on both sides, ready on any stream when wait is True."""
     handle = nanovdb.DeviceGridHandle(host_handle)
-    handle.deviceUpload(sync=sync)
+    handle.deviceUpload()
+    if wait:
+        handle.synchronize()
     return handle
 
 
@@ -115,7 +117,7 @@ class TestDeviceGridHandleExports(unittest.TestCase):
         cp = _require_cupy(self)
         host = nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0)
         expected = bytes(host.gridData(0))
-        handle = _on_device(host, sync=False)
+        handle = _on_device(host, wait=False)
         # Read back on a stream not ordered after the copy, so only the export's
         # own wait for the pending transfer orders the read.
         with cp.cuda.Stream(non_blocking=True):
@@ -443,6 +445,75 @@ class TestStreams(unittest.TestCase):
 
 @CUDA_REQUIRED
 @GPU_REQUIRED
+class TestAsyncTransfers(unittest.TestCase):
+    def setUp(self):
+        self.cp = _require_cupy(self)
+        self.ijk = nanovdb.math.Coord(20, 0, 0)
+
+    def _sphere(self):
+        """A host sphere whose voxel at self.ijk is 7, uploaded and settled."""
+        handle = nanovdb.DeviceGridHandle(nanovdb.tools.createLevelSetSphere(radius=20.0, voxelSize=1.0))
+        handle.grid().getAccessor().setVoxel(self.ijk, 7.0)
+        handle.deviceUpload()
+        handle.synchronize()
+        return handle
+
+    def _value(self, handle):
+        return handle.grid().getAccessor()(self.ijk)
+
+    def test_transfers_return_before_their_copy(self):
+        cp = self.cp
+        handle = self._sphere()
+        stream = cp.cuda.Stream(non_blocking=True)
+        for transfer in (handle.deviceUpload, handle.deviceDownload):
+            _spin(cp, stream, 300)
+            transfer(stream=stream)
+            self.assertFalse(stream.done)
+            handle.synchronize()
+            self.assertTrue(stream.done)
+
+    def test_tools_on_the_stream_see_the_upload(self):
+        cp = self.cp
+        handle = self._sphere()
+        handle.grid().getAccessor().setVoxel(self.ijk, 3.0)
+        stream = cp.cuda.Stream(non_blocking=True)
+        with stream:
+            points = cp.asarray([[20.0, 0.0, 0.0]], dtype=cp.float32)
+            values = cp.zeros(1, dtype=cp.float32)
+        _spin(cp, stream, 200)
+        handle.deviceUpload(stream=stream)
+        nanovdb.tools.cuda.sampleFromVoxels(points, handle.deviceGrid(0), values, stream=stream)
+        stream.synchronize()
+        self.assertEqual(float(values[0]), 3.0)
+
+    def test_a_transfer_waits_for_the_previous_one(self):
+        # The download is on a stream not ordered after the upload's, so only the
+        # handle's own wait stops it overwriting the host side with stale data.
+        cp = self.cp
+        handle = self._sphere()
+        handle.grid().getAccessor().setVoxel(self.ijk, 3.0)
+        first, second = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        _spin(cp, first, 300)
+        handle.deviceUpload(stream=first)
+        handle.deviceDownload(stream=second)
+        self.assertEqual(self._value(handle), 3.0)
+
+    def test_current_stream_carries_transfers(self):
+        cp = self.cp
+        handle = self._sphere()
+        stream = cp.cuda.Stream(non_blocking=True)
+        with nanovdb.cuda.stream(stream):
+            _spin(cp, stream, 300)
+            handle.deviceDownload()
+            self.assertFalse(stream.done)
+        self.assertEqual(self._value(handle), 7.0)
+
+    def test_sync_is_not_an_argument(self):
+        handle = self._sphere()
+        self.assertRaises(TypeError, handle.deviceUpload, sync=True)
+        self.assertRaises(TypeError, handle.deviceDownload, sync=False)
+
+
 class TestDeviceGridCounts(unittest.TestCase):
     """Grids built on the device report their counts without a download."""
 

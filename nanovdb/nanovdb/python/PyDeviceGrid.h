@@ -50,8 +50,7 @@ struct GridCounts
 ///          functions take a device grid, so a device grid cannot reach host
 ///          code and a host grid cannot reach a kernel. It shares the device
 ///          storage of the handle it came from, so the grid stays valid after
-///          that handle is reset or replaced, and tools wait for a transfer of
-///          that storage left running by sync=False before using it.
+///          that handle is reset or replaced.
 struct DeviceGridBase
 {
     void*                          data = nullptr; // non-const: the in-place tools write the grid
