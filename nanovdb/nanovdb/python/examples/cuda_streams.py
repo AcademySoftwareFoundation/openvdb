@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run NanoVDB device work on CuPy streams, the way CuPy and PyTorch run theirs.
 
-Device calls in ``nanovdb`` queue their work on a CUDA stream and return
-without waiting for it:
+Most device calls in ``nanovdb`` queue their work on a CUDA stream and
+return without waiting for it:
 
-* Every ``nanovdb.tools.cuda`` function, ``deviceUpload`` and
-  ``deviceDownload`` take ``stream=``: an int, a CuPy or PyTorch stream, or
+* Every ``nanovdb.tools.cuda`` function that runs GPU work, ``deviceUpload``
+  and ``deviceDownload`` take ``stream=``: an int, a CuPy or PyTorch stream, or
   ``None`` for ``nanovdb.cuda.currentStream()``. ``with
   nanovdb.cuda.stream(s):`` sets that current stream, like ``with s:`` in
   CuPy or ``torch.cuda.stream(s)``.
@@ -16,7 +16,9 @@ without waiting for it:
   the CUDA array interface, so CuPy reads them only after the work that
   writes them.
 * Calls whose result the host needs wait: tools that return a new
-  DeviceGridHandle or a host value, and ``grid(n)`` on the host side.
+  DeviceGridHandle or a host value, tools that read the grid on the host
+  partway through (each docstring says so), a handle's first
+  ``deviceDownload``, and ``grid(n)`` on the host side.
 
 Here four streams each upload a sphere, cast rays at it with
 ``tools.cuda.zeroCrossing`` and reduce the hit distances with CuPy, with
@@ -70,7 +72,7 @@ def main():
                 # cp.from_dlpack orders CuPy's stream after the crossings.
                 t = cp.from_dlpack(t)
                 hits = cp.from_dlpack(hit)
-                depth = 2.0 * radius - t  # how far below the ray origins the surface is
+                depth = 2.0 * radius - t  # height of the surface above the sphere's center
                 jobs.append((radius, int(hits.size), cp.where(hits, depth, 0).sum() / hits.sum()))
         return jobs
 
@@ -84,7 +86,7 @@ def main():
     for stream in streams:
         stream.synchronize()
     total = time.perf_counter() - start
-    print(f"queued 4 streams of upload + {count} rays + reduction in {queued * 1e3:.1f} ms; "
+    print(f"queued {len(streams)} streams of upload + {count} rays + reduction in {queued * 1e3:.1f} ms; "
           f"all done after {total * 1e3:.1f} ms")
 
     for radius, rays, meanDepth in jobs:

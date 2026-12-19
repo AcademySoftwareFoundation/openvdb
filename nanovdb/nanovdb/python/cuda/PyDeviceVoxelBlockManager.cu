@@ -66,10 +66,6 @@ __global__ void emptyLeafKernel(const nanovdb::NanoGrid<nanovdb::ValueOnIndex>* 
     }
 }
 
-// The device VBM addresses active voxels by value index 1..activeVoxelCount in
-// leaf order, which needs one value index per active voxel plus the background
-// (no stats, tile values or active tiles) and no empty leaves. The rest of the
-// layout, sequential leaves, holds for every OnIndex grid NanoVDB builds.
 // Whether the grid has a leaf with no active voxel. A kernel checks once per
 // grid and the grid's storage keeps the answer, so only the first call waits.
 bool hasEmptyLeaves(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
@@ -89,6 +85,10 @@ bool hasEmptyLeaves(const char* caller, const OnIndexDeviceGrid& grid, cudaStrea
     return found;
 }
 
+// The device VBM addresses active voxels by value index 1..activeVoxelCount in
+// leaf order, which needs one value index per active voxel plus the background
+// (no stats, tile values or active tiles) and no empty leaves. The rest of the
+// layout, sequential leaves, holds for every OnIndex grid NanoVDB builds.
 const GridCounts& requireVoxelBlockManagerGrid(const char* caller, const OnIndexDeviceGrid& grid, cudaStream_t stream)
 {
     const GridCounts& counts = grid.counts;
@@ -149,7 +149,8 @@ struct PyDeviceVBMHandle
 
 // Who frees a VBM's buffers: the call's stream when the call ends, after the
 // kernels that read it, or for a VBM returned to Python the legacy default
-// stream, after the work of every stream that used it.
+// stream, after the build. Consumers of its exports keep it alive until their
+// own work is done.
 enum class VBMLifetime { Call, Returned };
 
 // Builds the VBM of the active voxels [firstOffset, lastOffset] of a grid
@@ -194,8 +195,14 @@ PyDeviceVBMHandle build(const char* caller, const OnIndexDeviceGrid& grid, const
         jumpMap.set_stream(cudaStream_t(0));
     }
     VBMHandleT handle(std::move(firstLeafID), std::move(jumpMap), nBlocks, firstOffset, lastOffset);
-    nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid.grid(), handle, stream);
-    checkLaunch(caller);
+    try {
+        nanovdb::tools::cuda::buildVoxelBlockManager<Log2BlockWidth>(grid.grid(), handle, stream);
+        checkLaunch(caller);
+    } catch (...) {
+        // Buffers set to free on the legacy stream must not overtake the build.
+        if (lifetime == VBMLifetime::Returned) reportCuda(cudaStreamSynchronize(stream), caller);
+        throw;
+    }
     if (lifetime == VBMLifetime::Call) {
         result.handle = std::make_shared<VBMHandleT>(std::move(handle));
     } else {
@@ -282,7 +289,8 @@ void defineGatherBoxStencil(nb::module_& m)
         "column 13 is the voxel itself and columns 4, 10, 12, 14, 16 and 22 its faces. "
         "Inactive neighbors read values[0]. The grid must suit a VoxelBlockManager (see "
         "buildVoxelBlockManager). log2BlockWidth sets the block width of the "
-        "VoxelBlockManager built internally. Queues the work on stream and returns without waiting for it.");
+        "VoxelBlockManager built internally. Queues the work on stream and returns without waiting for it."
+        " The first call on a grid waits once, to check it for empty leaves.");
 }
 
 // The spokes a gatherBoxStencilColumns call keeps, passed to the kernel by value.
@@ -355,7 +363,8 @@ void defineGatherBoxStencilColumns(nb::module_& m)
         "(N, K) instead of (N, 27): out[k, c] is the value at spoke spokes[c] of voxel "
         "k. spokes is a 1-D host int32 array of 1 to 27 spoke indices in [0, 27), "
         "where spoke j = (di+1)*9 + (dj+1)*3 + (dk+1) and 13 is the voxel itself. "
-        "Inactive neighbors read values[0]. Queues the work on stream and returns without waiting for it.");
+        "Inactive neighbors read values[0]. Queues the work on stream and returns without waiting for it."
+        " The first call on a grid waits once, to check it for empty leaves.");
 }
 
 } // namespace
@@ -420,7 +429,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "nBlocks must cover the offsets and be below 2^31. stream is a CUDA stream: "
         "an int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
         "nanovdb.cuda.currentStream(). Queues the work on stream and returns without "
-        "waiting for it; the arrays' exports order their consumers after it.");
+        "waiting for it; the arrays' exports order their consumers after it."
+        " The first call on a grid waits once, to check it for empty leaves.");
 
     defineGatherBoxStencil<float>(m);
     defineGatherBoxStencil<double>(m);
@@ -459,7 +469,8 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "grid into out, an (N, 3) int32 CUDA array with a row per value index: out[k] "
         "is the coordinate of the voxel with value index k; row 0 is left unchanged. "
         "The grid must suit a VoxelBlockManager (see buildVoxelBlockManager). Queues the "
-        "work on stream and returns without waiting for it.");
+        "work on stream and returns without waiting for it."
+        " The first call on a grid waits once, to check it for empty leaves.");
 }
 
 } // namespace pynanovdb

@@ -33,20 +33,6 @@ int currentDevice(const char* caller)
     return device;
 }
 
-// The device a stream belongs to. The default streams (0, 1 and 2), and any
-// stream before CUDA 12.8, which cannot be asked, count as the current device's.
-int deviceOf(uintptr_t stream, const char* caller)
-{
-#if CUDART_VERSION >= 12080
-    if (stream > 2) {
-        int device = -1;
-        checkCuda(cudaStreamGetDevice(reinterpret_cast<cudaStream_t>(stream), &device), caller);
-        return device;
-    }
-#endif
-    return currentDevice(caller);
-}
-
 // Returns a Python int, or an invalid object after clearing any error.
 nb::object intAttr(nb::handle src, const char* name) noexcept
 {
@@ -57,6 +43,38 @@ nb::object intAttr(nb::handle src, const char* name) noexcept
     }
     nb::object value = nb::steal(attr);
     return PyLong_Check(value.ptr()) ? value : nb::object();
+}
+
+// The device a stream object names (PyTorch's device_index, CuPy's device_id),
+// or -1 if it names none.
+int namedDevice(nb::handle source) noexcept
+{
+    for (const char* name : {"device_index", "device_id"}) {
+        if (nb::object value = intAttr(source, name); value.is_valid()) {
+            const long device = PyLong_AsLong(value.ptr());
+            if (PyErr_Occurred()) PyErr_Clear();
+            else if (device >= 0) return int(device);
+        }
+    }
+    return -1;
+}
+
+// The device a stream belongs to. A default stream (0, 1 or 2) belongs to the
+// device its object names, else the current device, as does any stream before
+// CUDA 12.8, which cannot be asked.
+int deviceOf(uintptr_t stream, nb::handle source, const char* caller)
+{
+#if CUDART_VERSION >= 12080
+    if (stream > kPerThreadStream) {
+        int device = -1;
+        checkCuda(cudaStreamGetDevice(reinterpret_cast<cudaStream_t>(stream), &device), caller);
+        return device;
+    }
+#endif
+    if (stream <= kPerThreadStream) {
+        if (const int device = namedDevice(source); device >= 0) return device;
+    }
+    return currentDevice(caller);
 }
 
 bool fromModule(nb::handle src, const char* prefix) noexcept
@@ -87,7 +105,7 @@ public:
     nb::object enter()
     {
         if (mStream.handle) {
-            const int device = deviceOf(*mStream.handle, "nanovdb.cuda.stream");
+            const int device = deviceOf(*mStream.handle, mSource, "nanovdb.cuda.stream");
             const auto it = tCurrentStream.find(device);
             mSaved.push_back({device, it == tCurrentStream.end() ? std::nullopt : std::optional<uintptr_t>(it->second)});
             tCurrentStream[device] = *mStream.handle;
@@ -148,14 +166,19 @@ nb::object streamHandleOf(nb::handle src) noexcept
 void defineCudaModule(nb::module_& m)
 {
     m.doc() = "CUDA streams for NanoVDB's device work, mirroring C++ nanovdb::cuda. Every "
-              "nanovdb.tools.cuda function takes a stream argument: an int cudaStream_t "
+              "nanovdb.tools.cuda function that runs GPU work takes a stream argument, "
+              "as do deviceUpload and deviceDownload: an int cudaStream_t "
               "handle, a CuPy or PyTorch stream, any object with __cuda_stream__, or None. "
+              "An int must be a live stream of the work's device: CUDA 12.8 and later "
+              "check the device, but nothing can check that the stream exists. "
               "None selects the current stream of the work's device, which "
               "nanovdb.cuda.stream(s) sets on this thread for the duration of a with "
               "block. Outside any such block it is the legacy default stream, 0. Work "
               "queued on one stream runs in order. Ordering work across streams is the "
               "caller's job, with events or a synchronize, as in PyTorch and CuPy. NanoVDB "
-              "frees device memory only once the work of every stream that used it is done.";
+              "frees device memory only once the work it queued on each stream is done; "
+              "work that another library queues on memory it reads through DLPack or the "
+              "CUDA array interface is that library's to keep alive (see DeviceArray).";
 
     // A typing.Protocol, so signatures name the stream objects they accept.
     nb::dict scope;
@@ -200,17 +223,29 @@ class CudaStream(typing.Protocol):
         "thread: inside the with block, nanovdb.tools.cuda functions given no "
         "stream run on it. stream may be an int cudaStream_t "
         "handle, a CuPy or PyTorch stream, or any object with __cuda_stream__; None "
-        "changes nothing. Before CUDA 12.8 a non-default stream is taken to belong to "
-        "the current device. Blocks nest.");
+        "changes nothing. A default stream belongs to the device its CuPy or PyTorch "
+        "object names, else the current device; before CUDA 12.8 so does any other "
+        "stream. Blocks nest.");
 
     m.def(
         "currentStream",
-        [](std::optional<int> device) { return currentStream(device ? *device : -1); },
+        [](std::optional<int> device) {
+            if (device) {
+                int count = 0;
+                checkCuda(cudaGetDeviceCount(&count), "nanovdb.cuda.currentStream");
+                if (*device < 0 || *device >= count) {
+                    throw nb::value_error(("nanovdb.cuda.currentStream: device " + std::to_string(*device) +
+                                           " is not one of the " + std::to_string(count) + " CUDA devices")
+                                              .c_str());
+                }
+            }
+            return currentStream(device ? *device : -1);
+        },
         "device"_a = nb::none(),
         "The raw cudaStream_t handle, as an int, that work on device (the current "
         "device if None) uses when given no stream: the innermost nanovdb.cuda.stream "
         "block's stream for that device on this thread, else 0, the legacy default "
-        "stream.");
+        "stream. Raises ValueError for a device that does not exist.");
 }
 
 } // namespace pynanovdb

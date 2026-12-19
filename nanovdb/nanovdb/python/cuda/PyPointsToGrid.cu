@@ -133,7 +133,7 @@ template<typename BuildT> void definePointsToGrid(nb::module_& m, const char* na
         [](CoordsT tensor, StreamArg stream) {
             return build(tensor.device_id(), stream, "pointsToGrid", [&](cudaStream_t s) {
                 NdArrayCoordPtr                            points(tensor.data(), tensor.stride(0), tensor.stride(1));
-                nanovdb::tools::cuda::PointsToGrid<BuildT> converter(1.0, nanovdb::Vec3d(0.0), s);
+                nanovdb::tools::cuda::PointsToGrid<BuildT> converter(nanovdb::Map(), s);
                 return converter.getHandle(points, tensor.shape(0), DeviceGridHandle::DeviceBufferT());
             });
         },

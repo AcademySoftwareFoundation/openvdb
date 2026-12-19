@@ -273,7 +273,7 @@ class TestStreams(unittest.TestCase):
     def test_tools_on_a_non_blocking_stream(self):
         cp = _require_cupy(self)
         stream = cp.cuda.Stream(non_blocking=True)
-        # The inputs are made on the same stream, so only the tools order the work.
+        # The inputs are made on the tools' stream, so stream order alone puts the tools after them.
         with stream:
             points = cp.asarray([[0, 0, 0], [2, 2, 2]], dtype=cp.float32)
             coords = cp.asarray(_block(4), dtype=cp.int32)
@@ -338,6 +338,9 @@ class TestStreams(unittest.TestCase):
                 nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Full, stream=arg)
             with self.assertRaises(TypeError):
                 nanovdb.cuda.stream(arg)
+        for device in (-1, 1 << 20):
+            with self.assertRaises(ValueError):
+                nanovdb.cuda.currentStream(device)
 
     def test_current_stream(self):
         cp = _require_cupy(self)
@@ -572,11 +575,13 @@ class TestExportStreams(unittest.TestCase):
         with nanovdb.cuda.stream(2):
             self.assertEqual(hit.__cuda_array_interface__["stream"], 2)
 
-    def test_dlpack_rejects_stream_zero(self):
+    def test_dlpack_rejects_bad_streams(self):
         hit, _ = self._crossings_behind_a_spin()
         self.assertRaises(BufferError, hit.__dlpack__, stream=0)
         self.assertRaises(BufferError, self.handle.__dlpack__, stream=0)
         self.assertRaises(BufferError, hit.__dlpack__, stream=-2)
+        for stream in ("1", 1.0, True, 1 << 70):
+            self.assertRaises(BufferError, hit.__dlpack__, stream=stream)
 
     def test_dlpack_consumer_waits_for_an_upload(self):
         # The upload and the read are on streams not ordered with each other.

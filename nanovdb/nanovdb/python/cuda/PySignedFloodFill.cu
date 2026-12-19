@@ -6,7 +6,6 @@
 #include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
-#include <cstdint> // for uintptr_t
 
 #include <nanovdb/tools/cuda/SignedFloodFill.cuh>
 

@@ -42,8 +42,8 @@ PYTHONPATH=. python /path/to/<example>.py
 
 These require a CUDA build of `nanovdb` and a CUDA-capable GPU; each
 skips with a printed message when the build, the GPU, or the GPU
-library it uses is unavailable. Device calls queue their work on a CUDA
-stream and return without waiting, as CuPy and PyTorch calls do;
+library it uses is unavailable. Most device calls queue their work on a
+CUDA stream and return without waiting, as CuPy and PyTorch calls do;
 [`cuda_streams.py`](cuda_streams.py) shows the model.
 
 | Script | What it shows |

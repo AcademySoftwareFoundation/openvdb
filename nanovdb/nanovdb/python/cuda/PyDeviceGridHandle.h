@@ -17,16 +17,15 @@
 
 #include <cuda_runtime_api.h>
 
-#include <atomic>
+#include <atomic> // for std::atomic
 #include <cstddef> // for std::byte, size_t
-#include <cstdint> // for uint32_t, uint64_t
-#include <cstdio> // for std::fprintf
-#include <memory> // for std::shared_ptr, std::make_shared, std::unique_ptr
-#include <optional>
+#include <cstdint> // for int8_t, uint32_t, uint64_t
+#include <memory> // for std::shared_ptr, std::make_shared, std::unique_ptr, std::make_unique
+#include <optional> // for std::optional
 #include <stdexcept> // for std::invalid_argument, std::out_of_range, std::runtime_error
 #include <string>
 #include <utility> // for std::move, std::swap
-#include <vector>
+#include <vector> // for std::vector
 
 namespace pynanovdb {
 
@@ -35,8 +34,9 @@ namespace pynanovdb {
 ///        counts of each grid, and the streams whose work has used it. The
 ///        handle shares it with the device grids and DLPack exports taken from
 ///        it, so they keep it alive after the handle is reset or replaced.
-///        Owned grids are freed on the legacy default stream once the work of
-///        every stream that used them, transfers included, is done.
+///        Owned grids are freed on the legacy default stream once the work the
+///        bindings queued on them, tools and transfers, is done. Consumers of
+///        the exports keep them alive until their own work on them is done.
 /// @note A view does not own its array: the Python handle that made it keeps
 ///       the array alive, and the device grids and exports keep that handle alive.
 class DeviceStorage
@@ -45,16 +45,20 @@ public:
     using DeviceBufferT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::DeviceResource>;
     using ViewT = nanovdb::cuda::BufferView<std::byte>;
 
-    /// @brief Owns @a grids, which it frees on @a device's default stream.
+    /// @brief Owns @a grids, with @a counts for each, and frees them on
+    ///        @a device's legacy default stream after every recorded use.
     DeviceStorage(nanovdb::GridHandle<DeviceBufferT>&& grids, int device, std::vector<GridCounts> counts)
         : mGrids(std::move(grids))
         , mDevice(device)
     {
+        if (counts.size() != mGrids.gridCount())
+            throw std::invalid_argument("DeviceStorage: needs the counts of each grid");
         mGrids.buffer().set_stream(cudaStream_t(0));
         this->setCounts(std::move(counts));
     }
 
-    /// @brief Views a caller's device array on @a device.
+    /// @brief Views a caller's device array on @a device, with @a counts for
+    ///        each of its grids.
     DeviceStorage(ViewT view, int device, std::vector<GridCounts> counts)
         : mView(view)
         , mDevice(device)
@@ -93,15 +97,15 @@ public:
         const int8_t known = mEmptyLeaves[n].load(std::memory_order_relaxed);
         return known < 0 ? std::nullopt : std::optional<bool>(known != 0);
     }
-    void setEmptyLeaves(uint32_t n, bool empty) const { mEmptyLeaves[n].store(empty ? 1 : 0, std::memory_order_relaxed); }
+    void setEmptyLeaves(uint32_t n, bool empty) { mEmptyLeaves[n].store(empty ? 1 : 0, std::memory_order_relaxed); }
 
     /// @brief Records that the work queued so far on @a stream uses the owned
     ///        grids, so that they are freed only after it.
-    void recordUse(cudaStream_t stream, const std::string& caller) const
+    void recordUse(cudaStream_t stream, const std::string& caller)
     {
         if (!this->isView()) mUses.record(stream, caller);
     }
-    void recordUseNoexcept(cudaStream_t stream, const char* caller) const noexcept
+    void recordUseNoexcept(cudaStream_t stream, const char* caller) noexcept
     {
         if (!this->isView()) mUses.recordNoexcept(stream, caller);
     }
@@ -120,7 +124,7 @@ private:
     std::vector<GridCounts>            mCounts;
     // Per grid: -1 until a tool checks for leaves with no active voxel, then 0 or 1.
     std::unique_ptr<std::atomic<int8_t>[]> mEmptyLeaves;
-    mutable StreamUses                     mUses;
+    StreamUses                             mUses;
 };
 
 /// @brief For the duration of a tools.cuda call on device grids: makes the
@@ -147,7 +151,7 @@ public:
     /// @brief Adds another grid the call uses.
     void add(const DeviceGridBase& grid)
     {
-        if (!grid.storage) return;
+        NANOVDB_ASSERT(grid.storage); // every device grid Python holds has its storage
         for (const auto& storage : mStorages)
             if (storage == grid.storage) return;
         mStorages.push_back(grid.storage);
@@ -516,13 +520,7 @@ private:
             mTransfer = nullptr;
             mTransferPending = false;
         }
-        if (mPinned) {
-            const cudaError_t err = cudaHostUnregister(mHost.data());
-            if (err != cudaSuccess) {
-                cudaGetLastError();
-                std::fprintf(stderr, "DeviceGridHandle: releasing storage: %s\n", cudaGetErrorString(err));
-            }
-        }
+        if (mPinned) reportCuda(cudaHostUnregister(mHost.data()), "DeviceGridHandle: releasing storage");
         mHost.reset();
         mStorage.reset();
         mPinned = mExternal = false;

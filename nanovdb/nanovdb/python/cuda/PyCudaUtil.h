@@ -12,9 +12,9 @@
 
 #include <cuda_runtime_api.h>
 
-#include <cstddef> // for offsetof
-#include <cstdint> // for uintptr_t, uint32_t, uint64_t
+#include <cstdint> // for uintptr_t
 #include <cstdio> // for std::fprintf
+#include <exception> // for std::exception
 #include <memory> // for std::shared_ptr
 #include <mutex>
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
@@ -73,6 +73,11 @@ inline void reportCuda(cudaError_t err, const char* what) noexcept
     std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(err));
 }
 
+/// Raw handles of CUDA's default streams: 0 and kLegacyStream are the legacy
+/// default stream, kPerThreadStream the per-thread one.
+inline constexpr uintptr_t kLegacyStream = 1;
+inline constexpr uintptr_t kPerThreadStream = 2;
+
 /// @brief True for the legacy default stream, on which the bindings free device memory.
 inline bool isLegacyStream(cudaStream_t stream)
 {
@@ -81,10 +86,12 @@ inline bool isLegacyStream(cudaStream_t stream)
 
 /// @brief The streams whose work uses a device allocation, so that freeing it
 ///        on the legacy default stream can wait for that work on the device.
-/// @details One reusable event per stream: recording again moves it to the
-///          stream's latest work. Work on the legacy default stream needs no
+/// @details One reusable event per stream handle: recording again moves it to
+///          the stream's latest work. Work on the legacy default stream needs no
 ///          event, since the free follows it there. A stream may be destroyed
-///          after recording; its event stays valid.
+///          after recording; its event stays valid. Events whose work is done
+///          are dropped when a new stream is recorded, so the list stays as short
+///          as the streams with work in flight.
 class StreamUses
 {
 public:
@@ -103,7 +110,15 @@ public:
         std::lock_guard<std::mutex> lock(mMutex);
         auto                        it = mEvents.begin();
         while (it != mEvents.end() && it->first != stream) ++it;
-        if (it == mEvents.end()) {
+        if (it != mEvents.end()) {
+            // A destroyed stream's handle can be reused while its work is in
+            // flight: keep that work ordered before the event moves.
+            if (cudaEventQuery(it->second) == cudaErrorNotReady) {
+                cudaGetLastError(); // not ready is a state, not an error
+                checkCuda(cudaStreamWaitEvent(stream, it->second, 0), caller);
+            }
+        } else {
+            this->dropFinished();
             cudaEvent_t event = nullptr;
             checkCuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), caller);
             it = mEvents.insert(mEvents.end(), {stream, event});
@@ -129,6 +144,21 @@ public:
     }
 
 private:
+    // Destroys the events whose work is done. Call with mMutex held.
+    void dropFinished() noexcept
+    {
+        for (auto it = mEvents.begin(); it != mEvents.end();) {
+            const cudaError_t state = cudaEventQuery(it->second);
+            if (state == cudaSuccess) {
+                reportCuda(cudaEventDestroy(it->second), "releasing device memory");
+                it = mEvents.erase(it);
+                continue;
+            }
+            if (state == cudaErrorNotReady) cudaGetLastError(); // a state, not an error
+            ++it;
+        }
+    }
+
     std::mutex                                         mMutex;
     std::vector<std::pair<cudaStream_t, cudaEvent_t>> mEvents;
 };
@@ -180,7 +210,13 @@ std::shared_ptr<T> shareOnDevice(T&& object, int device, cudaStream_t stream, co
             delete p;
         });
     });
-    owned->uses.record(stream, caller);
+    try {
+        owned->uses.record(stream, caller);
+    } catch (...) {
+        // Unrecorded, the free on the legacy stream could overtake the work.
+        reportCuda(cudaStreamSynchronize(stream), caller.c_str());
+        throw;
+    }
     return std::shared_ptr<T>(owned, &owned->object);
 }
 
@@ -192,7 +228,7 @@ inline cudaStream_t toStream(uintptr_t stream, int device, const std::string& ca
 {
     const auto s = reinterpret_cast<cudaStream_t>(stream);
 #if CUDART_VERSION >= 12080
-    if (stream > 2 && device >= 0) {
+    if (stream > kPerThreadStream && device >= 0) {
         int streamDevice = -1;
         checkCuda(cudaStreamGetDevice(s, &streamDevice), caller);
         if (streamDevice != device) {

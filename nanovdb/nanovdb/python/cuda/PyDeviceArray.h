@@ -138,7 +138,8 @@ nanobind::dict cudaArrayInterface(const void* data, const std::vector<size_t>& s
 ///        @a kwargs wait for the data: None means the legacy default stream,
 ///        and -1 that the consumer orders its own work.
 /// @throw nanobind::buffer_error naming @a caller if @a kwargs ask for a copy,
-///        for another device, or for stream 0, which DLPack leaves ambiguous
+///        for another device, or for a stream that is not an int, is 0 (which
+///        DLPack leaves ambiguous) or below -1, or is on another device
 nanobind::object dlpackCapsule(nanobind::handle owner, void* data, const std::vector<size_t>& shape,
                                nanobind::dlpack::dtype dtype, int device, const nanobind::kwargs& kwargs,
                                const OrderBefore& order, const char* caller);

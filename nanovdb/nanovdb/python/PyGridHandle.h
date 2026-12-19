@@ -13,6 +13,8 @@
 #include "PyDeviceGrid.h"
 #include "PyTyped.h"
 
+#include <cstdint> // for uint32_t
+#include <optional> // for std::optional
 #include <string>
 #include <type_traits> // for std::conditional_t
 #include <utility>

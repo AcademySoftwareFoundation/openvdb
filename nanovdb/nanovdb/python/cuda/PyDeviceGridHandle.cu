@@ -281,7 +281,8 @@ void defineDeviceGridHandle(nb::module_& m)
             "the grids on other streams. The array shares the handle's device "
             "memory, so it stays valid after the handle is reset or replaced. "
             "Raises RuntimeError if the handle has no device copy, and "
-            "BufferError for copy=True, another dl_device or stream 0.")
+            "BufferError for copy=True, another dl_device, or a stream that is not an "
+            "int, is 0 or below -1, or is on another device.")
         .def(
             "__dlpack_device__",
             [](const HandleT& handle) {
@@ -296,7 +297,7 @@ void defineDeviceGridHandle(nb::module_& m)
         .def("deviceUpload", &HandleT::upload, "stream"_a = nb::none(),
              "Queue a copy of the host-side grids to the device on stream "
              "(default: nanovdb.cuda.currentStream()) and return without "
-             "waiting for it. The first upload allocates the device side on "
+             "waiting for it. An int stream must be a live cudaStream_t of the handle's device. The first upload allocates the device side on "
              "the current device; later transfers reuse it, so grids already "
              "returned stay valid. Tools on the same stream run after the "
              "copy, and the exports order their consumers' streams after it. "
@@ -310,7 +311,7 @@ void defineDeviceGridHandle(nb::module_& m)
              "Queue a copy of the device-side grids back to the host side on "
              "stream (default: nanovdb.cuda.currentStream()) and return "
              "without waiting for it; the first download waits, since it "
-             "allocates the host side. Tools on the same stream queued "
+             "allocates the host side. An int stream must be a live cudaStream_t of the handle's device. Tools on the same stream queued "
              "earlier finish before the copy. grid(n), copy() and write() "
              "wait for it; until then, do not read host-side grids obtained "
              "earlier. Raises RuntimeError if there is no device copy.");

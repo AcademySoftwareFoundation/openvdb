@@ -19,21 +19,31 @@ class DeviceStorage;
 ///        are read once, when the grid reaches the device.
 struct GridCounts
 {
+    nanovdb::GridType type = nanovdb::GridType::Unknown; // says what data1 counts
     uint64_t data1 = 0; // GridData::mData1: valueCount of an index grid, pointCount of a point grid
     uint64_t activeVoxelCount = 0;
     uint32_t nodeCount[3] = {}; // leaf, lower, upper
     uint32_t activeTileCount[3] = {}; // lower, upper, root
 
     /// @brief Values indexed by an index grid, including the background.
-    uint64_t valueCount() const { return data1; }
+    uint64_t valueCount() const
+    {
+        NANOVDB_ASSERT(nanovdb::isIndex(type));
+        return data1;
+    }
     /// @brief Points of a point grid.
-    uint64_t pointCount() const { return data1; }
+    uint64_t pointCount() const
+    {
+        NANOVDB_ASSERT(type == nanovdb::GridType::PointIndex);
+        return data1;
+    }
 
     /// @brief The counts of the grid whose headers start at @a grid, in host memory.
     static GridCounts of(const nanovdb::GridData* grid)
     {
         const auto* tree = static_cast<const nanovdb::TreeData*>(grid->treePtr());
         GridCounts  counts;
+        counts.type = grid->mGridType;
         counts.data1 = grid->mData1;
         counts.activeVoxelCount = tree->mVoxelCount;
         for (int i = 0; i < 3; ++i) {

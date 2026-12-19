@@ -8,7 +8,7 @@
 
 #include <nanobind/ndarray.h>
 
-#include <cstdint> // for UINT32_MAX, uint64_t, uintptr_t
+#include <cstdint> // for UINT32_MAX, uint64_t
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/math/SampleFromVoxels.h>

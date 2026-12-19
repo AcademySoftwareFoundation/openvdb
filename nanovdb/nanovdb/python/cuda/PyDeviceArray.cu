@@ -8,7 +8,8 @@
 
 #include <nanobind/stl/string.h>
 
-#include <cstdint> // for uintptr_t
+#include <cstdint> // for int64_t, uintptr_t
+#include <stdexcept> // for std::invalid_argument
 #include <string>
 
 namespace nb = nanobind;
@@ -44,7 +45,7 @@ nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, 
     cai["data"] = nb::make_tuple(reinterpret_cast<uintptr_t>(data), readOnly);
     cai["version"] = 3;
     cai["strides"] = nb::none();
-    cai["stream"] = isLegacyStream(stream) ? uintptr_t(1) : reinterpret_cast<uintptr_t>(stream);
+    cai["stream"] = isLegacyStream(stream) ? kLegacyStream : reinterpret_cast<uintptr_t>(stream);
     return cai;
 }
 
@@ -60,15 +61,25 @@ nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>
                                     " and cannot be exported to another device").c_str());
         }
     }
-    int64_t consumer = 1; // None: the legacy default stream
-    if (kwargs.contains("stream") && !kwargs["stream"].is_none()) consumer = nb::cast<int64_t>(kwargs["stream"]);
+    int64_t consumer = int64_t(kLegacyStream); // None
+    if (kwargs.contains("stream") && !kwargs["stream"].is_none()) {
+        nb::handle stream = kwargs["stream"];
+        if (!PyLong_Check(stream.ptr()) || PyBool_Check(stream.ptr()) || !nb::try_cast<int64_t>(stream, consumer)) {
+            throw nb::buffer_error((std::string(caller) + ": stream must be an int, the consumer's cudaStream_t, or None")
+                                       .c_str());
+        }
+    }
     if (consumer == 0 || consumer < -1) {
         throw nb::buffer_error((std::string(caller) + ": stream " + std::to_string(consumer) +
                                 " is not a DLPack stream; pass 1 for the legacy default stream").c_str());
     }
     if (consumer != -1) {
         DeviceGuard guard(device, caller);
-        order(toStream(uintptr_t(consumer), device, caller));
+        try {
+            order(toStream(uintptr_t(consumer), device, caller));
+        } catch (const std::invalid_argument& e) {
+            throw nb::buffer_error(e.what()); // a stream on another device
+        }
     }
     // A framework-less ndarray casts to an unversioned "dltensor" capsule, a
     // valid answer to any DLPack request.
@@ -113,7 +124,8 @@ void defineDeviceArray(nb::module_& m)
             },
             "DLPack export, e.g. for torch.from_dlpack(array). The consumer's stream "
             "waits on the device for the work that writes the array. Raises "
-            "BufferError for copy=True, another dl_device or stream 0.")
+            "BufferError for copy=True, another dl_device, or a stream that is not an "
+            "int, is 0 or below -1, or is on another device.")
         .def("__dlpack_device__", [](const DeviceArray& a) { return nb::make_tuple(kDLCUDA, a.device()); },
              "DLPack device (kDLCUDA, device id).")
         .def("__repr__", [](nb::handle self) {

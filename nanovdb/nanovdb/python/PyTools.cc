@@ -58,9 +58,12 @@ void defineToolsModule(nb::module_& m)
                        "carry the stream through DLPack and the CUDA array interface. Functions "
                        "that return a new DeviceGridHandle or a value read on the host wait for "
                        "the work to finish, because the host needs the result's size or value. "
-                       "The VoxelBlockManager tools also wait once per grid, to check it for "
-                       "empty leaves. The create* primitives build their grids on the host and "
-                       "run no GPU work.";
+                       "A few in-place tools read the grid on the host partway through, so "
+                       "they wait as well: signedFloodFill and setGridClass, and updateChecksum "
+                       "and updateGridStats for the work queued before them. The "
+                       "VoxelBlockManager tools wait once per grid, to check it for empty "
+                       "leaves. Each docstring says whether it waits. The create* primitives "
+                       "build their grids on the host and run no GPU work.";
 
     defineDeviceValidateGrids(m);
 

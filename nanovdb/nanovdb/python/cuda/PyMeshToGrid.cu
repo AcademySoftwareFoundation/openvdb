@@ -17,6 +17,7 @@
 #include <climits> // for INT_MAX, INT_MIN
 #include <cmath> // for std::isfinite
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -85,13 +86,13 @@ void defineMeshToGrid(nb::module_& m)
                 throw nb::value_error("meshToGrid: more than 2^32 - 1 points or triangles");
             const int device = points.device_id();
 
-            nanovdb::GridHandle<DeviceBufferT> grid;
-            DeviceBufferT                      udf;
-            cudaStream_t                       s = nullptr;
+            // Built with the points' device current, as their events require.
+            std::optional<DeviceGridHandle> handle;
+            std::optional<DeviceArray>      distances;
             {
                 DeviceGuard            guard(device, "meshToGrid");
                 nb::gil_scoped_release release;
-                s = toStream(stream, device, "meshToGrid");
+                const cudaStream_t     s = toStream(stream, device, "meshToGrid");
                 const uint32_t         pointCount = uint32_t(points.shape(0));
                 requireIndicesInRange(triangles.data(), 3 * triangles.shape(0), pointCount, s);
                 nanovdb::Map map;
@@ -104,11 +105,11 @@ void defineMeshToGrid(nb::module_& m)
                 converter.setChecksum(nanovdb::CheckMode::Default);
                 auto result = converter.getHandleAndUDF(DeviceBufferT(), DeviceBufferT());
                 finish(s, "meshToGrid");
-                grid = std::move(result.first);
-                udf = std::move(result.second);
+                const size_t count = result.second.size() / sizeof(float);
+                handle.emplace(std::move(result.first), s, "meshToGrid");
+                distances.emplace(DeviceArray::owning<float>(std::move(result.second), {count}, device, s, "meshToGrid"));
             }
-            const size_t count = udf.size() / sizeof(float);
-            return nb::make_tuple(DeviceGridHandle(std::move(grid), s, "meshToGrid"), DeviceArray::owning<float>(std::move(udf), {count}, device, s, "meshToGrid"));
+            return nb::make_tuple(std::move(*handle), std::move(*distances));
         },
         "points"_a, "triangles"_a, "voxelSize"_a = 1.0, "halfWidth"_a = 3.0, "gridName"_a = "", "stream"_a = nb::none(),
         "Rasterize a triangle mesh into a narrow band of unsigned distances on the "

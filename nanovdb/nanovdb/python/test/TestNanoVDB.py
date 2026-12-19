@@ -1979,8 +1979,8 @@ class TestDeviceGridHandle(unittest.TestCase):
             self.assertRaises(RuntimeError, nanovdb.io.deviceWriteGrid, fileName, handle)
             self.assertRaises(RuntimeError, nanovdb.io.deviceWriteGrids, fileName, [handle])
             self.assertFalse(os.path.exists(fileName))
-            handle.deviceDownload()
-            handle.deviceDownload()
+            handle.deviceDownload()  # allocates the host side, so it waits
+            handle.deviceDownload()  # queued; grid() waits for it
             self.assertIsNotNone(handle.grid())
             nanovdb.io.deviceWriteGrids(fileName, [handle])
             self.assertTrue(os.path.exists(fileName))

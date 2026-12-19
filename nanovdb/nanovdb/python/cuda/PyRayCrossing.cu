@@ -85,7 +85,7 @@ CrossingsT crossings(const DeviceGrid<BuildT>& grid, const RaysT& origins, const
     if (n > 0) {
         constexpr unsigned threads = 128;
         const uint64_t     blocks = (n + threads - 1) / threads;
-        if (blocks > 0x7fffffffu) throw nb::value_error((std::string(caller) + ": too many rays for one launch").c_str());
+        if (blocks > uint64_t(INT32_MAX)) throw nb::value_error((std::string(caller) + ": too many rays for one launch").c_str());
         crossingKernel<BuildT, Iso><<<unsigned(blocks), threads, 0, s>>>(
             grid.grid(), n, origins.data(), directions.data(), iso, reinterpret_cast<bool*>(hit.data()),
             reinterpret_cast<int32_t*>(ijk.data()), reinterpret_cast<BuildT*>(val.data()), reinterpret_cast<float*>(tim.data()));
