@@ -38,6 +38,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     cuda/PyDeviceVoxelBlockManager.cu
     cuda/PyInjectData.cu
     cuda/PyMeshToGrid.cu
+    cuda/PyNumba.cu
     cuda/PyPointsToGrid.cu
     cuda/PyRayCrossing.cu
     cuda/PySampleFromVoxels.cu
@@ -56,12 +57,43 @@ if(NANOVDB_USE_CUDA)
   target_compile_options(nanovdb_python PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-isystem ${NB_DIR}/include>")
 endif()
+if(NANOVDB_USE_CUDA)
+  # The device functions behind nanovdb.numba, as relocatable PTX beside the
+  # module for Numba kernels to link. PTX for the lowest architecture the build
+  # targets runs on every newer GPU, as the driver compiles it on first use.
+  set(NANOVDB_NUMBA_PTX_ARCH "")
+  foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    string(REGEX MATCH "^[0-9]+" _arch_number "${_arch}")
+    if(_arch_number AND (NOT NANOVDB_NUMBA_PTX_ARCH OR _arch_number LESS NANOVDB_NUMBA_PTX_ARCH))
+      set(NANOVDB_NUMBA_PTX_ARCH ${_arch_number})
+    endif()
+  endforeach()
+  if(NOT NANOVDB_NUMBA_PTX_ARCH)
+    set(NANOVDB_NUMBA_PTX_ARCH 75) # "native", "all" and the like name no number
+  endif()
+  add_library(nanovdb_numba_ptx OBJECT numba/NumbaDeviceFunctions.cu)
+  target_link_libraries(nanovdb_numba_ptx PRIVATE nanovdb)
+  set_target_properties(nanovdb_numba_ptx PROPERTIES
+    CUDA_PTX_COMPILATION ON
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_ARCHITECTURES ${NANOVDB_NUMBA_PTX_ARCH}-virtual)
+  add_dependencies(nanovdb_python nanovdb_numba_ptx)
+  add_custom_command(TARGET nanovdb_python POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_OBJECTS:nanovdb_numba_ptx> $<TARGET_FILE_DIR:nanovdb_python>/nanovdb_numba.ptx
+    COMMAND_EXPAND_LISTS
+    VERBATIM)
+endif()
 target_link_libraries(nanovdb_python PRIVATE nanovdb ${CUDA_LIBRARIES} ${NANOVDB_ZLIB} ${NANOVDB_OPENVDB} ${NANOVDB_TBB})
 target_compile_definitions(nanovdb_python PRIVATE ${NANOVDB_USE_CUDA_FLAG} ${NANOVDB_USE_ZLIB_FLAG} ${NANOVDB_USE_OPENVDB_FLAG} ${NANOVDB_USE_TBB_FLAG})
 set_target_properties(nanovdb_python PROPERTIES OUTPUT_NAME "nanovdb")
 if(SKBUILD)
   set_target_properties(nanovdb_python PROPERTIES INSTALL_RPATH "$ORIGIN/../../openvdb/lib")
   install(TARGETS nanovdb_python DESTINATION ${NANOVDB_INSTALL_LIBDIR})
+  if(NANOVDB_USE_CUDA)
+    install(FILES $<TARGET_OBJECTS:nanovdb_numba_ptx> DESTINATION ${NANOVDB_INSTALL_LIBDIR}
+      RENAME nanovdb_numba.ptx)
+  endif()
   install(FILES __init__.py DESTINATION nanovdb)
   # Ship the nanovdb C/C++ headers inside the Python wheel so downstream
   # extension authors can compile against the same NanoVDB the wheel was
@@ -78,6 +110,10 @@ if(SKBUILD)
             PATTERN "docs" EXCLUDE)
 else()
   install(TARGETS nanovdb_python DESTINATION ${VDB_PYTHON_INSTALL_DIRECTORY})
+  if(NANOVDB_USE_CUDA)
+    install(FILES $<TARGET_OBJECTS:nanovdb_numba_ptx> DESTINATION ${VDB_PYTHON_INSTALL_DIRECTORY}
+      RENAME nanovdb_numba.ptx)
+  endif()
 endif()
 
 # .pyi type stubs for IDE / type-checker support. Driven by the CMake helper

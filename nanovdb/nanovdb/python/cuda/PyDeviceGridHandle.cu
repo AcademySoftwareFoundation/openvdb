@@ -186,7 +186,8 @@ void defineDeviceGrids(nb::module_& m)
         "handle's device memory, so it stays valid after the handle is reset or "
         "replaced.")
         .def("data", [](const DeviceGridBase& g) { return reinterpret_cast<uintptr_t>(g.data); },
-             "Device address of the grid, as an int, e.g. to pass to a CuPy or Numba kernel.")
+             "Device address of the grid, as an int, e.g. for a CuPy raw kernel or the nanovdb.numba "
+             "device functions.")
         .def("device", [](const DeviceGridBase& g) { return g.device; },
              "CUDA device that holds the grid.")
         .def("gridType", [](const DeviceGridBase& g) { return g.type; },

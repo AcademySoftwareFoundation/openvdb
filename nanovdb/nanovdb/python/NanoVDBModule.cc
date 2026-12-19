@@ -11,6 +11,7 @@
 #ifdef NANOVDB_USE_CUDA
 #include <cuda_runtime_api.h> // for cudaGetDeviceCount
 
+#include "cuda/PyNumba.h"
 #include "cuda/PyStream.h"
 #endif
 
@@ -1302,6 +1303,9 @@ NB_MODULE(nanovdb, m)
 
     nb::module_ cudaModule = m.def_submodule("cuda");
     defineCudaModule(cudaModule);
+
+    nb::module_ numbaModule = m.def_submodule("numba");
+    defineNumbaModule(m, numbaModule);
 #endif
 
     nb::module_ toolsModule = m.def_submodule("tools");

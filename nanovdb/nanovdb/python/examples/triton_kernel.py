@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Consume a NanoVDB device buffer from a Triton kernel.
 
-Like Numba (``numba_cuda.py``), Triton does not parse the C++ NanoVDB
-header and has no notion of the ``NanoGrid`` ABI. Triton kernels operate
+Triton does not parse the C++ NanoVDB header and has no notion of the
+``NanoGrid`` ABI. Triton kernels operate
 on flat tensors addressed by pointer + offset, so the natural NanoVDB
 interop is over the zero-copy *device buffers* NanoVDB exposes, not the
 structured grid.

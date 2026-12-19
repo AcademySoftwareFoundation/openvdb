@@ -1,11 +1,12 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
-"""Process a NanoVDB device grid's leaves in a Numba CUDA kernel.
+"""Read a NanoVDB device grid from Numba CUDA kernels.
 
 Numba cannot include the C++ NanoVDB headers, so a Numba kernel reaches a
-grid's voxels through the device arrays a device grid exposes. Each
-NanoVDB leaf is a dense 8x8x8 block, and the leaf arrays give one row per
-leaf:
+grid in one of two ways.
+
+Leaf arrays, for work over every voxel. Each NanoVDB leaf is a dense
+8x8x8 block, and a device grid gives one row per leaf:
 
 * ``leafValues()``: the (N, 512) voxel values, writable in place.
 * ``leafActiveMasks()``: the (N, 8) uint64 words of each leaf's active
@@ -16,9 +17,21 @@ The views are zero-copy and strided (the rows sit inside the grid's leaf
 nodes), and ``numba.cuda.as_cuda_array`` adopts them as they are. Voxel
 ``v`` of a leaf sits at ``origin + (v >> 6, (v >> 3) & 7, v & 7)``.
 
-The example runs one CUDA block per leaf and one thread per voxel to find
-each leaf's active-voxel count and smallest active value, and checks both
-against the host copy of the grid.
+``nanovdb.numba``, for lookups at arbitrary positions. It declares device
+functions that NanoVDB builds from its C++ headers into a PTX file; a
+kernel links that file and passes the grid as ``DeviceGrid.data()``::
+
+    @cuda.jit(link=nanovdb.numba.link)
+    def kernel(grid, ...):
+        phi = nanovdb.numba.Float.sample(grid, i, j, k)
+
+The example uses each route on a level-set sphere:
+
+1. One CUDA block per leaf finds each leaf's active-voxel count and
+   smallest active value, checked against the host copy of the grid.
+2. Particles near the surface move onto it by Newton steps in index space,
+   using ``worldToIndexF``, ``Float.sample``, ``Float.gradient`` and
+   ``indexToWorldF``, checked with the host grid's trilinear sampler.
 
 Requires Numba (with CUDA support) and a CUDA-capable GPU; it skips with a
 message when either is missing.
@@ -60,7 +73,30 @@ def make_kernels(cuda, float32, uint64):
         if v == 0:
             minima[n] = smallest[0]
 
-    return leaf_stats
+    nvdb = nanovdb.numba
+
+    @cuda.jit(link=nvdb.link)
+    def project(grid, points, iterations):
+        n = cuda.grid(1)
+        if n < points.shape[0]:
+            i, j, k = nvdb.worldToIndexF(grid, points[n, 0], points[n, 1],
+                                         points[n, 2])
+            for _ in range(iterations):
+                # Newton step on the distance: index space keeps the units
+                # consistent, with the gradient in world units per voxel.
+                phi = nvdb.Float.sample(grid, i, j, k)
+                gi, gj, gk = nvdb.Float.gradient(grid, i, j, k)
+                g2 = gi * gi + gj * gj + gk * gk
+                if g2 > 0.0:
+                    i -= phi * gi / g2
+                    j -= phi * gj / g2
+                    k -= phi * gk / g2
+            x, y, z = nvdb.indexToWorldF(grid, i, j, k)
+            points[n, 0] = x
+            points[n, 1] = y
+            points[n, 2] = z
+
+    return leaf_stats, project
 
 
 def main():
@@ -77,13 +113,18 @@ def main():
     if not cuda.is_available():
         print("Numba reports no CUDA device available. Skipping.")
         return
-    leaf_stats = make_kernels(cuda, float32, uint64)
+    from numba import config
+    config.CUDA_LOW_OCCUPANCY_WARNINGS = False  # the demo grids are small
+    leaf_stats, project = make_kernels(cuda, float32, uint64)
 
+    radius = 10.0
     handle = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Float,
-                                                     radius=20.0)
+                                                     radius=radius,
+                                                     voxelSize=0.5)
     handle.deviceUpload()
     grid = handle.deviceGrid(0)
 
+    # 1. Per-leaf statistics from the leaf arrays.
     values = cuda.as_cuda_array(grid.leafValues())
     masks = cuda.as_cuda_array(grid.leafActiveMasks())
     origins = cuda.as_cuda_array(grid.leafOrigins())
@@ -104,7 +145,6 @@ def main():
           f"{minima[deepest]:.3f}")
     assert counts.sum() == grid.activeVoxelCount()
 
-    # Check against the host copy of the same leaves.
     handle.deviceDownload()
     host = handle.grid(0)
     bits = np.unpackbits(host.leafActiveMasks().view(np.uint8), axis=1,
@@ -113,6 +153,26 @@ def main():
     assert np.array_equal(counts, bits.sum(axis=1))
     assert np.array_equal(minima, host_minima)
     print("  Per-leaf counts and minima match the host grid")
+
+    # 2. Particles projected onto the surface with nanovdb.numba. They start
+    # within the narrow band (3 voxels = 1.5 world units), where the
+    # distances are stored.
+    rng = np.random.default_rng(0)
+    directions = rng.normal(size=(4096, 3))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    start = directions * rng.uniform(radius - 1.0, radius + 1.0, (4096, 1))
+    points = cuda.to_device(start.astype(np.float32))
+    project.forall(len(start))(grid.data(), points, 3)
+    projected = points.copy_to_host()
+
+    sampler = nanovdb.math.createTrilinearSampler(host)
+    distances = np.array([sampler(host.worldToIndexF(nanovdb.math.Vec3f(*p)))
+                          for p in projected.tolist()])
+    off_sphere = np.abs(np.linalg.norm(projected, axis=1) - radius)
+    print(f"Particles: {len(start)} moved onto the surface; max |distance| "
+          f"{np.abs(distances).max():.1e} by the host sampler, "
+          f"{off_sphere.max():.1e} from the exact sphere")
+    assert np.abs(distances).max() < 1e-3
 
 
 if __name__ == "__main__":

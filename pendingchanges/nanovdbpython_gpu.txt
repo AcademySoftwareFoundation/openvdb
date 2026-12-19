@@ -46,6 +46,14 @@ NanoVDB:
     zero-copy strided views, leafOrigins() computes each leaf's origin, and
     index grids add leafFirstOffsets(). Host grids gain leafOrigins() and
     leafFirstOffsets() to match.
+  - nanovdb.numba gives Numba CUDA kernels NanoVDB's tree access: device
+    functions built from the C++ headers into nanovdb_numba.ptx, which a kernel
+    links with @numba.cuda.jit(link=nanovdb.numba.link). Each build type has a
+    namespace named as its device grid class, e.g. nanovdb.numba.Float, with
+    getValue and isActive; the sampleable types add sample and the
+    floating-point ones gradient, and worldToIndex, indexToWorld and their F
+    variants apply any grid's transform. Numba is imported on first use. The
+    numba_cuda.py example now uses the leaf arrays and these functions.
   - nanovdb.DeviceArray is the device array that tools return, e.g. meshToGrid's
     distances and the device VoxelBlockManager's read-only firstLeafID() and
     jumpMap(), with the same exports. A view of a grid's leaves is strided.

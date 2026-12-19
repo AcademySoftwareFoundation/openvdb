@@ -7,12 +7,13 @@
 These exercise how GPU array libraries meet the device bindings: the CUDA
 array interface (version 3) and DLPack exports of DeviceGridHandle and
 DeviceArray, the raw device pointers from deviceData() and
-DeviceGridBase.data(), CUDA stream arguments and nanovdb.cuda.stream, and the value types the
-nanovdb.tools.cuda functions accept. TestNanoVDB.py covers the device API
-itself through PyTorch; these tests use CuPy.
+DeviceGridBase.data(), CUDA stream arguments and nanovdb.cuda.stream, the value types the
+nanovdb.tools.cuda functions accept, and the nanovdb.numba device functions in
+Numba kernels. TestNanoVDB.py covers the device API itself through PyTorch;
+these tests use CuPy and Numba.
 
 The module skips when the extension was built without CUDA or no
-CUDA-capable GPU is present, and each test skips without CuPy.
+CUDA-capable GPU is present, and each test skips without the library it uses.
 
 Run directly with: python TestGpuInterop.py -v
 """
@@ -40,6 +41,17 @@ def _require_cupy(test):
     except ImportError:
         test.skipTest("CuPy not installed")
     return cp
+
+
+def _require_numba(test):
+    """Skip ``test`` unless Numba can launch CUDA kernels; return numba.cuda."""
+    try:
+        from numba import cuda
+    except ImportError:
+        test.skipTest("Numba not installed")
+    if not cuda.is_available():
+        test.skipTest("Numba reports no CUDA device")
+    return cuda
 
 
 def _on_device(host_handle, wait=True):
@@ -819,6 +831,185 @@ class TestMergeGrids(unittest.TestCase):
         merged = nanovdb.tools.cuda.mergeGrids([handle.deviceGrid(0)])
         self.assertNotEqual(merged.deviceData(), handle.deviceData())
         self.assertEqual(self._stats(merged), self._stats(handle))
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestNumbaDeviceFunctions(unittest.TestCase):
+    """nanovdb.numba's device functions in Numba kernels, against the host grid."""
+
+    def setUp(self):
+        self.cuda = _require_numba(self)
+
+    def _run(self, function, grid, points, width=None):
+        """function(grid, *points[n]) for each row of points, as float64: an
+        (N,) array, or (N, width) for functions that return a tuple."""
+        import numpy as np
+        cuda = self.cuda
+        if width is None:
+            @cuda.jit(link=nanovdb.numba.link)
+            def kernel(g, p, out):
+                n = cuda.grid(1)
+                if n < p.shape[0]:
+                    out[n] = function(g, p[n, 0], p[n, 1], p[n, 2])
+            out = cuda.device_array(len(points), np.float64)
+        else:
+            @cuda.jit(link=nanovdb.numba.link)
+            def kernel(g, p, out):
+                n = cuda.grid(1)
+                if n < p.shape[0]:
+                    r = function(g, p[n, 0], p[n, 1], p[n, 2])
+                    for c in range(width):
+                        out[n, c] = r[c]
+            out = cuda.device_array((len(points), width), np.float64)
+        kernel.forall(len(points))(grid.data(), cuda.to_device(points), out)
+        return out.copy_to_host()
+
+    def test_import_is_lazy(self):
+        import subprocess
+        import sys
+        code = ("import os, sys\n"
+                "for p in os.environ.get('PATH', '').split(os.pathsep):\n"
+                "    if hasattr(os, 'add_dll_directory') and os.path.isdir(p):\n"
+                "        os.add_dll_directory(p)\n"
+                "import nanovdb\n"
+                "nanovdb.numba.Float, nanovdb.numba.link\n"
+                "print('numba' in sys.modules)\n")
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "False")
+
+    def test_link_and_names(self):
+        import os
+        files = nanovdb.numba.link
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].endswith("nanovdb_numba.ptx") and os.path.isfile(files[0]))
+        with self.assertRaises(AttributeError):
+            nanovdb.numba.Float.nope
+        with self.assertRaises(AttributeError):
+            nanovdb.numba.nope
+
+    def test_every_function_links(self):
+        # Each namespace's docstring lists its functions; one kernel per
+        # namespace calls them all, so a declaration that matches no PTX
+        # function fails to link.
+        import re
+        import types
+        listing = re.compile(r"^\s+(\w+)\(grid, ([^)]*)\) -> (.+)$", re.M)
+        namespaces = [nanovdb.numba] + [v for v in vars(nanovdb.numba).values() if isinstance(v, types.ModuleType)]
+        total = 0
+        for ns in namespaces:
+            functions = listing.findall(ns.__doc__)
+            self.assertTrue(functions, ns.__name__)
+            lines = ["def kernel(grid, out):"]
+            for n, (name, args, result) in enumerate(functions):
+                zero = "0" if args == "i, j, k" else "0.0"
+                lines.append(f"    r{n} = ns.{name}(grid, {zero}, {zero}, {zero})")
+                lines.append(f"    out[{n}] = r{n}[0]" if result.startswith("UniTuple") else f"    out[{n}] = r{n}")
+            scope = {"ns": ns}
+            exec("\n".join(lines), scope)
+            self.cuda.jit("void(uint64, float64[:])", link=nanovdb.numba.link)(scope["kernel"])
+            total += len(functions)
+        # getValue and isActive for each build type, sample for the sampleable
+        # types, gradient for the floating-point ones, and four transforms.
+        sampleable = ("Float", "Double", "Int32", "Vec3f")
+        self.assertEqual(total, 2 * (len(namespaces) - 1) + len(sampleable) + 2 + 4)
+
+    def test_float_grid(self):
+        import numpy as np
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        host = handle.grid(0)
+        accessor = host.getAccessor()
+        rng = np.random.default_rng(0)
+        ijk = rng.integers(-25, 25, (2000, 3)).astype(np.int32)
+        F = nanovdb.numba.Float
+        self.assertTrue(np.array_equal(self._run(F.getValue, grid, ijk),
+                                       [accessor.getValue(tuple(c)) for c in ijk.tolist()]))
+        active = self._run(F.isActive, grid, ijk)
+        self.assertTrue(np.array_equal(active, [accessor.isActive(tuple(c)) for c in ijk.tolist()]))
+        self.assertTrue(0 < active.sum() < len(ijk))
+
+        xyz = rng.uniform(-25.0, 25.0, (500, 3)).astype(np.float32)
+        sampler = nanovdb.math.createTrilinearSampler(host)
+        points = [nanovdb.math.Vec3f(*p) for p in xyz.tolist()]
+        np.testing.assert_allclose(self._run(F.sample, grid, xyz), [sampler(p) for p in points], atol=1e-5)
+        np.testing.assert_allclose(self._run(F.gradient, grid, xyz, width=3),
+                                   [list(sampler.gradient(p)) for p in points], atol=1e-5)
+
+    def test_double_grid(self):
+        import numpy as np
+        handle = _on_device(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Double, radius=20.0))
+        grid = handle.deviceGrid(0)
+        host = handle.grid(0)
+        xyz = np.random.default_rng(1).uniform(-25.0, 25.0, (500, 3))
+        sampler = nanovdb.math.createTrilinearSampler(host)
+        points = [nanovdb.math.Vec3d(*p) for p in xyz.tolist()]
+        D = nanovdb.numba.Double
+        np.testing.assert_allclose(self._run(D.sample, grid, xyz), [sampler(p) for p in points], atol=1e-12)
+        np.testing.assert_allclose(self._run(D.gradient, grid, xyz, width=3),
+                                   [list(sampler.gradient(p)) for p in points], atol=1e-12)
+
+    def test_typed_values(self):
+        import numpy as np
+        block = [(i, j, k) for i in range(4) for j in range(4) for k in range(4)]
+        probes = np.array(block + [(9, 9, 9), (-1, 0, 0)], dtype=np.int32)
+        Vec3f, Vec4d = nanovdb.math.Vec3f, nanovdb.math.Vec4d
+        cases = [
+            (nanovdb.tools.build.Int32Grid, nanovdb.numba.Int32, -1, lambda i, j, k: 100 * i + 10 * j + k, None),
+            (nanovdb.tools.build.UInt8Grid, nanovdb.numba.UInt8, 0, lambda i, j, k: 200 + i + j + k, None),
+            (nanovdb.tools.build.Vec3fGrid, nanovdb.numba.Vec3f, Vec3f(0.0), lambda i, j, k: Vec3f(i, j + 0.5, -k), 3),
+            (nanovdb.tools.build.Vec4dGrid, nanovdb.numba.Vec4d, Vec4d(0.0, 0.0, 0.0, 0.0),
+             lambda i, j, k: Vec4d(i, j, k, 0.25), 4),
+        ]
+        for cls, ns, background, value, width in cases:
+            with self.subTest(ns.__name__):
+                build = cls(background, "", nanovdb.GridClass.Unknown)
+                for ijk in block:
+                    build.setValue(nanovdb.math.Coord(*ijk), value(*ijk))
+                handle = _on_device(nanovdb.tools.createNanoGrid(build))
+                accessor = handle.grid(0).getAccessor()
+                want = [accessor.getValue(tuple(c)) for c in probes.tolist()]
+                if width is not None:
+                    want = [list(v) for v in want]
+                got = self._run(ns.getValue, handle.deviceGrid(0), probes, width)
+                self.assertTrue(np.array_equal(got, want))
+                active = self._run(ns.isActive, handle.deviceGrid(0), probes)
+                self.assertTrue(np.array_equal(active, [1.0] * len(block) + [0.0, 0.0]))
+
+    def test_half_grid(self):
+        import numpy as np
+        handle = _on_device(nanovdb.tools.createNanoGridHalf(nanovdb.tools.createLevelSetSphere(radius=20.0).grid()))
+        accessor = handle.grid(0).getAccessor()
+        ijk = np.random.default_rng(2).integers(-25, 25, (2000, 3)).astype(np.int32)
+        got = self._run(nanovdb.numba.Half.getValue, handle.deviceGrid(0), ijk)
+        self.assertTrue(np.array_equal(got, [accessor.getValue(tuple(c)) for c in ijk.tolist()]))
+
+    def test_index_grid(self):
+        import numpy as np
+        handle = _on_device(nanovdb.tools.createNanoGridOnIndex(nanovdb.tools.createLevelSetSphere(radius=20.0).grid()))
+        accessor = handle.grid(0).getAccessor()
+        ijk = np.random.default_rng(3).integers(-25, 25, (2000, 3)).astype(np.int32)
+        got = self._run(nanovdb.numba.OnIndex.getValue, handle.deviceGrid(0), ijk)
+        want = [accessor.getValue(tuple(c)) for c in ijk.tolist()]
+        self.assertTrue(np.array_equal(got, want))
+        self.assertTrue(0 in want and max(want) > 0)
+
+    def test_transforms(self):
+        import numpy as np
+        handle = _on_device(nanovdb.tools.createLevelSetSphere(radius=10.0, voxelSize=0.5, origin=(1.0, -2.0, 3.0)))
+        grid = handle.deviceGrid(0)
+        host = handle.grid(0)
+        xyz = np.random.default_rng(4).uniform(-10.0, 10.0, (200, 3))
+        cases = [
+            (nanovdb.numba.worldToIndex, host.worldToIndex, np.float64, nanovdb.math.Vec3d),
+            (nanovdb.numba.indexToWorld, host.indexToWorld, np.float64, nanovdb.math.Vec3d),
+            (nanovdb.numba.worldToIndexF, host.worldToIndexF, np.float32, nanovdb.math.Vec3f),
+            (nanovdb.numba.indexToWorldF, host.indexToWorldF, np.float32, nanovdb.math.Vec3f),
+        ]
+        for function, reference, dtype, vec in cases:
+            points = xyz.astype(dtype)
+            want = [list(reference(vec(*p))) for p in points.tolist()]
+            np.testing.assert_allclose(self._run(function, grid, points, width=3), want, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":
