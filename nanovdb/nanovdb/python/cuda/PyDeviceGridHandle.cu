@@ -4,17 +4,23 @@
 
 #include "PyDeviceGridHandle.h"
 #include "PyDeviceArray.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 #include "../PyGridHandle.h"
+#include "../PyTree.h" // for hasLeafValueArray
 #include "../PyTyped.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
-#include <cstdint> // for uintptr_t, uint8_t
-#include <memory> // for std::shared_ptr
+#include <algorithm> // for std::max
+#include <cstddef> // for std::byte, size_t
+#include <cstdint> // for uintptr_t, uint8_t, int32_t, int64_t, uint64_t
+#include <memory> // for std::shared_ptr, std::make_shared
 #include <stdexcept> // for std::invalid_argument, std::runtime_error
+#include <string>
 #include <type_traits> // for std::is_same_v
+#include <vector>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -24,11 +30,133 @@ namespace pynanovdb {
 
 namespace {
 
-// The typed class of one BuildT, adding the count C++ Grid gates to it.
+// The leaves of a breadth-first grid, or null if it has none.
+// @throw nb::value_error naming @a caller if the grid is not breadth-first
+template<typename BuildT>
+const nanovdb::NanoLeaf<BuildT>* firstLeaf(const DeviceGrid<BuildT>& grid, const char* caller)
+{
+    if (!grid.counts.breadthFirst) {
+        throw nb::value_error((std::string(caller) + " requires a breadth-first grid layout; rebuild via "
+                                                     "nanovdb.tools.createNanoGrid(...).").c_str());
+    }
+    if (grid.counts.nodeCount[0] == 0) return nullptr;
+    return nanovdb::util::PtrAdd<const nanovdb::NanoLeaf<BuildT>>(grid.data, grid.counts.firstLeaf);
+}
+
+// A view of the T elements that @a member addresses in every leaf, one row per
+// leaf with @a columns elements, or a 1-D array if @a columns is 0. @a member
+// only computes an address from the device pointer it gets. The view's exports
+// wait for the work queued on @a stream before the call.
+template<typename BuildT, typename T, typename MemberT>
+DeviceArray leafView(const DeviceGrid<BuildT>& grid, MemberT member, size_t columns, bool readOnly, StreamArg stream,
+                     const char* caller)
+{
+    using LeafT = nanovdb::NanoLeaf<BuildT>;
+    static_assert(sizeof(LeafT) % sizeof(T) == 0, "a leaf's size must be a whole number of elements");
+    const LeafT* leaves = firstLeaf(grid, caller);
+    DeviceGuard  guard(grid.device, caller);
+    auto         ready = std::make_shared<const ReadyEvent>(toStream(stream, grid.device, caller), caller);
+
+    // An empty grid's (0, ...) view points at the grid, as the host's does.
+    const T* data = leaves ? member(leaves) : static_cast<const T*>(grid.data);
+    std::vector<size_t>  shape{grid.counts.nodeCount[0]};
+    std::vector<int64_t> strides{int64_t(sizeof(LeafT) / sizeof(T))};
+    if (columns) {
+        shape.push_back(columns);
+        strides.push_back(1);
+    }
+    return DeviceArray::view<T>(std::shared_ptr<void>(grid.storage, const_cast<T*>(data)), data, std::move(shape),
+                                grid.device, readOnly, std::move(ready), std::move(strides));
+}
+
+template<typename BuildT>
+__global__ void leafOriginsKernel(const nanovdb::NanoLeaf<BuildT>* leaves, uint32_t count, int32_t* out)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const nanovdb::Coord origin = leaves[i].origin();
+    out[3 * i] = origin[0], out[3 * i + 1] = origin[1], out[3 * i + 2] = origin[2];
+}
+
+// The typed class of one BuildT, adding the count C++ Grid gates to it and the
+// leaf arrays, whose layout depends on BuildT.
 template<typename BuildT>
 void defineDeviceGrid(nb::module_& m, const char* name, const char* doc)
 {
-    nb::class_<DeviceGrid<BuildT>, DeviceGridBase> cls(m, name, doc);
+    using LeafT = nanovdb::NanoLeaf<BuildT>;
+    using GridT = DeviceGrid<BuildT>;
+    nb::class_<GridT, DeviceGridBase> cls(m, name, doc);
+
+    if constexpr (hasLeafValueArray<BuildT>) {
+        using ValueT = typename LeafT::ValueType;
+        cls.def(
+            "leafValues",
+            [](const GridT& g, StreamArg stream) {
+                const auto values = [](const LeafT* leaf) -> const ValueT* { return leaf->data()->mValues; };
+                return leafView<BuildT, ValueT>(g, values, LeafT::voxelCount(), false, stream, "leafValues()");
+            },
+            "stream"_a = nb::none(),
+            "Return a zero-copy (N_leaves, 512) view of every leaf's values in device "
+            "memory, in breadth-first leaf order: row r is the r-th leaf, column n its "
+            "n-th voxel. The DeviceArray is strided, one leaf apart per row. Writing "
+            "through it changes the grid but not its statistics or checksum. Its "
+            "exports wait for the work queued on stream before the call. As for "
+            "Grid.leafValues(), only for grids whose leaves store their values "
+            "(not Fp*, Index, Mask, bool or Point; Half grids give float16) and "
+            "only on breadth-first grids; a grid with no leaves gives (0, 512).");
+    }
+    cls.def(
+        "leafActiveMasks",
+        [](const GridT& g, StreamArg stream) {
+            const auto mask = [](const LeafT* leaf) -> const uint64_t* { return leaf->data()->mValueMask.words(); };
+            return leafView<BuildT, uint64_t>(g, mask, nanovdb::Mask<3>::WORD_COUNT, true, stream, "leafActiveMasks()");
+        },
+        "stream"_a = nb::none(),
+        "Return a zero-copy, read-only (N_leaves, 8) uint64 view of every leaf's "
+        "512-bit active mask in device memory, in breadth-first leaf order: bit n "
+        "% 64 of word n // 64 is set iff voxel n of the leaf is active. Like "
+        "leafValues(), it is strided and its exports wait for the work queued on "
+        "stream before the call. For every grid type, on breadth-first grids. "
+        "Active tiles above the leaves are not included.");
+    cls.def(
+        "leafOrigins",
+        [](const GridT& g, StreamArg stream) {
+            constexpr const char* caller = "leafOrigins()";
+            const LeafT*           leaves = firstLeaf(g, caller);
+            const uint32_t         count = g.counts.nodeCount[0];
+            DeviceGridScope        scope(g, caller);
+            nb::gil_scoped_release release;
+            const cudaStream_t     s = scope.stream(stream);
+            nanovdb::cuda::Buffer<std::byte> out(s, std::max<size_t>(size_t(count) * 3 * sizeof(int32_t), 1),
+                                                 nanovdb::cuda::noInit);
+            if (count) {
+                constexpr unsigned threads = 128;
+                leafOriginsKernel<BuildT><<<unsigned((uint64_t(count) + threads - 1) / threads), threads, 0, s>>>(
+                    leaves, count, reinterpret_cast<int32_t*>(out.data()));
+            }
+            checkLaunch(caller);
+            return DeviceArray::owning<int32_t>(std::move(out), {count, 3}, g.device, s, caller);
+        },
+        "stream"_a = nb::none(),
+        "Return a new (N_leaves, 3) int32 array of every leaf's origin, its "
+        "minimum voxel coordinate, in breadth-first leaf order, so row r locates "
+        "row r of leafValues() and leafActiveMasks(). Queues the work on stream "
+        "and returns without waiting for it. On breadth-first grids.");
+    if constexpr (nanovdb::BuildTraits<BuildT>::is_index) {
+        cls.def(
+            "leafFirstOffsets",
+            [](const GridT& g, StreamArg stream) {
+                const auto offset = [](const LeafT* leaf) -> const uint64_t* { return &leaf->data()->mOffset; };
+                return leafView<BuildT, uint64_t>(g, offset, 0, true, stream, "leafFirstOffsets()");
+            },
+            "stream"_a = nb::none(),
+            "Return a zero-copy, read-only (N_leaves,) uint64 view of every leaf's "
+            "first value index, in breadth-first leaf order. In an OnIndex grid "
+            "voxel n of a leaf has value index offset + (active voxels before n in "
+            "the leaf's mask), if it is active; in an Index grid, offset + n. Like "
+            "leafValues(), it is strided and its exports wait for the work queued "
+            "on stream before the call. On breadth-first grids.");
+    }
     if constexpr (nanovdb::BuildTraits<BuildT>::is_index) {
         cls.def("valueCount", [](const DeviceGrid<BuildT>& g) { return g.counts.valueCount(); },
                 "Total number of values indexed by this grid, including the background at index 0: "
@@ -41,7 +169,7 @@ void defineDeviceGrid(nb::module_& m, const char* name, const char* doc)
 }
 
 // One Python class per BuildT, e.g. FloatDeviceGrid, all derived from
-// DeviceGridBase. They bind nothing that reads grid memory.
+// DeviceGridBase. They bind nothing that reads grid memory on the host.
 void defineDeviceGrids(nb::module_& m)
 {
     nb::class_<DeviceGridBase>(m, "DeviceGridBase",
@@ -49,7 +177,8 @@ void defineDeviceGrids(nb::module_& m)
         "It exposes only what is known without reading device memory: its "
         "address, type and size, and its topology counts, read once when the "
         "grid reached the device (tools never change a grid's topology in "
-        "place). Only "
+        "place). The typed classes add its leaves as device arrays for kernels, "
+        "e.g. FloatDeviceGrid.leafValues(). Only "
         "nanovdb.tools.cuda functions accept it; host methods and tools take "
         "the host grid from DeviceGridHandle.grid(n) instead. It shares its "
         "handle's device memory, so it stays valid after the handle is reset or "

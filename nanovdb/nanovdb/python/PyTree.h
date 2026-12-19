@@ -14,6 +14,8 @@
 #include "PyHalf.h"
 #include "PyTyped.h"
 
+#include <cstdint>      // int32_t, int64_t, uint64_t
+#include <memory>       // std::unique_ptr
 #include <tuple>        // std::make_tuple
 #include <type_traits>  // std::is_arithmetic_v, std::is_same_v, std::enable_if
 
@@ -588,6 +590,73 @@ struct PyLeafActiveMasksBinder
             "view does not see; summing its popcount will then read lower "
             "than grid.activeVoxelCount(). Use activeVoxelCount() for the "
             "true total.");
+    }
+};
+
+// -------------------- grid.leafOrigins() / leafFirstOffsets() --------------------
+//
+// The rest of what a kernel needs to walk the leaves as arrays: where each
+// leaf sits, and for index grids where its values start. Origins are computed
+// (a leaf stores the min corner of its active bbox), offsets are a view.
+template<typename BuildT>
+struct PyLeafLayoutBinder
+{
+    template<typename ClsT>
+    static void apply(ClsT& cls)
+    {
+        using GridT = nanovdb::NanoGrid<BuildT>;
+        using LeafT = nanovdb::NanoLeaf<BuildT>;
+        using OriginsT = nb::ndarray<nb::numpy, int32_t, nb::shape<-1, 3>, nb::c_contig>;
+        cls.def("leafOrigins",
+            [](const GridT& grid) -> Typed<OriginsT> {
+                if (!grid.isBreadthFirst()) {
+                    throw nb::value_error("leafOrigins() requires a breadth-first grid "
+                                          "layout; rebuild via nanovdb.tools.createNanoGrid(...).");
+                }
+                const uint32_t nLeaves = grid.tree().template nodeCount<LeafT>();
+                std::unique_ptr<int32_t[]> data(new int32_t[size_t(nLeaves) * 3]);
+                if (const LeafT* leaves = grid.tree().getFirstLeaf()) {
+                    for (uint32_t i = 0; i < nLeaves; ++i) {
+                        const nanovdb::Coord origin = leaves[i].origin();
+                        for (int k = 0; k < 3; ++k) data[3 * size_t(i) + k] = origin[k];
+                    }
+                }
+                nb::capsule  owner(data.get(), [](void* p) noexcept { delete[] static_cast<int32_t*>(p); });
+                const size_t shape[2] = {nLeaves, 3};
+                return asTyped<OriginsT>(nb::cast(OriginsT(data.release(), 2, shape, owner)));
+            },
+            "Return a new (N_leaves, 3) int32 NumPy array of every leaf's origin, "
+            "its minimum voxel coordinate, in breadth-first leaf order, so row r "
+            "locates row r of leafValues() and leafActiveMasks(). Only on "
+            "breadth-first grids.");
+
+        if constexpr (nanovdb::BuildTraits<BuildT>::is_index) {
+            using ViewT = nb::ndarray<nb::numpy, uint64_t, nb::shape<-1>>;
+            cls.def("leafFirstOffsets",
+                [](nb::handle py_self) -> Typed<ViewT> {
+                    auto& grid = nb::cast<GridT&>(py_self);
+                    if (!grid.isBreadthFirst()) {
+                        throw nb::value_error("leafFirstOffsets() requires a breadth-first grid "
+                                              "layout; rebuild via nanovdb.tools.createNanoGrid(...).");
+                    }
+                    const LeafT* first = grid.tree().getFirstLeaf();
+                    size_t       shape[1] = {grid.tree().template nodeCount<LeafT>()};
+                    int64_t      strides[1] = {int64_t(sizeof(LeafT) / sizeof(uint64_t))};
+                    // Same empty-grid convention as leafValues().
+                    const void* data = first ? static_cast<const void*>(&first->data()->mOffset)
+                                             : static_cast<const void*>(&grid);
+                    return asTyped<ViewT>(nb::cast(
+                        nb::ndarray<nb::numpy, uint64_t, nb::ndim<1>, nb::device::cpu>(
+                            const_cast<void*>(data), size_t(1), shape, py_self, strides),
+                        nb::rv_policy::reference));
+                },
+                nb::keep_alive<0, 1>(),
+                "Return a zero-copy (N_leaves,) uint64 NumPy view of every leaf's "
+                "first value index, in breadth-first leaf order. In an OnIndex grid "
+                "voxel n of a leaf has value index offset + (active voxels before n "
+                "in the leaf's mask), if it is active; in an Index grid, offset + n. "
+                "Only on breadth-first grids. The view keeps the grid alive.");
+        }
     }
 };
 

@@ -39,9 +39,14 @@ NanoVDB:
   - DeviceGridHandle exports its device side to CuPy, Numba and PyTorch through
     __cuda_array_interface__ and __dlpack__, and deviceData() gives its device
     address. Device grids expose data(), their device address, for raw kernels.
+  - Device grids expose their leaves as device arrays for kernels written in
+    CuPy, Numba, cuTile or Triton: leafValues() and leafActiveMasks() are
+    zero-copy strided views, leafOrigins() computes each leaf's origin, and
+    index grids add leafFirstOffsets(). Host grids gain leafOrigins() and
+    leafFirstOffsets() to match.
   - nanovdb.DeviceArray is the device array that tools return, e.g. meshToGrid's
     distances and the device VoxelBlockManager's read-only firstLeafID() and
-    jumpMap(), with the same exports.
+    jumpMap(), with the same exports. A view of a grid's leaves is strided.
   - The exports carry streams: __dlpack__ makes the consumer's stream wait on
     the device for the work that writes the data, and
     __cuda_array_interface__ reports the current stream after ordering it
@@ -50,7 +55,7 @@ NanoVDB:
   API Changes:
   - DeviceGridHandle.deviceGrid(n) returns a device grid type, e.g.
     FloatDeviceGrid (all derived from DeviceGridBase), instead of the host grid
-    type. Device grids bind no method that reads grid memory, only
+    type. Device grids bind no method that reads grid memory on the host, only
     nanovdb.tools.cuda functions accept them, and host functions reject them.
   - Device grids and DLPack exports share their handle's device memory, so they
     stay valid after the handle is reset or replaced.

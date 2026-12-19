@@ -34,7 +34,7 @@ nb::tuple toTuple(const std::vector<size_t>& shape)
 } // namespace
 
 nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
-                            int device, const OrderBefore& order, const char* caller)
+                            int device, const OrderBefore& order, const char* caller, const std::vector<int64_t>& strides)
 {
     DeviceGuard        guard(device, caller);
     const cudaStream_t stream = toStream(currentStream(device), device, caller);
@@ -44,13 +44,21 @@ nb::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, 
     cai["typestr"] = typestr;
     cai["data"] = nb::make_tuple(reinterpret_cast<uintptr_t>(data), readOnly);
     cai["version"] = 3;
-    cai["strides"] = nb::none();
+    if (strides.empty()) {
+        cai["strides"] = nb::none();
+    } else {
+        const int64_t itemsize = std::stoll(typestr + 2); // a typestr ends in the item size, e.g. "<f4"
+        nb::list      bytes;
+        for (int64_t stride : strides) bytes.append(stride * itemsize);
+        cai["strides"] = nb::tuple(bytes);
+    }
     cai["stream"] = isLegacyStream(stream) ? kLegacyStream : reinterpret_cast<uintptr_t>(stream);
     return cai;
 }
 
 nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>& shape, nb::dlpack::dtype dtype,
-                         int device, const nb::kwargs& kwargs, const OrderBefore& order, const char* caller)
+                         int device, const nb::kwargs& kwargs, const OrderBefore& order, const char* caller,
+                         const std::vector<int64_t>& strides)
 {
     if (kwargs.contains("copy") && !kwargs["copy"].is_none() && nb::cast<bool>(kwargs["copy"]))
         throw nb::buffer_error((std::string(caller) + ": copy=True is not supported; the export is zero-copy").c_str());
@@ -83,17 +91,19 @@ nb::object dlpackCapsule(nb::handle owner, void* data, const std::vector<size_t>
     }
     // A framework-less ndarray casts to an unversioned "dltensor" capsule, a
     // valid answer to any DLPack request.
-    return nb::cast(nb::ndarray<nb::device::cuda>(data, shape.size(), shape.data(), owner, nullptr, dtype, kDLCUDA, device));
+    return nb::cast(nb::ndarray<nb::device::cuda>(data, shape.size(), shape.data(), owner,
+                                                  strides.empty() ? nullptr : strides.data(), dtype, kDLCUDA, device));
 }
 
 void defineDeviceArray(nb::module_& m)
 {
     nb::class_<DeviceArray>(m, "DeviceArray",
-        "A C-contiguous array in device memory returned by a nanovdb.tools.cuda "
-        "function. Use it from CuPy, Numba or PyTorch through the CUDA array "
-        "interface or DLPack, e.g. torch.from_dlpack(array); it keeps its "
-        "memory alive while any of them uses it. A read-only array, such as a "
-        "VoxelBlockManager's, is marked read-only in the CUDA array interface; "
+        "An array in device memory returned by a nanovdb.tools.cuda function "
+        "or a device grid's leaf methods. Use it from CuPy, Numba or PyTorch "
+        "through the CUDA array interface or DLPack, e.g. "
+        "torch.from_dlpack(array); it keeps its memory alive while any of them "
+        "uses it. A view of a grid's leaves is strided, one leaf apart per row. "
+        "A read-only array, such as a VoxelBlockManager's, is marked read-only in the CUDA array interface; "
         "the DLPack export cannot carry that flag, so do not write through it. "
         "When the last reference goes, the memory is freed after the work that "
         "wrote it but not after work a consumer queued on a non-blocking "
@@ -110,7 +120,7 @@ void defineDeviceArray(nb::module_& m)
                      [](const DeviceArray& a) {
                          return cudaArrayInterface(a.data(), a.shape(), a.typestr(), a.readOnly(), a.device(),
                                                    orderBefore(a, "DeviceArray.__cuda_array_interface__"),
-                                                   "DeviceArray.__cuda_array_interface__");
+                                                   "DeviceArray.__cuda_array_interface__", a.strides());
                      },
                      "CUDA array interface (version 3), e.g. for cupy.asarray(array). Its "
                      "stream is nanovdb.cuda.currentStream(), ordered after the work that "
@@ -120,7 +130,8 @@ void defineDeviceArray(nb::module_& m)
             [](nb::handle self, nb::args, nb::kwargs kwargs) -> Typed<nb::capsule> {
                 const auto& a = nb::cast<const DeviceArray&>(self);
                 return asTyped<nb::capsule>(dlpackCapsule(self, a.data(), a.shape(), a.dtype(), a.device(), kwargs,
-                                                          orderBefore(a, "DeviceArray.__dlpack__"), "DeviceArray.__dlpack__"));
+                                                          orderBefore(a, "DeviceArray.__dlpack__"), "DeviceArray.__dlpack__",
+                                                          a.strides()));
             },
             "DLPack export, e.g. for torch.from_dlpack(array). The consumer's stream "
             "waits on the device for the work that writes the array. Raises "

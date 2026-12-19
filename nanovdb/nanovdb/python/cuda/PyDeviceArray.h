@@ -11,6 +11,7 @@
 #include <nanovdb/cuda/Buffer.h>
 
 #include "PyCudaUtil.h"
+#include "../PyHalf.h" // for nanovdb::Half's DLPack dtype
 
 #include <cuda_runtime_api.h>
 
@@ -37,20 +38,24 @@ const char* typestrOf()
     static_assert(sizeof(T) == 0, "typestrOf: unsupported element type");
     return "";
 }
+template<> inline const char* typestrOf<nanovdb::Half>() { return "<f2"; }
 template<> inline const char* typestrOf<float>() { return "<f4"; }
 template<> inline const char* typestrOf<double>() { return "<f8"; }
+template<> inline const char* typestrOf<int16_t>() { return "<i2"; }
 template<> inline const char* typestrOf<int32_t>() { return "<i4"; }
+template<> inline const char* typestrOf<int64_t>() { return "<i8"; }
 template<> inline const char* typestrOf<uint32_t>() { return "<u4"; }
 template<> inline const char* typestrOf<uint64_t>() { return "<u8"; }
 template<> inline const char* typestrOf<uint8_t>() { return "|u1"; }
 template<> inline const char* typestrOf<bool>() { return "|b1"; }
 
-/// @brief A C-contiguous array in device memory that a tools.cuda function
-///        returns, e.g. meshToGrid's distances. Python sees it through
-///        __cuda_array_interface__ and __dlpack__, so CuPy, Numba and PyTorch
-///        can use it without a copy, and it keeps its storage alive. An event
-///        marks the end of the work that writes it, which the exports order
-///        their consumers' streams after.
+/// @brief An array in device memory that a tools.cuda function returns, e.g.
+///        meshToGrid's distances, or that views a device grid, e.g. its leaf
+///        values. Python sees it through __cuda_array_interface__ and
+///        __dlpack__, so CuPy, Numba and PyTorch can use it without a copy, and
+///        it keeps its storage alive. It is C-contiguous unless it has strides.
+///        An event marks the end of the work that writes it, which the exports
+///        order their consumers' streams after.
 class DeviceArray
 {
 public:
@@ -67,22 +72,26 @@ public:
         buffer.set_stream(cudaStream_t(0));
         auto  owned = shareOnDevice(std::move(buffer), device, stream, caller);
         void* data = owned->data();
-        return DeviceArray(std::move(owned), data, std::move(shape), nanobind::dtype<T>(), typestrOf<T>(), device, false,
-                           std::make_shared<const ReadyEvent>(stream, caller));
+        return DeviceArray(std::move(owned), data, std::move(shape), {}, nanobind::dtype<T>(), typestrOf<T>(), device,
+                           false, std::make_shared<const ReadyEvent>(stream, caller));
     }
 
     /// @brief Presents T elements at @a data, which @a owner keeps alive and
-    ///        the work that @a ready marks writes.
+    ///        the work that @a ready marks writes. @a strides are in elements,
+    ///        one per dimension, or empty for a C-contiguous array.
     template<typename T>
     static DeviceArray view(std::shared_ptr<void> owner, const T* data, std::vector<size_t> shape, int device, bool readOnly,
-                            std::shared_ptr<const ReadyEvent> ready)
+                            std::shared_ptr<const ReadyEvent> ready, std::vector<int64_t> strides = {})
     {
-        return DeviceArray(std::move(owner), const_cast<T*>(data), std::move(shape), nanobind::dtype<T>(), typestrOf<T>(),
-                           device, readOnly, std::move(ready));
+        if (!strides.empty() && strides.size() != shape.size())
+            throw std::logic_error("DeviceArray: strides and shape differ in length");
+        return DeviceArray(std::move(owner), const_cast<T*>(data), std::move(shape), std::move(strides),
+                           nanobind::dtype<T>(), typestrOf<T>(), device, readOnly, std::move(ready));
     }
 
     void*                      data() const { return mData; }
     const std::vector<size_t>& shape() const { return mShape; }
+    const std::vector<int64_t>& strides() const { return mStrides; } // in elements; empty if C-contiguous
     nanobind::dlpack::dtype    dtype() const { return mDtype; }
     const char*                typestr() const { return mTypestr; }
     int                        device() const { return mDevice; }
@@ -95,11 +104,13 @@ public:
     }
 
 private:
-    DeviceArray(std::shared_ptr<void> owner, void* data, std::vector<size_t> shape, nanobind::dlpack::dtype dtype,
-                const char* typestr, int device, bool readOnly, std::shared_ptr<const ReadyEvent> ready)
+    DeviceArray(std::shared_ptr<void> owner, void* data, std::vector<size_t> shape, std::vector<int64_t> strides,
+                nanobind::dlpack::dtype dtype, const char* typestr, int device, bool readOnly,
+                std::shared_ptr<const ReadyEvent> ready)
         : mOwner(std::move(owner))
         , mData(data)
         , mShape(std::move(shape))
+        , mStrides(std::move(strides))
         , mDtype(dtype)
         , mTypestr(typestr)
         , mDevice(device)
@@ -116,6 +127,7 @@ private:
     std::shared_ptr<void>   mOwner;
     void*                   mData = nullptr;
     std::vector<size_t>     mShape;
+    std::vector<int64_t>    mStrides;
     nanobind::dlpack::dtype mDtype{};
     const char*             mTypestr = "";
     int                     mDevice = -1;
@@ -126,23 +138,25 @@ private:
 /// @brief Makes work queued on a stream from now on wait for an export's data.
 using OrderBefore = std::function<void(cudaStream_t)>;
 
-/// @brief The CUDA array interface (version 3) of C-contiguous device memory
-///        on @a device. Its stream is the device's current stream, which
-///        @a order first makes wait for the data, as PyTorch reports its own
-///        current stream.
+/// @brief The CUDA array interface (version 3) of device memory on @a device,
+///        with @a strides in elements, or C-contiguous if they are empty. Its
+///        stream is the device's current stream, which @a order first makes
+///        wait for the data, as PyTorch reports its own current stream.
 nanobind::dict cudaArrayInterface(const void* data, const std::vector<size_t>& shape, const char* typestr, bool readOnly,
-                                  int device, const OrderBefore& order, const char* caller);
+                                  int device, const OrderBefore& order, const char* caller,
+                                  const std::vector<int64_t>& strides = {});
 
-/// @brief A DLPack capsule over C-contiguous device memory on @a device that
-///        keeps @a owner alive. @a order makes the stream the consumer names in
-///        @a kwargs wait for the data: None means the legacy default stream,
-///        and -1 that the consumer orders its own work.
+/// @brief A DLPack capsule over device memory on @a device, with @a strides in
+///        elements or C-contiguous if they are empty, that keeps @a owner
+///        alive. @a order makes the stream the consumer names in @a kwargs
+///        wait for the data: None means the legacy default stream, and -1
+///        that the consumer orders its own work.
 /// @throw nanobind::buffer_error naming @a caller if @a kwargs ask for a copy,
 ///        for another device, or for a stream that is not an int, is 0 (which
 ///        DLPack leaves ambiguous) or below -1, or is on another device
 nanobind::object dlpackCapsule(nanobind::handle owner, void* data, const std::vector<size_t>& shape,
                                nanobind::dlpack::dtype dtype, int device, const nanobind::kwargs& kwargs,
-                               const OrderBefore& order, const char* caller);
+                               const OrderBefore& order, const char* caller, const std::vector<int64_t>& strides = {});
 
 /// @brief Register DeviceArray on module @a m.
 void defineDeviceArray(nanobind::module_& m);

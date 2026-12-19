@@ -1026,6 +1026,37 @@ class TestTreeNodeWalking(unittest.TestCase):
         first_via_leaf = np.asarray(self.tree.getFirstLeaf().values())
         self.assertTrue(np.array_equal(first_via_bulk, first_via_leaf))
 
+    def test_leaf_origins(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        origins = self.g.leafOrigins()
+        self.assertEqual(origins.shape, (self.tree.nodeCount(0), 3))
+        self.assertEqual(origins.dtype, np.int32)
+        nm = nanovdb.createNodeManager(self.g)
+        for r in (0, nm.leafCount() - 1):
+            self.assertEqual(tuple(origins[r]), tuple(nm.leaf(r).origin()))
+        self.assertFalse(hasattr(self.g, "leafFirstOffsets"))
+
+    def test_leaf_first_offsets(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        # Without stats, which follow each leaf's values, a leaf's values
+        # follow the previous leaf's, one per active voxel.
+        index = nanovdb.tools.createNanoGridOnIndex(self.g, includeStats=False).grid()
+        offsets = index.leafFirstOffsets()
+        self.assertEqual(offsets.shape, (index.tree().nodeCount(0),))
+        self.assertEqual(offsets.dtype, np.uint64)
+        counts = np.unpackbits(index.leafActiveMasks().view(np.uint8), axis=1).sum(axis=1)
+        self.assertTrue(np.array_equal(offsets[1:], offsets[:-1] + counts[:-1]))
+        # The first active voxel of a leaf has the leaf's first offset.
+        n = int(np.flatnonzero(np.unpackbits(index.leafActiveMasks()[0].view(np.uint8), bitorder="little"))[0])
+        ijk = index.leafOrigins()[0] + (n >> 6, (n >> 3) & 7, n & 7)
+        self.assertEqual(index.getAccessor().getValue(nanovdb.math.Coord(*map(int, ijk))), offsets[0])
+
     def test_bulk_leaf_values_empty_grid_returns_empty_array(self):
         # A grid with no leaves returns an empty (0, 512) NumPy view rather
         # than None, so callers can iterate / shape-test without a sentinel.
@@ -1826,9 +1857,11 @@ class TestDeviceGridHandle(unittest.TestCase):
         self.assertEqual(grid.device(), 0)
         self.assertNotEqual(grid.data(), 0)
         self.assertEqual(repr(grid), "<nanovdb.FloatDeviceGrid: device 0, %d bytes>" % handle.gridSize(0))
-        # Nothing that would read device memory on the host is bound.
-        for name in ("tree", "getAccessor", "leafValues", "gridName", "valueCount"):
+        # Nothing that would read device memory on the host is bound; the leaf
+        # arrays are device arrays.
+        for name in ("tree", "getAccessor", "gridName", "valueCount", "leafFirstOffsets"):
             self.assertFalse(hasattr(grid, name), name)
+        self.assertIsInstance(grid.leafValues(), nanovdb.DeviceArray)
         double = nanovdb.tools.cuda.createLevelSetSphere(nanovdb.GridType.Double, 20)
         double.deviceUpload()
         self.assertIsInstance(double.deviceGrid(), nanovdb.DoubleDeviceGrid)

@@ -14,9 +14,9 @@ namespace pynanovdb {
 /// @brief The device side of a DeviceGridHandle (see cuda/PyDeviceGridHandle.h).
 class DeviceStorage;
 
-/// @brief A grid's topology counts, from its GridData and TreeData headers.
-///        No tools.cuda function changes a grid's topology in place, so they
-///        are read once, when the grid reaches the device.
+/// @brief A grid's topology counts and leaf layout, from its GridData and
+///        TreeData headers. No tools.cuda function changes a grid's topology
+///        in place, so they are read once, when the grid reaches the device.
 struct GridCounts
 {
     nanovdb::GridType type = nanovdb::GridType::Unknown; // says what data1 counts
@@ -24,6 +24,8 @@ struct GridCounts
     uint64_t activeVoxelCount = 0;
     uint32_t nodeCount[3] = {}; // leaf, lower, upper
     uint32_t activeTileCount[3] = {}; // lower, upper, root
+    uint64_t firstLeaf = 0; // byte offset of the first leaf from the grid, if there are leaves
+    bool     breadthFirst = false; // nodes of each level are contiguous, in breadth-first order
 
     /// @brief Values indexed by an index grid, including the background.
     uint64_t valueCount() const
@@ -38,7 +40,8 @@ struct GridCounts
         return data1;
     }
 
-    /// @brief The counts of the grid whose headers start at @a grid, in host memory.
+    /// @brief The counts and leaf layout of the grid whose headers start at
+    ///        @a grid, in host memory.
     static GridCounts of(const nanovdb::GridData* grid)
     {
         const auto* tree = static_cast<const nanovdb::TreeData*>(grid->treePtr());
@@ -50,15 +53,18 @@ struct GridCounts
             counts.nodeCount[i] = tree->mNodeCount[i];
             counts.activeTileCount[i] = tree->mTileCount[i];
         }
+        if (counts.nodeCount[0] > 0) counts.firstLeaf = uint64_t(nanovdb::util::PtrDiff(tree, grid) + tree->mNodeOffset[0]);
+        counts.breadthFirst = grid->mFlags.isMaskOn(nanovdb::GridFlags::IsBreadthFirst);
         return counts;
     }
 };
 
 /// @brief A grid on a CUDA device as Python sees it: its device pointer and
 ///        what is known about it without reading device memory.
-/// @details Python binds no method that reads grid memory, and only tools.cuda
-///          functions take a device grid, so a device grid cannot reach host
-///          code and a host grid cannot reach a kernel. It shares the device
+/// @details Python binds no method that reads grid memory on the host (its
+///          leaf arrays are device arrays), and only tools.cuda functions take
+///          a device grid, so a device grid cannot reach host code and a host
+///          grid cannot reach a kernel. It shares the device
 ///          storage of the handle it came from, so the grid stays valid after
 ///          that handle is reset or replaced.
 struct DeviceGridBase

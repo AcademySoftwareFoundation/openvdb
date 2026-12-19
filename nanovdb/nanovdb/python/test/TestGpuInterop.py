@@ -647,6 +647,109 @@ class TestDeviceGridCounts(unittest.TestCase):
 
 @CUDA_REQUIRED
 @GPU_REQUIRED
+class TestDeviceLeafArrays(unittest.TestCase):
+    """Device grids' leaf arrays match the host grid's, through both exports."""
+
+    def _check_matches_host(self, cp, handle):
+        import numpy as np
+        grid = handle.deviceGrid(0)
+        host = handle.grid(0)
+        values = grid.leafValues()
+        masks = grid.leafActiveMasks()
+        n = grid.nodeCount(0)
+        self.assertEqual(values.shape, (n, 512))
+        self.assertEqual(masks.shape, (n, 8))
+        self.assertFalse(values.readOnly)
+        self.assertTrue(masks.readOnly)
+        self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(values)), host.leafValues()))
+        self.assertTrue(np.array_equal(cp.asnumpy(cp.from_dlpack(values)), host.leafValues()))
+        self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(masks)), host.leafActiveMasks()))
+        self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(grid.leafOrigins())), host.leafOrigins()))
+        # Rows are one leaf apart, in bytes.
+        itemsize = cp.dtype(values.dtype).itemsize
+        leafBytes = values.__cuda_array_interface__["strides"][0]
+        self.assertEqual(values.__cuda_array_interface__["strides"], (leafBytes, itemsize))
+        self.assertEqual(masks.__cuda_array_interface__["strides"], (leafBytes, 8))
+        self.assertGreater(leafBytes, 512 * itemsize)
+        self.assertTrue(masks.__cuda_array_interface__["data"][1])
+
+    def test_float_grid(self):
+        cp = _require_cupy(self)
+        self._check_matches_host(cp, _sphere_on_device())
+
+    def test_half_grid(self):
+        cp = _require_cupy(self)
+        handle = _on_device(nanovdb.tools.createNanoGridHalf(nanovdb.tools.createLevelSetSphere(radius=20.0).grid()))
+        self.assertEqual(cp.asarray(handle.deviceGrid(0).leafValues()).dtype, cp.float16)
+        self._check_matches_host(cp, handle)
+
+    def test_write_through_values(self):
+        cp = _require_cupy(self)
+        handle = _sphere_on_device()
+        values = cp.asarray(handle.deviceGrid(0).leafValues())
+        values[0, 0] = 123.0
+        values[-1, 511] = -7.0
+        handle.deviceDownload()
+        self.assertEqual(handle.grid(0).leafValues()[0, 0], 123.0)
+        self.assertEqual(handle.grid(0).leafValues()[-1, 511], -7.0)
+
+    def test_index_grid(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        coords = _block(9, origin=-3) + [(100, 0, 0)]
+        handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(coords, dtype=cp.int32))
+        grid = handle.deviceGrid(0)
+        self.assertFalse(hasattr(grid, "leafValues"))
+        offsets = cp.asnumpy(cp.asarray(grid.leafFirstOffsets()))
+        masks = cp.asnumpy(cp.asarray(grid.leafActiveMasks()))
+        origins = cp.asnumpy(cp.asarray(grid.leafOrigins()))
+        # Leaf values follow the background at index 0, leaf after leaf.
+        counts = np.unpackbits(masks.view(np.uint8), axis=1).sum(axis=1)
+        self.assertEqual(offsets[0], 1)
+        self.assertTrue(np.array_equal(offsets[1:], offsets[:-1] + counts[:-1]))
+        # Origins and masks give back the active voxels.
+        bits = np.unpackbits(masks.view(np.uint8), axis=1, bitorder="little")
+        leaf, n = np.nonzero(bits)
+        ijk = origins[leaf] + np.stack([n >> 6, (n >> 3) & 7, n & 7], axis=1)
+        self.assertEqual(sorted(map(tuple, ijk.tolist())), sorted(coords))
+        handle.deviceDownload()
+        self.assertTrue(np.array_equal(offsets, handle.grid(0).leafFirstOffsets()))
+
+    def test_empty_grid(self):
+        cp = _require_cupy(self)
+        grid = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.zeros((0, 3), dtype=cp.int32)).deviceGrid(0)
+        self.assertEqual(grid.leafActiveMasks().shape, (0, 8))
+        self.assertEqual(grid.leafOrigins().shape, (0, 3))
+        self.assertEqual(grid.leafFirstOffsets().shape, (0,))
+        self.assertEqual(cp.asarray(grid.leafActiveMasks()).shape, (0, 8))
+
+    def test_views_keep_grid_alive(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        handle = _sphere_on_device()
+        expected = handle.grid(0).leafValues().copy()
+        values = handle.deviceGrid(0).leafValues()
+        del handle
+        # Reuse the freed pool memory, if the grid was released.
+        others = [_sphere_on_device(radius=30.0) for _ in range(3)]
+        self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(values)), expected))
+        del others
+
+    def test_streams(self):
+        cp = _require_cupy(self)
+        import numpy as np
+        handle = _sphere_on_device()
+        stream = cp.cuda.Stream(non_blocking=True)
+        origins = handle.deviceGrid(0).leafOrigins(stream=stream)
+        with nanovdb.cuda.stream(stream):
+            values = handle.deviceGrid(0).leafValues()
+        with stream:
+            self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(origins)), handle.grid(0).leafOrigins()))
+            self.assertTrue(np.array_equal(cp.asnumpy(cp.asarray(values)), handle.grid(0).leafValues()))
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
 class TestArgumentChecks(unittest.TestCase):
     """Sizes and layouts the tools reject instead of reading out of bounds."""
 

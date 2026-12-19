@@ -528,6 +528,7 @@ template<typename BuildT> void defineNanoGrid(nb::module_& m, const char* name)
     // leafActiveMasks() has no such restriction — every LeafData carries
     // a fixed-size value mask regardless of BuildT.
     PyLeafActiveMasksBinder<BuildT>::apply(cls);
+    PyLeafLayoutBinder<BuildT>::apply(cls);
 }
 
 void defineGridBlindData(nb::module_& m)

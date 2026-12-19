@@ -48,7 +48,7 @@ template<> struct type_caster<nanovdb::Half>
     template<typename FlagsT>
     bool from_python(handle src, FlagsT flags, cleanup_list* cleanup) noexcept
     {
-        make_caster<double> caster;
+        make_caster<double> caster{};
         if (!caster.from_python(src, flags, cleanup)) return false;
         value.raw = nanovdb::math::FloatToHalf(toFloatRoundToOdd(caster.value));
         return true;
