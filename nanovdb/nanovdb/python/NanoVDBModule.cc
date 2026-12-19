@@ -10,6 +10,8 @@
 #include <nanovdb/io/IO.h> // for __repr__
 #ifdef NANOVDB_USE_CUDA
 #include <cuda_runtime_api.h> // for cudaGetDeviceCount
+
+#include "cuda/PyStream.h"
 #endif
 
 #include <sstream>
@@ -1296,6 +1298,9 @@ NB_MODULE(nanovdb, m)
 
 #ifdef NANOVDB_USE_CUDA
     defineDeviceGridHandle(m);
+
+    nb::module_ cudaModule = m.def_submodule("cuda");
+    defineCudaModule(cudaModule);
 #endif
 
     nb::module_ toolsModule = m.def_submodule("tools");

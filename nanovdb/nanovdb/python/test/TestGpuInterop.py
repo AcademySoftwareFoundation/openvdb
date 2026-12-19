@@ -7,7 +7,7 @@
 These exercise how GPU array libraries meet the device bindings: the CUDA
 array interface (version 3) and DLPack exports of DeviceGridHandle and
 DeviceArray, the raw device pointers from deviceData() and
-DeviceGridBase.data(), raw CUDA stream arguments, and the value types the
+DeviceGridBase.data(), CUDA stream arguments and nanovdb.cuda.stream, and the value types the
 nanovdb.tools.cuda functions accept. TestNanoVDB.py covers the device API
 itself through PyTorch; these tests use CuPy.
 
@@ -253,7 +253,8 @@ class TestValueTypes(unittest.TestCase):
 @CUDA_REQUIRED
 @GPU_REQUIRED
 class TestStreams(unittest.TestCase):
-    """Tools take a raw CUDA stream handle and return once their work is done."""
+    """Tools take a CUDA stream, or None for nanovdb.cuda.currentStream(), and
+    return once their work is done."""
 
     def test_tools_on_a_non_blocking_stream(self):
         cp = _require_cupy(self)
@@ -289,6 +290,85 @@ class TestStreams(unittest.TestCase):
         self.assertLess(inside, 0.0)
         self.assertAlmostEqual(surface, 0.0, places=4)
         self.assertGreater(outside, 0.0)
+
+    def test_stream_objects(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+
+        class Protocol:
+            def __cuda_stream__(self):
+                return (0, stream.ptr)
+
+        self.assertIsInstance(Protocol(), nanovdb.cuda.CudaStream)
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        for arg in (stream, Protocol(), stream.ptr, None):
+            self.assertTrue(nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Full, stream=arg))
+
+    def test_torch_stream_object(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not installed")
+        stream = torch.cuda.Stream()
+        handle = _sphere_on_device()
+        self.assertTrue(nanovdb.tools.cuda.isValid(handle.deviceGrid(0), nanovdb.CheckMode.Full, stream=stream))
+        with nanovdb.cuda.stream(stream):
+            self.assertEqual(nanovdb.cuda.currentStream(), stream.cuda_stream)
+
+    def test_invalid_streams(self):
+        handle = _sphere_on_device()
+        grid = handle.deviceGrid(0)
+        for arg in (True, -1, "0", 1.0, object()):
+            with self.assertRaises(TypeError):
+                nanovdb.tools.cuda.isValid(grid, nanovdb.CheckMode.Full, stream=arg)
+            with self.assertRaises(TypeError):
+                nanovdb.cuda.stream(arg)
+
+    def test_current_stream(self):
+        cp = _require_cupy(self)
+        outer = cp.cuda.Stream(non_blocking=True)
+        inner = cp.cuda.Stream(non_blocking=True)
+        self.assertEqual(nanovdb.cuda.currentStream(), 0)
+        with nanovdb.cuda.stream(outer) as entered:
+            self.assertIs(entered, outer)
+            self.assertEqual(nanovdb.cuda.currentStream(), outer.ptr)
+            with nanovdb.cuda.stream(inner.ptr):
+                self.assertEqual(nanovdb.cuda.currentStream(), inner.ptr)
+            self.assertEqual(nanovdb.cuda.currentStream(), outer.ptr)
+            with nanovdb.cuda.stream(None):
+                self.assertEqual(nanovdb.cuda.currentStream(), outer.ptr)
+            with self.assertRaises(RuntimeError):
+                with nanovdb.cuda.stream(inner):
+                    raise RuntimeError
+            self.assertEqual(nanovdb.cuda.currentStream(), outer.ptr)
+        self.assertEqual(nanovdb.cuda.currentStream(), 0)
+
+    def test_current_stream_is_per_thread(self):
+        import threading
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        seen = []
+        with nanovdb.cuda.stream(stream):
+            thread = threading.Thread(target=lambda: seen.append(nanovdb.cuda.currentStream()))
+            thread.start()
+            thread.join()
+        self.assertEqual(seen, [0])
+
+    def test_tools_on_the_current_stream(self):
+        cp = _require_cupy(self)
+        stream = cp.cuda.Stream(non_blocking=True)
+        with stream:
+            coords = cp.asarray(_block(4), dtype=cp.int32)
+        with nanovdb.cuda.stream(stream):
+            handle = nanovdb.tools.cuda.voxelsToOnIndexGrid(coords)
+            grid = handle.deviceGrid(0)
+            n = int(nanovdb.tools.cuda.buildVoxelBlockManager(grid).lastOffset())
+            with stream:
+                values = cp.arange(n + 1, dtype=cp.float32)
+                table = cp.empty((n + 1, 27), dtype=cp.float32)
+            nanovdb.tools.cuda.gatherBoxStencil(grid, values, table)
+        self.assertTrue(bool((table[1:, 13] == values[1:]).all()))
 
 
 @CUDA_REQUIRED

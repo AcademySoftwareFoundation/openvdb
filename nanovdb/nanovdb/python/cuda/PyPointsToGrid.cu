@@ -3,6 +3,7 @@
 #include "PyPointsToGrid.h"
 #include "PyCudaUtil.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 
 #include <nanobind/ndarray.h>
 
@@ -72,7 +73,7 @@ using CoordsT = nb::ndarray<const int32_t, nb::shape<-1, 3>, nb::c_contig, nb::d
 
 // Runs on the array's device and hands the result to a DeviceGridHandle once done.
 template<typename MakeT>
-DeviceGridHandle build(int device, uintptr_t stream, const char* caller, MakeT&& make)
+DeviceGridHandle build(int device, StreamArg stream, const char* caller, MakeT&& make)
 {
     DeviceGuard            guard(device, caller);
     nb::gil_scoped_release release;
@@ -88,17 +89,18 @@ template<typename BuildT> void defineVoxelsToGrid(nb::module_& m, const char* na
 {
     m.def(
         name,
-        [](CoordsT voxels, double voxelSize, uintptr_t stream) {
+        [](CoordsT voxels, double voxelSize, StreamArg stream) {
             return build(voxels.device_id(), stream, "voxelsToGrid", [&](cudaStream_t s) {
                 NdArrayCoordPtr coords(voxels.data(), voxels.stride(0), voxels.stride(1));
                 return nanovdb::tools::cuda::voxelsToGrid<BuildT>(coords, voxels.shape(0), voxelSize,
                                                                   DeviceGridHandle::DeviceBufferT(), s);
             });
         },
-        "voxels"_a, "voxelSize"_a = 1.0, "stream"_a = 0,
+        "voxels"_a, "voxelSize"_a = 1.0, "stream"_a = nb::none(),
         "Build a grid whose active voxels are the index-space coordinates in an (N, 3) "
         "int32 CUDA array, with voxelSize as its world size of a voxel. stream is a CUDA "
-        "stream handle as an int (0 for the default stream). Returns a new "
+        "stream: an int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
+        "nanovdb.cuda.currentStream(). Returns a new "
         "DeviceGridHandle with only a device side, once the work is done.");
 }
 
@@ -107,7 +109,7 @@ template<typename ScalarT> void defineWorldPointsToGrid(nb::module_& m, const ch
     m.def(
         name,
         [](nb::ndarray<const ScalarT, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda> points, double voxelSize,
-           uintptr_t stream) {
+           StreamArg stream) {
             if (points.shape(0) > size_t(INT_MAX)) throw nb::value_error("pointsToGrid: more than INT_MAX points");
             return build(points.device_id(), stream, "pointsToGrid", [&](cudaStream_t s) {
                 NdArrayVec3Ptr<ScalarT> ptr(points.data(), points.stride(0), points.stride(1));
@@ -115,11 +117,12 @@ template<typename ScalarT> void defineWorldPointsToGrid(nb::module_& m, const ch
                                                           DeviceGridHandle::DeviceBufferT(), s);
             });
         },
-        "points"_a, "voxelSize"_a, "stream"_a = 0,
+        "points"_a, "voxelSize"_a, "stream"_a = nb::none(),
         "Build a point grid (PointGrid) from the world-space positions in an (N, 3) "
         "float32 or float64 CUDA array, with voxels of size voxelSize. The points are "
-        "stored as blind data. stream is a CUDA stream handle as an int (0 for the "
-        "default stream). Returns a new DeviceGridHandle with only a device side, once "
+        "stored as blind data. stream is a CUDA stream: an int cudaStream_t handle, a "
+        "CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(). Returns a "
+        "new DeviceGridHandle with only a device side, once "
         "the work is done.");
 }
 
@@ -128,7 +131,7 @@ template<typename BuildT> void definePointsToGrid(nb::module_& m, const char* na
     m.def(
         name,
         [](CoordsT tensor) {
-            return build(tensor.device_id(), 0, "pointsToGrid", [&](cudaStream_t) {
+            return build(tensor.device_id(), StreamArg{0}, "pointsToGrid", [&](cudaStream_t) {
                 NdArrayCoordPtr                            points(tensor.data(), tensor.stride(0), tensor.stride(1));
                 nanovdb::tools::cuda::PointsToGrid<BuildT> converter;
                 return converter.getHandle(points, tensor.shape(0), DeviceGridHandle::DeviceBufferT());

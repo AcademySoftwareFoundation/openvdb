@@ -6,6 +6,7 @@
 #include "PyCudaUtil.h"
 #include "PyDeviceArray.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
@@ -75,7 +76,7 @@ void defineMeshToGrid(nb::module_& m)
         "meshToGrid",
         [](nb::ndarray<const float, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda>   points,
            nb::ndarray<const int32_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda> triangles, double voxelSize,
-           float halfWidth, const std::string& gridName, uintptr_t stream) {
+           float halfWidth, const std::string& gridName, StreamArg stream) {
             requirePositiveFinite(voxelSize, "voxelSize");
             requirePositiveFinite(halfWidth, "halfWidth");
             if (points.device_id() != triangles.device_id())
@@ -108,7 +109,7 @@ void defineMeshToGrid(nb::module_& m)
             const size_t count = udf.size() / sizeof(float);
             return nb::make_tuple(DeviceGridHandle(std::move(grid)), DeviceArray::owning<float>(std::move(udf), {count}, device));
         },
-        "points"_a, "triangles"_a, "voxelSize"_a = 1.0, "halfWidth"_a = 3.0, "gridName"_a = "", "stream"_a = 0,
+        "points"_a, "triangles"_a, "voxelSize"_a = 1.0, "halfWidth"_a = 3.0, "gridName"_a = "", "stream"_a = nb::none(),
         "Rasterize a triangle mesh into a narrow band of unsigned distances on the "
         "device. points is an (N, 3) float32 CUDA array of world-space vertices and "
         "triangles an (M, 3) int32 CUDA array of vertex indices. Returns (handle, "
@@ -116,8 +117,9 @@ void defineMeshToGrid(nb::module_& m)
         "float32 DeviceArray with a row per value index, row k holding the world-space "
         "distance at the voxel with index k and row 0 the background, halfWidth * "
         "voxelSize. Pass both to indexToGrid to make a float grid. voxelSize is the "
-        "world size of a voxel and halfWidth the half-width of the band in voxels. stream is a CUDA stream handle as an int "
-        "(0 for the default stream). Returns once the work is done.");
+        "world size of a voxel and halfWidth the half-width of the band in voxels. "
+        "stream is a CUDA stream: an int cudaStream_t handle, a CuPy or PyTorch "
+        "stream, or None for nanovdb.cuda.currentStream(). Returns once the work is done.");
 }
 
 } // namespace pynanovdb

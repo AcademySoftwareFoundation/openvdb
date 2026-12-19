@@ -42,6 +42,7 @@ nanobind_add_module(nanovdb_python NB_STATIC
     cuda/PyRayCrossing.cu
     cuda/PySampleFromVoxels.cu
     cuda/PySignedFloodFill.cu
+    cuda/PyStream.cu
 )
 
 target_include_directories(nanovdb_python PRIVATE ${CUDA_INCLUDE_DIRECTORY})
@@ -83,12 +84,13 @@ endif()
 # that ships with nanobind 2.x; silently skipped on older nanobind where the
 # helper does not exist.
 if(NANOVDB_BUILD_PYTHON_STUBS AND COMMAND nanobind_add_stub)
-  # Recursive generation writes stubs/nanovdb/{__init__,io,math}.pyi plus
+  # Recursive generation writes stubs/nanovdb/{__init__,cuda,io,math}.pyi plus
   # stubs/nanovdb/tools/{__init__,build,cuda}.pyi, one file per submodule.
   set(NANOVDB_STUB_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/stubs")
   nanobind_add_stub(nanovdb_python_stub
     MODULE nanovdb
     RECURSIVE
+    PATTERN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/stubgen_patterns.txt"
     OUTPUT_PATH "${NANOVDB_STUB_OUTPUT_DIR}"
     OUTPUT "${NANOVDB_STUB_OUTPUT_DIR}/nanovdb/__init__.pyi"
     PYTHON_PATH $<TARGET_FILE_DIR:nanovdb_python>

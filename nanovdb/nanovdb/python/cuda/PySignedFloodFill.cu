@@ -3,6 +3,7 @@
 #include "PySignedFloodFill.h"
 #include "PyCudaUtil.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <cstdint> // for uintptr_t
@@ -19,7 +20,7 @@ template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char*
 {
     m.def(
         name,
-        [](const DeviceGrid<BuildT>& grid, bool verbose, uintptr_t stream) {
+        [](const DeviceGrid<BuildT>& grid, bool verbose, StreamArg stream) {
             DeviceGridScope        scope(grid, "signedFloodFill");
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, "signedFloodFill");
@@ -28,10 +29,11 @@ template<typename BuildT> void defineSignedFloodFill(nb::module_& m, const char*
         },
         "grid"_a,
         "verbose"_a = false,
-        "stream"_a = 0,
+        "stream"_a = nb::none(),
         "Set the sign of the inactive values of a level set on the device from "
-        "the active values around them, in place. stream is a CUDA stream "
-        "handle as an int (0 for the default stream). Returns once done; call "
+        "the active values around them, in place. stream is a CUDA stream: an int "
+        "cudaStream_t handle, a CuPy or PyTorch stream, or None for "
+        "nanovdb.cuda.currentStream(). Returns once done; call "
         "deviceDownload() to refresh the handle's host side.");
 }
 

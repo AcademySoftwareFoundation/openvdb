@@ -6,6 +6,7 @@
 #include "PyCudaUtil.h"
 #include "PyDeviceArray.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
@@ -67,7 +68,7 @@ DeviceBufferT zeroed(size_t count, cudaStream_t stream, const char* caller)
 
 template<typename BuildT, bool Iso>
 CrossingsT crossings(const DeviceGrid<BuildT>& grid, const RaysT& origins, const RaysT& directions, BuildT iso,
-                     uintptr_t stream, const char* caller)
+                     StreamArg stream, const char* caller)
 {
     const size_t n = origins.shape(0);
     if (directions.shape(0) != n)
@@ -102,26 +103,27 @@ constexpr const char* resultDoc =
     "be unit length. Returns (hit, ijk, v, t) as DeviceArrays: hit is bool (N); where "
     "it is True, ijk (int32, (N, 3)) is the first active voxel past the crossing, v its "
     "value and t the ray parameter of the crossing, so origin + t * direction is the hit "
-    "point. Elsewhere ijk, v and t are 0. stream is a CUDA stream handle as an int (0 for "
-    "the default stream); the results are ready when the call returns.";
+    "point. Elsewhere ijk, v and t are 0. stream is a CUDA stream: an int cudaStream_t "
+    "handle, a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(); the "
+    "results are ready when the call returns.";
 
 template<typename BuildT> void defineFor(nb::module_& m)
 {
     m.def(
         "zeroCrossing",
-        [](const DeviceGrid<BuildT>& grid, RaysT origins, RaysT directions, uintptr_t stream) {
+        [](const DeviceGrid<BuildT>& grid, RaysT origins, RaysT directions, StreamArg stream) {
             return crossings<BuildT, false>(grid, origins, directions, BuildT(0), stream, "zeroCrossing");
         },
-        "grid"_a, "origins"_a, "directions"_a, "stream"_a = 0,
+        "grid"_a, "origins"_a, "directions"_a, "stream"_a = nb::none(),
         (std::string("For each ray, march the device grid's tree with an HDDA and find the "
                      "first sign change between active voxels, as nanovdb::math::zeroCrossing "
                      "does for one ray, e.g. a level set's surface.") + resultDoc).c_str());
     m.def(
         "isoCrossing",
-        [](const DeviceGrid<BuildT>& grid, RaysT origins, RaysT directions, BuildT iso, uintptr_t stream) {
+        [](const DeviceGrid<BuildT>& grid, RaysT origins, RaysT directions, BuildT iso, StreamArg stream) {
             return crossings<BuildT, true>(grid, origins, directions, iso, stream, "isoCrossing");
         },
-        "grid"_a, "origins"_a, "directions"_a, "iso"_a = BuildT(0), "stream"_a = 0,
+        "grid"_a, "origins"_a, "directions"_a, "iso"_a = BuildT(0), "stream"_a = nb::none(),
         (std::string("For each ray, find the first crossing of the iso value between active "
                      "voxels of the device grid, as nanovdb::math::isoCrossing does for one ray.") + resultDoc).c_str());
 }

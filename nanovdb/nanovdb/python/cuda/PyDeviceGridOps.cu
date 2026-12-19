@@ -6,6 +6,7 @@
 #include "PyCudaUtil.h"
 #include "PyDeviceArray.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
@@ -57,15 +58,16 @@ DeviceGridHandle adopt(nanovdb::GridHandle<DeviceBufferT>&& handle, cudaStream_t
     return DeviceGridHandle(std::move(handle));
 }
 
-constexpr const char* streamDoc = " stream is a CUDA stream handle as an int (0 for the default stream). "
-                                  "Returns a new DeviceGridHandle with only a device side, once the work is done.";
+constexpr const char* streamDoc = " stream is a CUDA stream: an int cudaStream_t handle, a CuPy or PyTorch "
+                                  "stream, or None for nanovdb.cuda.currentStream(). Returns a new "
+                                  "DeviceGridHandle with only a device side, once the work is done.";
 
 void defineTopologyOps(nb::module_& m)
 {
     using NN = nanovdb::tools::morphology::NearestNeighbors;
     m.def(
         "dilateGrid",
-        [](const OnIndexDeviceGrid& grid, int neighbors, uintptr_t stream) {
+        [](const OnIndexDeviceGrid& grid, int neighbors, StreamArg stream) {
             if (neighbors != NN::NN_FACE && neighbors != NN::NN_FACE_EDGE_VERTEX) {
                 fail("dilateGrid", "neighbors must be " + std::to_string(int(NN::NN_FACE)) + " (faces) or " +
                                        std::to_string(int(NN::NN_FACE_EDGE_VERTEX)) + " (faces, edges and vertices)");
@@ -77,37 +79,37 @@ void defineTopologyOps(nb::module_& m)
             dilator.setOperation(static_cast<NN>(neighbors));
             return adopt(dilator.getHandle(DeviceBufferT()), s, "dilateGrid");
         },
-        "grid"_a, "neighbors"_a = int(NN::NN_FACE_EDGE_VERTEX), "stream"_a = 0,
+        "grid"_a, "neighbors"_a = int(NN::NN_FACE_EDGE_VERTEX), "stream"_a = nb::none(),
         (std::string("Dilate the active voxels of an OnIndex device grid by one voxel "
                      "towards its 6 face neighbors or all 26 neighbors.") + streamDoc).c_str());
     m.def(
         "coarsenGrid",
-        [](const OnIndexDeviceGrid& grid, uintptr_t stream) {
+        [](const OnIndexDeviceGrid& grid, StreamArg stream) {
             DeviceGridScope        scope(grid, "coarsenGrid");
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, "coarsenGrid");
             nanovdb::tools::cuda::CoarsenGrid<nanovdb::ValueOnIndex> coarsener(grid.grid(), s);
             return adopt(coarsener.getHandle(DeviceBufferT()), s, "coarsenGrid");
         },
-        "grid"_a, "stream"_a = 0,
+        "grid"_a, "stream"_a = nb::none(),
         (std::string("Coarsen the topology of an OnIndex device grid by 2: a voxel of the "
                      "result is active if any of the 8 voxels it covers is.") + streamDoc).c_str());
     m.def(
         "refineGrid",
-        [](const OnIndexDeviceGrid& grid, uintptr_t stream) {
+        [](const OnIndexDeviceGrid& grid, StreamArg stream) {
             DeviceGridScope        scope(grid, "refineGrid");
             nb::gil_scoped_release release;
             const cudaStream_t     s = toStream(stream, grid.device, "refineGrid");
             nanovdb::tools::cuda::RefineGrid<nanovdb::ValueOnIndex> refiner(grid.grid(), s);
             return adopt(refiner.getHandle(DeviceBufferT()), s, "refineGrid");
         },
-        "grid"_a, "stream"_a = 0,
+        "grid"_a, "stream"_a = nb::none(),
         (std::string("Refine the topology of an OnIndex device grid by 2: each active "
                      "voxel becomes 8 active voxels.") + streamDoc).c_str());
     m.def(
         "pruneGrid",
         [](const OnIndexDeviceGrid& grid, nb::ndarray<const uint64_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> leafMasks,
-           uintptr_t stream) {
+           StreamArg stream) {
             requireDevice("pruneGrid", grid.device, leafMasks.device_id());
             DeviceGridScope        scope(grid, "pruneGrid");
             nb::gil_scoped_release release;
@@ -122,13 +124,13 @@ void defineTopologyOps(nb::module_& m)
                 grid.grid(), reinterpret_cast<const nanovdb::Mask<3>*>(leafMasks.data()), s);
             return adopt(pruner.getHandle(DeviceBufferT()), s, "pruneGrid");
         },
-        "grid"_a, "leafMasks"_a, "stream"_a = 0,
+        "grid"_a, "leafMasks"_a, "stream"_a = nb::none(),
         (std::string("Keep only the active voxels of an OnIndex device grid that leafMasks "
                      "marks: a 1-D uint64 CUDA array with 8 words (a 512-bit mask) per leaf, "
                      "in leaf order, as injectPredicateToMask and injectGridMask write.") + streamDoc).c_str());
     m.def(
         "mergeGrids",
-        [](const std::vector<OnIndexDeviceGrid>& grids, uintptr_t stream) {
+        [](const std::vector<OnIndexDeviceGrid>& grids, StreamArg stream) {
             if (grids.empty()) fail("mergeGrids", "no grids to merge");
             std::vector<const nanovdb::NanoGrid<nanovdb::ValueOnIndex>*> pointers;
             for (const auto& grid : grids) {
@@ -142,13 +144,13 @@ void defineTopologyOps(nb::module_& m)
             nanovdb::tools::cuda::MergeGrids<nanovdb::ValueOnIndex> merger(pointers, s);
             return adopt(merger.getHandle(DeviceBufferT()), s, "mergeGrids");
         },
-        "grids"_a, "stream"_a = 0,
+        "grids"_a, "stream"_a = nb::none(),
         (std::string("Merge the topologies of a list of OnIndex device grids: a voxel of the "
                      "result is active if it is active in any of them. The result takes "
                      "its metadata from the first grid.") + streamDoc).c_str());
     m.def(
         "connectedComponents",
-        [](const OnIndexDeviceGrid& grid, uintptr_t stream) -> std::pair<DeviceArray, uint32_t> {
+        [](const OnIndexDeviceGrid& grid, StreamArg stream) -> std::pair<DeviceArray, uint32_t> {
             using CC = nanovdb::tools::cuda::ConnectedComponents<nanovdb::ValueOnIndex>;
             DeviceGridScope        scope(grid, "connectedComponents");
             nb::gil_scoped_release release;
@@ -168,15 +170,16 @@ void defineTopologyOps(nb::module_& m)
             auto [labels, count] = labeler.getVoxelLabelsAndCount(); // synchronizes the stream
             return {DeviceArray::owning<uint32_t>(std::move(labels), {size_t(values)}, grid.device), count};
         },
-        "grid"_a, "stream"_a = 0,
+        "grid"_a, "stream"_a = nb::none(),
         "Label the connected components of the active voxels of an OnIndex device "
         "grid: two active voxels share a label iff a path of face-adjacent active "
         "voxels joins them. Returns (labels, count): labels is a uint32 DeviceArray "
         "indexed like the grid's values (valueCount() entries), holding each active "
         "voxel's component id in [0, count) and 0xFFFFFFFF everywhere else, "
         "including entry 0 (the background). Raises ValueError for a grid with "
-        "active tiles or stats. stream is a CUDA stream handle as an int (0 for the "
-        "default stream); the labels are ready when the call returns.");
+        "active tiles or stats. stream is a CUDA stream: an int cudaStream_t handle, "
+        "a CuPy or PyTorch stream, or None for nanovdb.cuda.currentStream(); the "
+        "labels are ready when the call returns.");
 }
 
 template<typename BuildT, typename BlindDataT>
@@ -186,7 +189,7 @@ void defineAddBlindData(nb::module_& m)
         "addBlindData",
         [](const DeviceGrid<BuildT>& grid, nb::ndarray<const BlindDataT, nb::ndim<1>, nb::c_contig, nb::device::cuda> blindData,
            nanovdb::GridBlindDataClass blindClass, nanovdb::GridBlindDataSemantic semantics, const std::string& name,
-           uintptr_t stream) {
+           StreamArg stream) {
             requireDevice("addBlindData", grid.device, blindData.device_id());
             if (name.size() >= size_t(nanovdb::GridBlindMetaData::MaxNameSize))
                 fail("addBlindData", "name must be shorter than " + std::to_string(nanovdb::GridBlindMetaData::MaxNameSize) + " characters");
@@ -200,7 +203,7 @@ void defineAddBlindData(nb::module_& m)
                          s, "addBlindData");
         },
         "grid"_a, "blindData"_a, "blindClass"_a = nanovdb::GridBlindDataClass::Unknown,
-        "semantics"_a = nanovdb::GridBlindDataSemantic::Unknown, "name"_a = "", "stream"_a = 0,
+        "semantics"_a = nanovdb::GridBlindDataSemantic::Unknown, "name"_a = "", "stream"_a = nb::none(),
         (std::string("Copy the device grid with a 1-D CUDA array (float32, float64, int32, int64 or "
                      "uint32) appended as a new blind-data "
                      "channel, tagged with blindClass, semantics and name. Raises ValueError "
@@ -233,7 +236,7 @@ void defineIndexToGrid(nb::module_& m)
                                        nb::ndarray<const ElementT, nb::ndim<1>, nb::c_contig, nb::device::cuda>>;
     m.def(
         "indexToGrid",
-        [](const DeviceGrid<SrcBuildT>& grid, ValuesT values, uintptr_t stream) {
+        [](const DeviceGrid<SrcBuildT>& grid, ValuesT values, StreamArg stream) {
             requireDevice("indexToGrid", grid.device, values.device_id());
             DeviceGridScope        scope(grid, "indexToGrid");
             nb::gil_scoped_release release;
@@ -243,7 +246,7 @@ void defineIndexToGrid(nb::module_& m)
                              grid.grid(), reinterpret_cast<const ScalarT*>(values.data()), DeviceBufferT(), s),
                          s, "indexToGrid");
         },
-        "grid"_a, "values"_a, "stream"_a = 0,
+        "grid"_a, "values"_a, "stream"_a = nb::none(),
         (std::string("Make a value grid from an Index or OnIndex device grid and a CUDA array "
                      "with a row per value index: 1-D for float, double and int32 values, "
                      "(N, 3) for Vec3f and Vec3d. The result has GridClass.Unknown and no blind data.") +

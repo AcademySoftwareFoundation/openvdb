@@ -6,6 +6,7 @@
 #include "PyCudaUtil.h"
 #include "PyDeviceArray.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
@@ -231,7 +232,7 @@ void defineGatherBoxStencil(nb::module_& m)
     m.def(
         "gatherBoxStencil",
         [](const OnIndexDeviceGrid& grid, nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cuda> values,
-           nb::ndarray<T, nb::shape<-1, 27>, nb::c_contig, nb::device::cuda> out, int log2BlockWidth, uintptr_t stream) {
+           nb::ndarray<T, nb::shape<-1, 27>, nb::c_contig, nb::device::cuda> out, int log2BlockWidth, StreamArg stream) {
             constexpr const char* caller = "gatherBoxStencil";
             requireLog2BlockWidth(caller, log2BlockWidth);
             if (values.device_id() != grid.device || out.device_id() != grid.device) fail(caller, "the arrays must be on the grid's device");
@@ -254,7 +255,7 @@ void defineGatherBoxStencil(nb::module_& m)
                 return 0;
             });
         },
-        "grid"_a, "values"_a, "out"_a, "log2BlockWidth"_a = 9, "stream"_a = 0,
+        "grid"_a, "values"_a, "out"_a, "log2BlockWidth"_a = 9, "stream"_a = nb::none(),
         "Gather the 3x3x3 neighborhood of every active voxel of an OnIndex device grid "
         "into a dense table, so array libraries can run stencils without walking the "
         "tree. values is a 1-D CUDA array indexed by value index (row 0 the "
@@ -300,7 +301,7 @@ void defineGatherBoxStencilColumns(nb::module_& m)
         "gatherBoxStencilColumns",
         [](const OnIndexDeviceGrid& grid, nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cuda> values,
            nb::ndarray<T, nb::ndim<2>, nb::c_contig, nb::device::cuda> out,
-           nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> spokes, int log2BlockWidth, uintptr_t stream) {
+           nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> spokes, int log2BlockWidth, StreamArg stream) {
             constexpr const char* caller = "gatherBoxStencilColumns";
             requireLog2BlockWidth(caller, log2BlockWidth);
             if (spokes.shape(0) < 1 || spokes.shape(0) > 27) fail(caller, "spokes must hold 1 to 27 spoke indices");
@@ -331,7 +332,7 @@ void defineGatherBoxStencilColumns(nb::module_& m)
                 return 0;
             });
         },
-        "grid"_a, "values"_a, "out"_a, "spokes"_a, "log2BlockWidth"_a = 9, "stream"_a = 0,
+        "grid"_a, "values"_a, "out"_a, "spokes"_a, "log2BlockWidth"_a = 9, "stream"_a = nb::none(),
         "Like gatherBoxStencil, but keeps only the chosen spokes, so the table is "
         "(N, K) instead of (N, 27): out[k, c] is the value at spoke spokes[c] of voxel "
         "k. spokes is a 1-D host int32 array of 1 to 27 spoke indices in [0, 27), "
@@ -377,7 +378,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
     m.def(
         "buildVoxelBlockManager",
         [](const OnIndexDeviceGrid& grid, int log2BlockWidth, uint64_t firstOffset, uint64_t lastOffset, uint64_t nBlocks,
-           uintptr_t stream) {
+           StreamArg stream) {
             constexpr const char* caller = "buildVoxelBlockManager";
             requireLog2BlockWidth(caller, log2BlockWidth);
             DeviceGridScope        scope(grid, caller);
@@ -388,7 +389,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
                 return build<decltype(width)::value>(caller, grid, counts, firstOffset, lastOffset, nBlocks, s);
             });
         },
-        "grid"_a, "log2BlockWidth"_a = 6, "firstOffset"_a = 0, "lastOffset"_a = 0, "nBlocks"_a = 0, "stream"_a = 0,
+        "grid"_a, "log2BlockWidth"_a = 6, "firstOffset"_a = 0, "lastOffset"_a = 0, "nBlocks"_a = 0, "stream"_a = nb::none(),
         "Device counterpart of nanovdb.tools.buildVoxelBlockManager for an OnIndex "
         "device grid. The grid needs exactly one value index per active voxel plus "
         "the background, as voxelsToOnIndexGrid and createNanoGridOnIndex(src, "
@@ -397,8 +398,9 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
         "firstOffset, lastOffset and nBlocks to cover the whole grid with the fewest "
         "blocks. A nonzero firstOffset must be 1 more than a multiple of the block "
         "width, lastOffset must lie between firstOffset and activeVoxelCount, and "
-        "nBlocks must cover the offsets and be below 2^31. stream is a CUDA stream "
-        "handle as an int (0 for the default stream). Returns once done.");
+        "nBlocks must cover the offsets and be below 2^31. stream is a CUDA stream: "
+        "an int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
+        "nanovdb.cuda.currentStream(). Returns once done.");
 
     defineGatherBoxStencil<float>(m);
     defineGatherBoxStencil<double>(m);
@@ -412,7 +414,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
     m.def(
         "activeVoxelCoords",
         [](const OnIndexDeviceGrid& grid, nb::ndarray<int32_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cuda> out,
-           int log2BlockWidth, uintptr_t stream) {
+           int log2BlockWidth, StreamArg stream) {
             constexpr const char* caller = "activeVoxelCoords";
             requireLog2BlockWidth(caller, log2BlockWidth);
             if (out.device_id() != grid.device) fail(caller, "out must be on the grid's device");
@@ -432,7 +434,7 @@ void defineDeviceVoxelBlockManager(nb::module_& m)
                 return 0;
             });
         },
-        "grid"_a, "out"_a, "log2BlockWidth"_a = 9, "stream"_a = 0,
+        "grid"_a, "out"_a, "log2BlockWidth"_a = 9, "stream"_a = nb::none(),
         "Write the index-space coordinate of every active voxel of an OnIndex device "
         "grid into out, an (N, 3) int32 CUDA array with a row per value index: out[k] "
         "is the coordinate of the voxel with value index k; row 0 is left unchanged. "

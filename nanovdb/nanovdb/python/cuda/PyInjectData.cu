@@ -5,6 +5,7 @@
 #include "PyInjectData.h"
 #include "PyCudaUtil.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
@@ -74,7 +75,7 @@ void defineInject(nb::module_& m)
     m.def(
         "inject",
         [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, SidecarT<const T> srcSidecar,
-           SidecarT<T> dstSidecar, uintptr_t stream) {
+           SidecarT<T> dstSidecar, StreamArg stream) {
             constexpr const char* caller = "inject";
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             requireSameDevice(caller, srcGrid, srcSidecar.device_id());
@@ -92,7 +93,7 @@ void defineInject(nb::module_& m)
             }
             finish(s, caller);
         },
-        "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = 0,
+        "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = nb::none(),
         "For every voxel active in both OnIndex device grids, copy its value from "
         "srcSidecar to its slot in dstSidecar; other destination values are left "
         "unchanged. Each sidecar is a 1-D CUDA array indexed by its grid's value "
@@ -101,7 +102,7 @@ void defineInject(nb::module_& m)
     m.def(
         "inject",
         [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, FeaturesT<const T> srcSidecar,
-           FeaturesT<T> dstSidecar, uintptr_t stream) {
+           FeaturesT<T> dstSidecar, StreamArg stream) {
             constexpr const char* caller = "inject";
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             if (srcSidecar.shape(1) != dstSidecar.shape(1)) fail(caller, "the sidecars must have the same number of columns");
@@ -120,7 +121,7 @@ void defineInject(nb::module_& m)
             }
             finish(s, caller);
         },
-        "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = 0,
+        "srcGrid"_a, "dstGrid"_a, "srcSidecar"_a, "dstSidecar"_a, "stream"_a = nb::none(),
         "Feature form of inject: the sidecars are 2-D CUDA arrays with a row per "
         "value index and the same number of columns, and whole rows are copied.");
 }
@@ -136,7 +137,7 @@ void defineInjectData(nb::module_& m)
 
     m.def(
         "injectPredicateToMask",
-        [](const OnIndexDeviceGrid& grid, SidecarT<const bool> predicate, MasksT leafMasks, uintptr_t stream) {
+        [](const OnIndexDeviceGrid& grid, SidecarT<const bool> predicate, MasksT leafMasks, StreamArg stream) {
             constexpr const char* caller = "injectPredicateToMask";
             requireSameDevice(caller, grid, predicate.device_id());
             requireSameDevice(caller, grid, leafMasks.device_id());
@@ -153,7 +154,7 @@ void defineInjectData(nb::module_& m)
             }
             finish(s, caller);
         },
-        "grid"_a, "predicate"_a, "leafMasks"_a, "stream"_a = 0,
+        "grid"_a, "predicate"_a, "leafMasks"_a, "stream"_a = nb::none(),
         "Write a per-leaf mask of the OnIndex device grid's active voxels whose "
         "predicate entry is true, for pruneGrid. predicate is a 1-D bool CUDA array "
         "indexed by value index; leafMasks is a 1-D uint64 CUDA array with 8 words "
@@ -161,7 +162,7 @@ void defineInjectData(nb::module_& m)
         "host grid gives the leaf count). Returns once done.");
     m.def(
         "injectGridMask",
-        [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, MasksT leafMasks, uintptr_t stream) {
+        [](const OnIndexDeviceGrid& srcGrid, const OnIndexDeviceGrid& dstGrid, MasksT leafMasks, StreamArg stream) {
             constexpr const char* caller = "injectGridMask";
             if (srcGrid.device != dstGrid.device) fail(caller, "the grids must be on the same device");
             requireSameDevice(caller, dstGrid, leafMasks.device_id());
@@ -179,7 +180,7 @@ void defineInjectData(nb::module_& m)
             }
             finish(s, caller);
         },
-        "srcGrid"_a, "dstGrid"_a, "leafMasks"_a, "stream"_a = 0,
+        "srcGrid"_a, "dstGrid"_a, "leafMasks"_a, "stream"_a = nb::none(),
         "Write a per-leaf mask over the destination OnIndex device grid of its "
         "voxels that are also active in the source grid, for pruneGrid. leafMasks "
         "is a 1-D uint64 CUDA array with 8 words per destination leaf, in leaf "

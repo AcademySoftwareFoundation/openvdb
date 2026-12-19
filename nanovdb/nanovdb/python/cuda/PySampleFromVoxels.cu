@@ -3,6 +3,7 @@
 #include "PySampleFromVoxels.h"
 #include "PyCudaUtil.h"
 #include "PyDeviceGridHandle.h"
+#include "PyStream.h"
 #include "../PyDeviceGrid.h"
 
 #include <nanobind/ndarray.h>
@@ -92,7 +93,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
 {
     m.def(
         name,
-        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, uintptr_t stream) {
+        [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, StreamArg stream) {
             const unsigned int numPoints = checkInputs(points, grid, values);
             if (numPoints == 0) return;
             DeviceGridScope        scope(grid, "sampleFromVoxels");
@@ -104,14 +105,15 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
         "points"_a,
         "grid"_a,
         "values"_a,
-        "stream"_a = 0,
+        "stream"_a = nb::none(),
         "Trilinearly sample the device grid at each world-space point (an (N, 3) "
-        "CUDA array) into values (N or more entries). stream is a CUDA stream "
-        "handle as an int (0 for the default stream). Returns once done.");
+        "CUDA array) into values (N or more entries). stream is a CUDA stream: an "
+        "int cudaStream_t handle, a CuPy or PyTorch stream, or None for "
+        "nanovdb.cuda.currentStream(). Returns once done.");
     m.def(
         name,
         [](PointsT<BuildT> points, const DeviceGrid<BuildT>& grid, ValuesT<BuildT> values, PointsT<BuildT> gradients,
-           uintptr_t stream) {
+           StreamArg stream) {
             const unsigned int numPoints = checkInputs(points, grid, values, gradients);
             if (numPoints == 0) return;
             DeviceGridScope        scope(grid, "sampleFromVoxels");
@@ -125,7 +127,7 @@ template<typename BuildT> void defineSampleFromVoxels(nb::module_& m, const char
         "grid"_a,
         "values"_a,
         "gradients"_a,
-        "stream"_a = 0,
+        "stream"_a = nb::none(),
         "Trilinearly sample the device grid and its world-space gradient at each "
         "world-space point into values (N or more) and gradients ((N or more, 3)). "
         "Returns once done.");
