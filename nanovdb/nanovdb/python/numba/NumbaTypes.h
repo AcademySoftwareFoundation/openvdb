@@ -77,6 +77,8 @@ struct NumbaValue<nanovdb::Half>
 template<typename VecT, typename T, int N, const char* Name>
 struct NumbaTuple
 {
+    static_assert(VecT::SIZE == N && nanovdb::util::is_same<typename VecT::ValueType, T>::value,
+                  "NumbaTuple: N and T must match the vector's size and component type");
     using type = Tuple<T, N>;
     static constexpr const char* name = Name;
     __hostdev__ static type from(const VecT& v)

@@ -39,10 +39,20 @@ struct DeviceFunction
 
 using Namespaces = std::map<std::string, std::vector<DeviceFunction>>;
 
+/// @brief Three arguments of the Numba type of T, e.g. "int32, int32, int32".
+template<typename T>
+std::string xyz()
+{
+    const std::string t = NumbaValue<T>::name;
+    return t + ", " + t + ", " + t;
+}
+
+/// @brief A function of (grid, @a args), the grid being its device address.
 DeviceFunction deviceFunction(const std::string& prefix, const std::string& name, const std::string& result,
                               const std::string& args, const std::string& doc)
 {
-    return {name, "nanovdb_numba_" + prefix + name, result + "(uint64, " + args + ")",
+    return {name, "nanovdb_numba_" + prefix + name,
+            result + "(" + NumbaValue<uint64_t>::name + ", " + args + ")",
             name + "(grid, " + doc + ") -> " + result};
 }
 
@@ -51,8 +61,8 @@ void addAccess(Namespaces& namespaces, const std::string& suffix)
 {
     auto& functions = namespaces[suffix];
     const std::string prefix = suffix + "_";
-    functions.push_back(deviceFunction(prefix, "getValue", NumbaValueOf<BuildT>::name, "int32, int32, int32", "i, j, k"));
-    functions.push_back(deviceFunction(prefix, "isActive", NumbaValue<bool>::name, "int32, int32, int32", "i, j, k"));
+    functions.push_back(deviceFunction(prefix, "getValue", NumbaValueOf<BuildT>::name, xyz<int32_t>(), "i, j, k"));
+    functions.push_back(deviceFunction(prefix, "isActive", NumbaValue<bool>::name, xyz<int32_t>(), "i, j, k"));
 }
 
 template<typename BuildT>
@@ -60,11 +70,10 @@ void addSample(Namespaces& namespaces, const std::string& suffix)
 {
     auto& functions = namespaces[suffix];
     const std::string prefix = suffix + "_";
-    const std::string coord = NumbaValue<SampleCoordT<BuildT>>::name;
-    const std::string xyz = coord + ", " + coord + ", " + coord;
-    functions.push_back(deviceFunction(prefix, "sample", NumbaValueOf<BuildT>::name, xyz, "x, y, z"));
+    const std::string coords = xyz<SampleCoordT<BuildT>>();
+    functions.push_back(deviceFunction(prefix, "sample", NumbaValueOf<BuildT>::name, coords, "x, y, z"));
     if constexpr (nanovdb::util::is_floating_point<BuildT>::value) {
-        functions.push_back(deviceFunction(prefix, "gradient", NumbaValue<nanovdb::math::Vec3<BuildT>>::name, xyz,
+        functions.push_back(deviceFunction(prefix, "gradient", NumbaValue<nanovdb::math::Vec3<BuildT>>::name, coords,
                                            "x, y, z"));
     }
 }
@@ -90,7 +99,7 @@ Namespaces buildTypeNamespaces()
 
 std::vector<DeviceFunction> transforms()
 {
-    const std::string d = "float64, float64, float64", f = "float32, float32, float32";
+    const std::string d = xyz<double>(), f = xyz<float>();
     return {deviceFunction("", "worldToIndex", NumbaValue<nanovdb::Vec3d>::name, d, "x, y, z"),
             deviceFunction("", "indexToWorld", NumbaValue<nanovdb::Vec3d>::name, d, "x, y, z"),
             deviceFunction("", "worldToIndexF", NumbaValue<nanovdb::Vec3f>::name, f, "x, y, z"),
@@ -174,8 +183,9 @@ void defineNumbaModule(nb::module_& extension, nb::module_& m)
                "value index and point grids the point offset, and vectors and colors return\n"
                "tuples. The types the host samplers cover add sample, trilinear at an index-space\n"
                "position, and the floating-point ones gradient, its index-space gradient. Each\n"
-               "call starts at the root of the tree. The grid must be of the namespace's type:\n"
-               "nothing checks it on the device.\n\n"
+               "call starts at the root of the tree and checks the grid's header: a null address\n"
+               "or a grid of another type aborts the kernel, as a failed device assert does, which\n"
+               "leaves the CUDA context unusable.\n\n"
                "Namespaces: " + names + ".\n\n"
                "Transforms, the same for every grid type:" + listing(transforms()) + "\n\n"
                "link is the list of files to link, here the PTX. Numba is imported on first use\n"

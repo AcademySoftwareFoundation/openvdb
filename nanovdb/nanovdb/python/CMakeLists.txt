@@ -61,15 +61,25 @@ if(NANOVDB_USE_CUDA)
   # The device functions behind nanovdb.numba, as relocatable PTX beside the
   # module for Numba kernels to link. PTX for the lowest architecture the build
   # targets runs on every newer GPU, as the driver compiles it on first use.
+  set(_numba_archs ${CMAKE_CUDA_ARCHITECTURES})
+  if("native" IN_LIST _numba_archs)
+    list(APPEND _numba_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  endif()
+  if("all" IN_LIST _numba_archs)
+    list(APPEND _numba_archs ${CMAKE_CUDA_ARCHITECTURES_ALL})
+  endif()
+  if("all-major" IN_LIST _numba_archs)
+    list(APPEND _numba_archs ${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR})
+  endif()
   set(NANOVDB_NUMBA_PTX_ARCH "")
-  foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  foreach(_arch IN LISTS _numba_archs)
     string(REGEX MATCH "^[0-9]+" _arch_number "${_arch}")
     if(_arch_number AND (NOT NANOVDB_NUMBA_PTX_ARCH OR _arch_number LESS NANOVDB_NUMBA_PTX_ARCH))
       set(NANOVDB_NUMBA_PTX_ARCH ${_arch_number})
     endif()
   endforeach()
   if(NOT NANOVDB_NUMBA_PTX_ARCH)
-    set(NANOVDB_NUMBA_PTX_ARCH 75) # "native", "all" and the like name no number
+    set(NANOVDB_NUMBA_PTX_ARCH 75)
   endif()
   add_library(nanovdb_numba_ptx OBJECT numba/NumbaDeviceFunctions.cu)
   target_link_libraries(nanovdb_numba_ptx PRIVATE nanovdb)
@@ -78,6 +88,8 @@ if(NANOVDB_USE_CUDA)
     CUDA_SEPARABLE_COMPILATION ON
     CUDA_ARCHITECTURES ${NANOVDB_NUMBA_PTX_ARCH}-virtual)
   add_dependencies(nanovdb_python nanovdb_numba_ptx)
+  # A new PTX relinks the module, which reruns the copy below.
+  set_property(TARGET nanovdb_python APPEND PROPERTY LINK_DEPENDS $<TARGET_OBJECTS:nanovdb_numba_ptx>)
   add_custom_command(TARGET nanovdb_python POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       $<TARGET_OBJECTS:nanovdb_numba_ptx> $<TARGET_FILE_DIR:nanovdb_python>/nanovdb_numba.ptx

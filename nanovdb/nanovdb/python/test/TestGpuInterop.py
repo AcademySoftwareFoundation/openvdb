@@ -840,6 +840,8 @@ class TestNumbaDeviceFunctions(unittest.TestCase):
 
     def setUp(self):
         self.cuda = _require_numba(self)
+        from numba import config
+        config.CUDA_LOW_OCCUPANCY_WARNINGS = False  # the test grids are small
 
     def _run(self, function, grid, points, width=None):
         """function(grid, *points[n]) for each row of points, as float64: an
@@ -910,9 +912,37 @@ class TestNumbaDeviceFunctions(unittest.TestCase):
             self.cuda.jit("void(uint64, float64[:])", link=nanovdb.numba.link)(scope["kernel"])
             total += len(functions)
         # getValue and isActive for each build type, sample for the sampleable
-        # types, gradient for the floating-point ones, and four transforms.
+        # types, gradient for the floating-point ones, and the transforms.
         sampleable = ("Float", "Double", "Int32", "Vec3f")
-        self.assertEqual(total, 2 * (len(namespaces) - 1) + len(sampleable) + 2 + 4)
+        floatingPoint = ("Float", "Double")
+        transforms = ("worldToIndex", "indexToWorld", "worldToIndexF", "indexToWorldF")
+        self.assertEqual([name for name, _, _ in listing.findall(nanovdb.numba.__doc__)], list(transforms))
+        self.assertEqual(total, 2 * (len(namespaces) - 1) + len(sampleable) + len(floatingPoint) + len(transforms))
+
+    def test_wrong_grid_type_aborts(self):
+        # A grid of another type aborts the kernel, which leaves the CUDA
+        # context unusable, so the launch runs in its own process.
+        import subprocess
+        import sys
+        code = ("import os, sys\n"
+                "for p in os.environ.get('PATH', '').split(os.pathsep):\n"
+                "    if hasattr(os, 'add_dll_directory') and os.path.isdir(p):\n"
+                "        os.add_dll_directory(p)\n"
+                "import numpy as np, nanovdb\n"
+                "from numba import cuda\n"
+                "@cuda.jit(link=nanovdb.numba.link)\n"
+                "def kernel(grid, out):\n"
+                "    out[0] = nanovdb.numba.Float.getValue(grid, 0, 0, 0)\n"
+                "handle = nanovdb.DeviceGridHandle(nanovdb.tools.createLevelSetSphere(nanovdb.GridType.Double))\n"
+                "handle.deviceUpload()\n"
+                "out = cuda.device_array(1, np.float32)\n"
+                "kernel[1, 1](handle.deviceGrid(0).data(), out)\n"
+                "cuda.synchronize()\n"
+                "print('no error')\n")
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("no error", result.stdout)
+        self.assertIn("CudaAPIError", result.stderr)
 
     def test_float_grid(self):
         import numpy as np

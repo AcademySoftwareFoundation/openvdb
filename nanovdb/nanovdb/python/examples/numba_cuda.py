@@ -13,8 +13,9 @@ Leaf arrays, for work over every voxel. Each NanoVDB leaf is a dense
   mask; voxel ``v`` is active when bit ``v % 64`` of word ``v // 64`` is set.
 * ``leafOrigins()``: the (N, 3) index-space origin of each leaf.
 
-The views are zero-copy and strided (the rows sit inside the grid's leaf
-nodes), and ``numba.cuda.as_cuda_array`` adopts them as they are. Voxel
+``leafValues()`` and ``leafActiveMasks()`` are zero-copy, strided views (the
+rows sit inside the grid's leaf nodes); ``leafOrigins()`` computes a new
+array. ``numba.cuda.as_cuda_array`` adopts all three as they are. Voxel
 ``v`` of a leaf sits at ``origin + (v >> 6, (v >> 3) & 7, v & 7)``.
 
 ``nanovdb.numba``, for lookups at arbitrary positions. It declares device
@@ -46,6 +47,8 @@ import numpy as np
 
 LEAF_VOXELS = nanovdb.LeafMask.bitCount()   # 512
 MASK_WORDS = nanovdb.LeafMask.wordCount()   # 8
+WORD_BITS = LEAF_VOXELS // MASK_WORDS       # 64
+PARTICLES = 4096
 
 
 def make_kernels(cuda, float32, uint64):
@@ -55,8 +58,8 @@ def make_kernels(cuda, float32, uint64):
     def leaf_stats(values, masks, counts, minima):
         n = cuda.blockIdx.x
         v = cuda.threadIdx.x
-        word = masks[n, v >> 6]
-        active = (word >> uint64(v & 63)) & uint64(1)
+        word = masks[n, v // WORD_BITS]
+        active = (word >> uint64(v % WORD_BITS)) & uint64(1)
 
         smallest = cuda.shared.array(LEAF_VOXELS, float32)
         smallest[v] = values[n, v] if active else math.inf
@@ -158,9 +161,9 @@ def main():
     # within the narrow band (3 voxels = 1.5 world units), where the
     # distances are stored.
     rng = np.random.default_rng(0)
-    directions = rng.normal(size=(4096, 3))
+    directions = rng.normal(size=(PARTICLES, 3))
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-    start = directions * rng.uniform(radius - 1.0, radius + 1.0, (4096, 1))
+    start = directions * rng.uniform(radius - 1.0, radius + 1.0, (PARTICLES, 1))
     points = cuda.to_device(start.astype(np.float32))
     project.forall(len(start))(grid.data(), points, 3)
     projected = points.copy_to_host()

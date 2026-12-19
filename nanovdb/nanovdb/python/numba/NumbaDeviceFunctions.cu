@@ -8,7 +8,9 @@
 // Every function follows Numba's calling convention for foreign device
 // functions: the result goes through the first pointer and the return value
 // is a status, 0 for success. The grid is the device address that
-// DeviceGrid.data() gives. Each call starts at the root of the tree.
+// DeviceGrid.data() gives. Each call checks the grid's header, so a null
+// address or a grid of another type aborts the kernel, as a failed device
+// assert does. Each call starts at the root of the tree.
 
 #include "NumbaTypes.h"
 
@@ -21,15 +23,19 @@ namespace {
 
 using namespace pynanovdb::numba;
 
+__device__ const nanovdb::GridData& gridDataOf(uint64_t grid)
+{
+    const auto* data = reinterpret_cast<const nanovdb::GridData*>(grid);
+    if (data == nullptr || !data->isValid()) __trap();
+    return *data;
+}
+
 template<typename BuildT>
 __device__ const nanovdb::NanoTree<BuildT>& treeOf(uint64_t grid)
 {
-    return reinterpret_cast<const nanovdb::NanoGrid<BuildT>*>(grid)->tree();
-}
-
-__device__ const nanovdb::GridData& gridDataOf(uint64_t grid)
-{
-    return *reinterpret_cast<const nanovdb::GridData*>(grid);
+    const auto& data = gridDataOf(grid);
+    if (data.mGridType != nanovdb::toGridType<BuildT>()) __trap();
+    return reinterpret_cast<const nanovdb::NanoGrid<BuildT>&>(data).tree();
 }
 
 template<typename BuildT>

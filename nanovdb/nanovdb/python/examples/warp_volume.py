@@ -46,6 +46,7 @@ import nanovdb
 import numpy as np
 
 # gatherBoxStencil's spoke for offset (di, dj, dk) is (di+1)*9 + (dj+1)*3 + (dk+1).
+STENCIL_SIZE = 27
 CENTER = 13
 FACE_NEIGHBORS = (4, 22, 10, 16, 12, 14)  # -x, +x, -y, +y, -z, +z
 
@@ -161,7 +162,7 @@ def main():
     wp.launch(laplacian, dim=n,
               inputs=[index_volume.id, xyz, phi, warp_laplacian])
 
-    stencil = wp.zeros((n + 1, 27), dtype=float)
+    stencil = wp.zeros((n + 1, STENCIL_SIZE), dtype=float)
     cuda.gatherBoxStencil(index_grid, phi, stencil)
     s = stencil.numpy()[1:]
     reference = s[:, FACE_NEIGHBORS].sum(axis=1) - 6.0 * s[:, CENTER]
