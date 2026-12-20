@@ -61,6 +61,7 @@ EXAMPLE_SCRIPTS = [
     "triton_kernel.py",
     "validate_cuda.py",
     "voxels_to_grid_cuda.py",
+    "warp_topology.py",
     "warp_volume.py",
 ]
 
