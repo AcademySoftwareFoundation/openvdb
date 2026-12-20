@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/math/HalfLite.h>
@@ -33,7 +34,10 @@ template<> struct type_caster<nanovdb::Half>
     static float toFloatRoundToOdd(double d) noexcept
     {
         // Beyond FLT_MAX the float cast is undefined, and half overflows anyway.
-        if (std::fabs(d) > double(FLT_MAX)) return d > 0 ? INFINITY : -INFINITY;
+        // numeric_limits, not INFINITY: MSVC defines INFINITY as (float)(1e+300),
+        // which nvcc rejects as an out-of-range conversion.
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        if (std::fabs(d) > double(FLT_MAX)) return d > 0 ? inf : -inf;
         float f = static_cast<float>(d);
         if (std::isnan(d) || double(f) == d) return f;
         if (std::fabs(double(f)) > std::fabs(d)) f = std::nextafter(f, 0.0f);

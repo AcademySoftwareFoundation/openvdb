@@ -3193,8 +3193,8 @@ class TestHalfGrid(unittest.TestCase):
         # setVoxel rounds like numpy.float16: ties to even, subnormals kept,
         # overflow to infinity. 1 + 2**-11 + 2**-40 sits just above a tie that
         # rounding through float32 would land on.
-        for v in (0.1, -2.5e-3, 1.0e-6, 6.0e-8, 65519.0, 70000.0, 1 + 2**-11 + 2**-40,
-                  1 + 2**-11, -(1 + 3 * 2**-11)):
+        for v in (0.1, -2.5e-3, 1.0e-6, 6.0e-8, 65519.0, 70000.0, 1e300, -1e300,
+                  1 + 2**-11 + 2**-40, 1 + 2**-11, -(1 + 3 * 2**-11)):
             acc.setVoxel(ijk, v)
             with np.errstate(over="ignore"):
                 expected = float(np.float16(v))
