@@ -1,0 +1,5 @@
+NanoVDB:
+  Bug Fixes:
+  - math::Ray<double>::operator() no longer rounds the position to float. It used fmaf regardless of the ray's precision, so math::HDDA<Ray<double>> also started from a float-rounded position and its boundary times were off by about 1e-8.
+  - math::HDDA<Ray<double>>::next() no longer rounds the time to float, so it now equals time() after the following step().
+  - Added math::Fma, which computes a * b + c with fmaf for float and fma for double.

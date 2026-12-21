@@ -15,10 +15,6 @@
 
 #include <nanovdb/NanoVDB.h> // only nanovdb dependency
 
-#ifndef __CUDACC_RTC__
-#include <algorithm> // for std::min in the disabled host branch of HDDA::next
-#endif
-
 namespace nanovdb::math {
 
 /// @brief A Digital Differential Analyzer specialized for OpenVDB grids
@@ -153,11 +149,7 @@ public:
     /// @note Incurs a (small) computational overhead.
     __hostdev__ RealType next() const
     {
-#if 1 //def __CUDA_ARCH__
-        return fminf(mT1, fminf(mNext[0], fminf(mNext[1], mNext[2])));
-#else
-        return std::min(mT1, std::min(mNext[0], std::min(mNext[1], mNext[2])));
-#endif
+        return Min(mT1, Min(mNext[0], Min(mNext[1], mNext[2])));
     }
 
 private:
