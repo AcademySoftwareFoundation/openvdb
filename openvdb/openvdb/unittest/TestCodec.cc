@@ -6,9 +6,11 @@
 #include <openvdb/io/Stream.h>
 #include <openvdb/openvdb.h>
 #include <openvdb/codecs/ScalarCodec.h>
+#include <openvdb/codecs/TopologyCodec.h>
 #include <openvdb/Exceptions.h>
 #include <openvdb/tools/Clip.h>
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <cstdio> // for remove()
 #include <fstream>
 #include <sstream>
@@ -1975,4 +1977,47 @@ TEST_F(TestCodec, testBoolConversionMatchesInMemory)
 TEST_F(TestCodec, testHalfConversionMatchesInMemory)
 {
     testConversionMatchesInMemoryImpl<openvdb::HalfGrid, openvdb::io::ReadMode::Half>("half");
+}
+
+
+// Root node counts are not checked against the stream length, so a count that is
+// larger than the stream must stop at the end of the stream instead of looping.
+TEST_F(TestCodec, testTruncatedRootTopology)
+{
+    using namespace openvdb;
+    using ReadTopologyOp = codecs::internal::ReadTopologyOp<FloatTree, FloatTree>;
+
+    const auto header = [](uint32_t numTiles, uint32_t numChildren) {
+        std::ostringstream os(std::ios_base::binary);
+        const int32_t bufferCount = 1;
+        const float background = 0.0f;
+        os.write(reinterpret_cast<const char*>(&bufferCount), sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(&background), sizeof(float));
+        os.write(reinterpret_cast<const char*>(&numTiles), sizeof(uint32_t));
+        os.write(reinterpret_cast<const char*>(&numChildren), sizeof(uint32_t));
+        return os.str();
+    };
+
+    const auto readTopology = [](const std::string& bytes) {
+        std::istringstream is(bytes, std::ios_base::binary);
+        io::setCurrentVersion(is);
+        FloatTree tree(0.0f);
+        io::ReadDiagnostics diagnostics;
+        ReadTopologyOp readTopologyOp(is, /*saveFloatAsHalf=*/false, diagnostics, "truncated");
+        readTopologyOp(tree.root());
+    };
+
+    EXPECT_NO_THROW(readTopology(header(0, 0)));
+
+    // The stream ends inside the counts.
+    EXPECT_THROW(readTopology(header(0, 0).substr(0, 10)), IoError);
+
+    // Huge counts with no tile or child data.
+    EXPECT_THROW(readTopology(header(0xffffffffu, 0)), IoError);
+    EXPECT_THROW(readTopology(header(0, 0xffffffffu)), IoError);
+
+    // The stream ends inside the first child, after its origin.
+    const int32_t origin[3] = {0, 0, 0};
+    const std::string originBytes(reinterpret_cast<const char*>(origin), sizeof(origin));
+    EXPECT_THROW(readTopology(header(0, 0xffffffffu) + originBytes), IoError);
 }
