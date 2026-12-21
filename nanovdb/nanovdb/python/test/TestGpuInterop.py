@@ -54,6 +54,29 @@ def _require_numba(test):
     return cuda
 
 
+def _require_warp(test):
+    """Skip ``test`` unless Warp is importable and sees a CUDA device; return the warp module."""
+    try:
+        import warp as wp
+    except ImportError:
+        test.skipTest("Warp not installed")
+    wp.config.quiet = True
+    wp.init()
+    if not wp.is_cuda_available():
+        test.skipTest("Warp reports no CUDA device")
+    return wp
+
+
+# Byte offset of TreeData's three active-tile counts: after GridData, mNodeOffset[4] and mNodeCount[3].
+_TILE_COUNTS = nanovdb.Grid.memUsage() + 32 + 12
+
+
+def _clear_warp_tile_counts(wp, volume):
+    """Zero the active-tile counts Warp <= 1.20 wrote as node counts (NVIDIA/warp#2638, fixed in 1.21)."""
+    counts = wp.array(ptr=volume.array().ptr + _TILE_COUNTS, dtype=wp.uint32, shape=(3,), device=volume.device)
+    counts.zero_()
+
+
 def _on_device(host_handle, wait=True):
     """A DeviceGridHandle holding host_handle's grids on both sides, ready on any stream when wait is True."""
     handle = nanovdb.DeviceGridHandle(host_handle)
@@ -619,6 +642,137 @@ class TestExportStreams(unittest.TestCase):
         self.assertFalse(stream.done)
         got = cp.asnumpy(cp.from_dlpack(vbm.jumpMap()))
         self.assertEqual(int((got != expected).sum()), 0, "jumpMap words read before the build")
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestDeviceOnlyHandles(unittest.TestCase):
+    """DeviceGridHandle(cuda_t) views grids already in device memory, with no host copy."""
+
+    def test_views_device_memory(self):
+        cp = _require_cupy(self)
+        source = _sphere_on_device()
+        array = cp.from_dlpack(source)
+        handle = nanovdb.DeviceGridHandle(array)
+        self.assertEqual(handle.deviceData(), int(array.data.ptr))
+        self.assertEqual((handle.gridCount(), handle.size()), (1, source.size()))
+        self.assertEqual(handle.gridType(0), nanovdb.GridType.Float)
+        self.assertEqual(handle.deviceGrid(0).activeVoxelCount(), source.deviceGrid(0).activeVoxelCount())
+        self.assertIsNone(handle.grid(0))
+        self.assertRaises(RuntimeError, handle.copy)
+
+    def test_array_may_extend_past_the_grids(self):
+        cp = _require_cupy(self)
+        source = _sphere_on_device(10.0)
+        padded = cp.zeros(source.size() + 4096, dtype=cp.uint8)
+        padded[: source.size()] = cp.from_dlpack(source)
+        handle = nanovdb.DeviceGridHandle(padded.view(cp.uint32))
+        self.assertEqual(handle.size(), source.size())
+
+    def test_download_and_upload(self):
+        cp = _require_cupy(self)
+        source = _sphere_on_device(10.0)
+        array = cp.from_dlpack(source).copy()
+        handle = nanovdb.DeviceGridHandle(array)
+        handle.deviceDownload()
+        self.assertEqual(handle.grid(0).activeVoxelCount(), source.deviceGrid(0).activeVoxelCount())
+        # Upload writes the host side back into the caller's array.
+        array.fill(0)
+        handle.deviceUpload()
+        handle.synchronize()
+        self.assertEqual(bytes(cp.asnumpy(array)), source.gridData(0))
+
+    def test_tools_run_on_a_view(self):
+        cp = _require_cupy(self)
+        source = nanovdb.tools.cuda.voxelsToOnIndexGrid(cp.asarray(_block(4), dtype=cp.int32))
+        view = nanovdb.DeviceGridHandle(cp.from_dlpack(source))
+        dilated = nanovdb.tools.cuda.dilateGrid(view.deviceGrid(0), neighbors=6)
+        self.assertEqual(dilated.deviceGrid(0).activeVoxelCount(), 4 ** 3 + 6 * 4 ** 2)
+
+    def test_keeps_the_array_alive(self):
+        import gc
+        cp = _require_cupy(self)
+        source = _sphere_on_device(10.0)
+        expected = source.gridData(0)
+        array = cp.from_dlpack(source).copy()
+        handle = nanovdb.DeviceGridHandle(array)
+        del array, source
+        gc.collect()
+        cp.zeros(handle.size(), dtype=cp.uint8)  # reuse any freed memory
+        handle.deviceDownload()
+        self.assertEqual(handle.gridData(0), expected)
+
+    def test_rejects_invalid_arrays(self):
+        import numpy as np
+        cp = _require_cupy(self)
+        source = cp.from_dlpack(_sphere_on_device(10.0))
+        # A grid whose size, at byte 32 of GridData, ends before its TreeData does.
+        short = source.copy()
+        short[32:40] = cp.asarray(np.array([nanovdb.Grid.memUsage() + 32], dtype=np.uint64).view(np.uint8))
+        for bad in (cp.zeros(1024, dtype=cp.uint8), source[1:], cp.zeros(64, dtype=cp.float32), short):
+            self.assertRaises(ValueError, nanovdb.DeviceGridHandle, bad)
+        self.assertRaises(TypeError, nanovdb.DeviceGridHandle, np.zeros(1024, dtype=np.uint8))
+
+
+@CUDA_REQUIRED
+@GPU_REQUIRED
+class TestWarpVolumes(unittest.TestCase):
+    """Warp and NanoVDB take turns on the same grids, built by either library."""
+
+    def test_nanovdb_tools_on_a_warp_volume(self):
+        import numpy as np
+        wp = _require_warp(self)
+        coords = np.asarray(_block(4), dtype=np.float32)
+        volume = wp.Volume.allocate_by_voxels(wp.array(coords, dtype=wp.vec3, device="cuda"), voxel_size=1.0, device="cuda")
+        _clear_warp_tile_counts(wp, volume)
+        handle = nanovdb.DeviceGridHandle(volume.array())
+        self.assertEqual(handle.gridType(0), nanovdb.GridType.OnIndex)
+        self.assertEqual(handle.deviceGrid(0).activeVoxelCount(), len(coords))
+        dilated = nanovdb.tools.cuda.dilateGrid(handle.deviceGrid(0), neighbors=6)
+
+        @wp.kernel
+        def lookup(volume: wp.uint64, ijk: wp.array(dtype=wp.vec3i), out: wp.array(dtype=wp.int32)):
+            i = wp.tid()
+            out[i] = wp.volume_lookup_index(volume, ijk[i][0], ijk[i][1], ijk[i][2])
+
+        # Warp reads the grid NanoVDB built: one voxel past each face is now active.
+        result = wp.Volume(wp.from_dlpack(dilated), copy=False)
+        probes = wp.array([[-1, 0, 0], [4, 3, 3], [0, 0, -1], [-1, -1, 0]], dtype=wp.vec3i, device="cuda")
+        out = wp.zeros(4, dtype=wp.int32, device="cuda")
+        wp.launch(lookup, 4, [result.id, probes, out])
+        self.assertEqual([i >= 0 for i in out.numpy()], [True, True, True, False])
+
+    def test_interleaved_writes(self):
+        import numpy as np
+        wp = _require_warp(self)
+        volume = wp.Volume.allocate(min=[0, 0, 0], max=[15, 15, 15], voxel_size=1.0, bg_value=0.0, device="cuda")
+        handle = nanovdb.DeviceGridHandle(volume.array())
+        grid = handle.deviceGrid(0)
+        values = wp.from_dlpack(grid.leafValues())
+
+        @wp.kernel
+        def read(volume: wp.uint64, ijk: wp.array(dtype=wp.vec3i), out: wp.array(dtype=float)):
+            i = wp.tid()
+            out[i] = wp.volume_lookup_f(volume, ijk[i][0], ijk[i][1], ijk[i][2])
+
+        @wp.kernel
+        def scale(values: wp.array2d(dtype=float), factor: float):
+            i, j = wp.tid()
+            values[i, j] = values[i, j] * factor
+
+        # NanoVDB's view of the leaves writes; Warp's volume reads.
+        values.fill_(2.0)
+        ijk = wp.array([[0, 0, 0], [15, 15, 15], [7, 8, 9]], dtype=wp.vec3i, device="cuda")
+        out = wp.zeros(3, dtype=float, device="cuda")
+        wp.launch(read, 3, [volume.id, ijk, out])
+        self.assertEqual(out.numpy().tolist(), [2.0, 2.0, 2.0])
+
+        # A Warp kernel writes; NanoVDB samples.
+        wp.launch(scale, values.shape, [values, 1.5])
+        points = wp.array([[3.25, 4.5, 5.75]], dtype=wp.vec3, device="cuda")
+        sampled = wp.zeros(1, dtype=float, device="cuda")
+        nanovdb.tools.cuda.sampleFromVoxels(points, grid, sampled)
+        self.assertAlmostEqual(float(sampled.numpy()[0]), 3.0, places=6)
 
 
 @CUDA_REQUIRED

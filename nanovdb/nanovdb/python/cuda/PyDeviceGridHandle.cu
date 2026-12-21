@@ -10,6 +10,8 @@
 #include "../PyTree.h" // for hasLeafValueArray
 #include "../PyTyped.h"
 
+#include <nanovdb/cuda/GridHandle.cuh> // for the device grid-chain parse
+
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
@@ -27,6 +29,27 @@ using namespace nb::literals;
 using namespace nanovdb;
 
 namespace pynanovdb {
+
+std::vector<GridHandleMetaData> parseDeviceGridChain(const void* data, size_t bytes, cudaStream_t stream,
+                                                     const std::string& caller)
+{
+    const auto* head = static_cast<const GridData*>(data);
+    try {
+        const uint32_t count = nanovdb::cuda::detail::validGridChainHead(head, bytes, stream);
+        nanovdb::cuda::Buffer<std::byte> scratch(stream, nanovdb::cuda::detail::chainScratchSize(count), nanovdb::cuda::noInit);
+        std::vector<GridHandleMetaData> meta;
+        nanovdb::cuda::detail::parseGridChain(head, bytes, count, scratch, meta, stream);
+        nanovdb::detail::validateGridLayout(meta, bytes);
+        for (size_t n = 0; n < meta.size(); ++n) {
+            // The handle reads each grid's GridData and TreeData headers.
+            if (meta[n].size < sizeof(GridData) + sizeof(TreeData))
+                throw std::runtime_error("grid " + std::to_string(n) + " is smaller than its headers");
+        }
+        return meta;
+    } catch (const std::runtime_error& e) {
+        throw std::invalid_argument(caller + ": cuda_t does not hold valid grids: " + e.what());
+    }
+}
 
 namespace {
 
@@ -293,6 +316,28 @@ void defineDeviceGridHandle(nb::module_& m)
             "and keeps both alive. Raises ValueError for arrays that are "
             "empty, misaligned or of different sizes, or a host array that "
             "does not hold valid grids.");
+    cls.def(
+        "__init__",
+        [](HandleT& handle, nb::ndarray<nb::ndim<1>, nb::c_contig, nb::device::cuda> cuda_t, StreamArg stream) {
+            if (cuda_t.dtype() != nb::dtype<uint8_t>() && cuda_t.dtype() != nb::dtype<uint32_t>())
+                throw std::invalid_argument("DeviceGridHandle: cuda_t must be a uint8 or uint32 array");
+            new (&handle) HandleT(cuda_t.data(), cuda_t.nbytes(), stream);
+        },
+        "cuda_t"_a.noconvert(),
+        "stream"_a = nb::none(),
+        nb::keep_alive<1, 2>(),
+        "Construct a DeviceGridHandle that views grids already in device "
+        "memory: a contiguous 1-D uint8 or uint32 CUDA array, aligned to "
+        "NANOVDB_DATA_ALIGNMENT, whose bytes start with one or more grids, "
+        "such as another library's NanoVDB buffer exported through DLPack or "
+        "the CUDA array interface. The array may extend past the grids. The "
+        "handle copies nothing, has no host side until deviceDownload(), and "
+        "keeps cuda_t alive; if cuda_t does not own its memory, keep its owner "
+        "alive too. It reads and checks the grid headers on stream, a CUDA "
+        "stream: an int cudaStream_t handle, a CuPy or PyTorch stream, or None "
+        "for nanovdb.cuda.currentStream(), and returns once they are read. "
+        "Raises ValueError for an array that is empty, misaligned, of another "
+        "dtype or not holding valid grids, or a stream of another device.");
     defineGridHandleCommon(cls);
     cls.def(
            "copy",
@@ -443,7 +488,8 @@ void defineDeviceGridHandle(nb::module_& m)
              "Queue a copy of the device-side grids back to the host side on "
              "stream (default: nanovdb.cuda.currentStream()) and return "
              "without waiting for it; the first download waits, since it "
-             "allocates the host side. An int stream must be a live cudaStream_t of the handle's device. Tools on the same stream queued "
+             "allocates the host side, except for a handle viewing a caller's "
+             "device array. An int stream must be a live cudaStream_t of the handle's device. Tools on the same stream queued "
              "earlier finish before the copy. grid(n), copy() and write() "
              "wait for it; until then, do not read host-side grids obtained "
              "earlier. Raises RuntimeError if there is no device copy.");

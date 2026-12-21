@@ -29,6 +29,15 @@
 
 namespace pynanovdb {
 
+/// @brief Reads and checks the grid headers of the grid chain at @a data, a
+///        device array of @a bytes, on @a stream, waiting for the reads.
+///        Defined in PyDeviceGridHandle.cu, which can launch the parse kernel.
+/// @return the offset, size and type of each grid
+/// @throw std::invalid_argument naming @a caller if the array does not start
+///        with a valid grid chain that fits in it
+std::vector<nanovdb::GridHandleMetaData> parseDeviceGridChain(const void* data, size_t bytes, cudaStream_t stream,
+                                                              const std::string& caller);
+
 /// @brief The device side of a DeviceGridHandle: its grids in device memory,
 ///        either owned or a view of a caller's device array, the topology
 ///        counts of each grid, and the streams whose work has used it. The
@@ -177,7 +186,8 @@ private:
 ///        grids on two sides, each possibly empty: a host side in ordinary
 ///        host memory, and a device side on one device. deviceUpload and
 ///        deviceDownload copy between them. A handle constructed from a
-///        caller's pair of arrays views them instead and owns neither.
+///        caller's pair of arrays, or from a device array alone, views them
+///        instead and owns none of them.
 /// @details
 ///   - The host side is pinned in place (cudaHostRegister) at its first
 ///     transfer, so later transfers are asynchronous, and a handle built or
@@ -196,8 +206,10 @@ private:
 ///     reallocating it, so grids already handed to Python stay valid.
 ///   - CUDA errors in the handle's own calls raise std::runtime_error, except
 ///     while releasing storage, where they are reported on stderr. Allocating
-///     a side for the first time, the first copy into it, and freeing device
-///     memory go through NanoVDB's cudaCheck, which exits on a CUDA error.
+///     a side for the first time, the first copy into it, freeing device
+///     memory, and parsing the grid chain of a viewed device array go through
+///     NanoVDB's cudaCheck, which exits on a CUDA error. The view checks for a
+///     pending CUDA error first, so that one raises instead.
 ///   - Translation units compiled by the host compiler include this header,
 ///     so it uses only host-callable NanoVDB API.
 class DeviceGridHandle
@@ -239,6 +251,28 @@ public:
                                                    hostCounts(mExternalHost)))
         , mExternal(true)
     {
+    }
+
+    /// @brief Views a caller's device array of @a bytes holding grids, with no
+    ///        host side until deviceDownload. Reads and checks the grid headers
+    ///        on @a stream, waiting for the reads. The view covers the grids,
+    ///        which may end before the array does. The array must outlive the handle.
+    /// @throw std::invalid_argument if @a bytes is zero, the array is not
+    ///        aligned to NANOVDB_DATA_ALIGNMENT or not device memory, it does
+    ///        not start with a valid grid chain, or @a stream is on another device
+    DeviceGridHandle(void* deviceData, size_t bytes, const StreamArg& stream)
+    {
+        externalView(deviceData, bytes, "cuda_t");
+        const int    device = externalDevice(deviceData);
+        DeviceGuard  guard(device, where("__init__"));
+        cudaStream_t s = toStream(stream, device, where("__init__"));
+        check(cudaPeekAtLastError(), "__init__");
+        auto         meta = parseDeviceGridChain(deviceData, bytes, s, where("__init__"));
+        const auto   counts = deviceCounts(deviceData, meta, s, "DeviceGridHandle.__init__");
+        const auto&  last = meta.back();
+        ViewT        view(static_cast<std::byte*>(deviceData), last.offset + last.size);
+        mDeviceView = nanovdb::GridHandle<ViewT>::adopt(ViewT(view), std::move(meta));
+        mStorage = std::make_shared<DeviceStorage>(view, device, counts);
     }
 
     DeviceGridHandle(const DeviceGridHandle&) = delete;
@@ -286,6 +320,7 @@ private:
     {
         if (mExternal) return f(mExternalHost);
         if (!mHost.empty() || !mStorage) return f(mHost);
+        if (mStorage->isView()) return f(mDeviceView);
         return f(mStorage->grids());
     }
 
@@ -335,7 +370,12 @@ public:
     nanovdb::NanoGrid<ValueT>* deviceGrid(uint32_t n)
     {
         if (!mStorage) return nullptr;
-        if (!mExternal) return mStorage->grids().template deviceGrid<ValueT>(n);
+        if (!mExternal && !mStorage->isView()) return mStorage->grids().template deviceGrid<ValueT>(n);
+        if (!mExternal) {
+            if (n >= mDeviceView.gridCount() || mDeviceView.gridType(n) != nanovdb::toGridType<ValueT>()) return nullptr;
+            return reinterpret_cast<nanovdb::NanoGrid<ValueT>*>(static_cast<std::byte*>(mStorage->data()) +
+                                                                mDeviceView.metaData()[n].offset);
+        }
         const auto* hostGrid = mExternalHost.template grid<ValueT>(n);
         if (hostGrid == nullptr) return nullptr;
         const auto offset = reinterpret_cast<const std::byte*>(hostGrid) - static_cast<const std::byte*>(mExternalHost.data());
@@ -384,7 +424,8 @@ public:
     }
 
     /// @brief Queues a copy of the device side to the host side on @a stream.
-    ///        The first download allocates the host side and waits for its copy.
+    ///        The first download allocates the host side, and waits for its
+    ///        copy unless the device side is a view of a caller's array.
     /// @throw std::runtime_error if there is no device copy, or on a CUDA error
     void download(const StreamArg& stream)
     {
@@ -395,11 +436,24 @@ public:
         cudaStream_t s = this->beginTransfer(stream, mStorage->device(), "deviceDownload");
         if (mExternal) {
             check(cudaMemcpyAsync(mExternalHost.data(), mStorage->data(), mExternalHost.bufferSize(), cudaMemcpyDefault, s), "deviceDownload");
+        } else if (mHost.empty() && mStorage->isView()) {
+            mHost = nanovdb::GridHandle<nanovdb::HostBuffer>::adopt(nanovdb::HostBuffer::create(mDeviceView.bufferSize()),
+                                                                    mDeviceView.metaData());
+            try {
+                this->pin("deviceDownload");
+                check(cudaMemcpyAsync(mHost.data(), mStorage->data(), mHost.bufferSize(), cudaMemcpyDefault, s), "deviceDownload");
+            } catch (...) {
+                // Leave no host side rather than one that never received the grids.
+                if (mPinned) reportCuda(cudaHostUnregister(mHost.data()), "DeviceGridHandle.deviceDownload");
+                mPinned = false;
+                mHost.reset();
+                throw;
+            }
         } else if (mHost.empty()) {
             mHost = nanovdb::cuda::copyTo<nanovdb::HostBuffer>(mStorage->grids(), s);
         } else {
             this->pin("deviceDownload");
-            check(cudaMemcpyAsync(mHost.data(), mStorage->data(), mStorage->grids().bufferSize(), cudaMemcpyDefault, s), "deviceDownload");
+            check(cudaMemcpyAsync(mHost.data(), mStorage->data(), mHost.bufferSize(), cudaMemcpyDefault, s), "deviceDownload");
         }
         this->endTransfer(s, "deviceDownload");
     }
@@ -430,11 +484,17 @@ private:
     static std::vector<GridCounts> deviceCounts(const nanovdb::GridHandle<DeviceBufferT>& grids, cudaStream_t stream,
                                                 const char* caller)
     {
+        return deviceCounts(grids.deviceData(), grids.metaData(), stream, caller);
+    }
+
+    static std::vector<GridCounts> deviceCounts(const void* data, const std::vector<nanovdb::GridHandleMetaData>& meta,
+                                                cudaStream_t stream, const char* caller)
+    {
         constexpr size_t bytes = sizeof(nanovdb::GridData) + sizeof(nanovdb::TreeData);
         alignas(NANOVDB_DATA_ALIGNMENT) std::byte headers[bytes];
-        std::vector<GridCounts> counts(grids.gridCount());
+        std::vector<GridCounts> counts(meta.size());
         for (uint32_t n = 0; n < counts.size(); ++n) {
-            const void* grid = nanovdb::util::PtrAdd(grids.deviceData(), grids.metaData()[n].offset);
+            const void* grid = nanovdb::util::PtrAdd(data, meta[n].offset);
             checkCuda(cudaMemcpyAsync(headers, grid, bytes, cudaMemcpyDeviceToHost, stream), caller);
             checkCuda(cudaStreamSynchronize(stream), caller);
             counts[n] = GridCounts::of(reinterpret_cast<const nanovdb::GridData*>(headers));
@@ -503,6 +563,7 @@ private:
     {
         std::swap(mHost, other.mHost);
         std::swap(mExternalHost, other.mExternalHost);
+        std::swap(mDeviceView, other.mDeviceView);
         std::swap(mStorage, other.mStorage);
         std::swap(mExternal, other.mExternal);
         std::swap(mPinned, other.mPinned);
@@ -526,10 +587,12 @@ private:
         mStorage.reset();
         mPinned = mExternal = false;
         mExternalHost.reset();
+        mDeviceView.reset();
     }
 
     nanovdb::GridHandle<nanovdb::HostBuffer> mHost;
     nanovdb::GridHandle<ViewT>               mExternalHost;
+    nanovdb::GridHandle<ViewT>               mDeviceView; // layout of a device-only view; its bytes are device memory
     std::shared_ptr<DeviceStorage>           mStorage; // the device side; null before it exists
     bool                                     mExternal = false;
     bool                                     mPinned = false; // mHost is registered with cudaHostRegister

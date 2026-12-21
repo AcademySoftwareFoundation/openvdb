@@ -29,6 +29,10 @@ NanoVDB:
     examples gain cuda_streams.py.
   - DeviceGridHandle(handle) takes a host GridHandle, e.g. from a host
     primitive or createNanoGrid, ready for deviceUpload().
+  - DeviceGridHandle(cuda_t) views grids already in device memory without a
+    copy or a host side: any uint8 or uint32 CUDA array whose bytes start with
+    NanoVDB grids, such as a Warp volume's array(), so the tools.cuda functions
+    run on grids another library built.
   - Device grids report activeVoxelCount(), nodeCount(level),
     activeTileCount(level), and valueCount() or pointCount() for index and
     point grids, read once when the grid reaches the device.
@@ -73,7 +77,8 @@ NanoVDB:
     grid instead of d_grid, and take an optional stream.
   - DeviceGridHandle.deviceUpload and deviceDownload take stream= instead of
     sync= and return without waiting for the copy, except that a handle's
-    first deviceDownload waits, since it allocates the host side. grid(n),
+    first deviceDownload waits, since it allocates the host side, unless the
+    handle views a caller's device array. grid(n),
     copy() and write() wait for it, and DeviceGridHandle.synchronize() waits
     explicitly.
 
