@@ -154,9 +154,9 @@ public:
     __hostdev__ Vec3T operator()(RealT time) const
     {
 #if 1
-        return Vec3T(fmaf(time, mDir[0], mEye[0]),
-                     fmaf(time, mDir[1], mEye[1]),
-                     fmaf(time, mDir[2], mEye[2]));
+        return Vec3T(Fma(time, mDir[0], mEye[0]),
+                     Fma(time, mDir[1], mEye[1]),
+                     Fma(time, mDir[2], mEye[2]));
 #else
         return mEye + mDir * time;
 #endif

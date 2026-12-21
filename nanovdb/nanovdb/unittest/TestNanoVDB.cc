@@ -2530,6 +2530,38 @@ TEST_F(TestNanoVDB, HDDA)
     }
 } // HDDA
 
+TEST_F(TestNanoVDB, HDDADoublePrecision)
+{
+    using RayT = nanovdb::math::Ray<double>;
+    using Vec3T = RayT::Vec3T;
+    using DDAT = nanovdb::math::HDDA<RayT>;
+
+    { // ray positions and boundary times keep double precision
+        const RayT ray(Vec3T(-0.3, 0.5, 0.5), Vec3T(3.0, 0.0, 0.0), 0.0, 100.0);
+        EXPECT_EQ(-0.3, ray(0.0)[0]);
+        EXPECT_EQ(std::fma(0.7, 3.0, -0.3), ray(0.7)[0]);
+
+        DDAT dda(ray, 1);
+        for (int i = 0; i < 10; ++i) {
+            const double next = dda.next();
+            EXPECT_TRUE(dda.step());
+            EXPECT_EQ(next, dda.time());
+            EXPECT_NEAR((i + 0.3) / 3.0, dda.time(), 1e-14);
+        }
+    }
+    { // next() matches the following time() along oblique rays at voxel and node level
+        const RayT ray(Vec3T(-0.3, 0.1, 0.7), Vec3T(0.9, 0.2, -0.7).normalize(), 0.0, 50.0);
+        for (int dim : {1, 8}) {
+            DDAT   dda(ray, dim);
+            double next = dda.next();
+            while (dda.step()) {
+                EXPECT_EQ(next, dda.time());
+                next = dda.next();
+            }
+        }
+    }
+} // HDDADoublePrecision
+
 TEST_F(TestNanoVDB, GetDimAndActive)
 {
     // Verifies that the fused ReadAccessor::getDimAndActive matches the result

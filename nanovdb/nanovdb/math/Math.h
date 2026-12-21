@@ -359,6 +359,18 @@ __hostdev__ [[nodiscard]] inline double Sqrt(double x) noexcept
 }
 //@}
 
+//@{
+/// Return @c a * @c b + @c c with a single rounding, in the precision of the arguments.
+__hostdev__ [[nodiscard]] inline float Fma(float a, float b, float c) noexcept
+{
+    return fmaf(a, b, c);
+}
+__hostdev__ [[nodiscard]] inline double Fma(double a, double b, double c) noexcept
+{
+    return fma(a, b, c);
+}
+//@}
+
 /// Return the sign of the given value as an integer (either -1, 0 or 1).
 template<typename T>
 __hostdev__ [[nodiscard]] inline constexpr T Sign(const T& x) noexcept
