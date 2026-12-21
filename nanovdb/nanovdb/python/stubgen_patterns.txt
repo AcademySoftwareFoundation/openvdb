@@ -1,0 +1,6 @@
+# Patterns for nanobind's stubgen (nanobind_add_stub PATTERN_FILE). An entry
+# with an empty body deletes the matching fully qualified name from the stubs.
+
+# Bookkeeping that typing.Protocol adds to nanovdb.cuda.CudaStream at runtime.
+nanovdb\.cuda\.CudaStream\.(__parameters__|__abstractmethods__|__protocol_attrs__|__non_callable_proto_members__|_is_protocol|_is_runtime_protocol):
+
