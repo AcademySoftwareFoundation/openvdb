@@ -64,7 +64,6 @@ Stream::Stream(std::istream& is, const io::ReadOptions& readOptions)
     // Read in all grids and insert them into mGrids.
     mGrids.reset(new GridPtrVec);
     std::vector<GridDescriptor> descriptors;
-    descriptors.reserve(gridCount);
     Archive::NamedGridMap namedGrids;
     for (int32_t i = 0; i < gridCount; ++i) {
         GridDescriptor gd;
@@ -75,6 +74,7 @@ Stream::Stream(std::istream& is, const io::ReadOptions& readOptions)
         mGrids->push_back(grid);
         namedGrids[gd.uniqueName()] = grid;
     }
+    mGrids->shrink_to_fit();
 
     // Connect instances (grids that share trees with other grids).
     for (size_t i = 0, N = descriptors.size(); i < N; ++i) {

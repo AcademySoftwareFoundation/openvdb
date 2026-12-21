@@ -245,6 +245,7 @@ File::open()
             mGrids->push_back(grid);
             mNamedGrids[gd.uniqueName()] = grid;
         }
+        mGrids->shrink_to_fit();
         // Connect instances (grids that share trees with other grids).
         for (NameMapCIter it = mGridDescriptors.begin(); it != mGridDescriptors.end(); ++it) {
             Archive::connectInstance(it->second, mNamedGrids);
@@ -257,6 +258,16 @@ File::open()
             GridDescriptor gd;
             gd.readHeader(inputStream());
             gd.readStreamPos(inputStream());
+
+            // The next descriptor must be further on, otherwise a corrupt file
+            // can make this loop read the same descriptor repeatedly. tellg()
+            // returns -1 if the stream ended while reading the descriptor.
+            const std::streamoff position = inputStream().tellg();
+            if (position < 0 || gd.getEndPos() <= int64_t(position)) {
+                OPENVDB_THROW(IoError, mFilename << ": grid "
+                    << GridDescriptor::nameAsString(gd.uniqueName())
+                    << " has an invalid end offset");
+            }
 
             // Add the descriptor to the dictionary.
             mGridDescriptors.insert(std::make_pair(gd.gridName(), gd));

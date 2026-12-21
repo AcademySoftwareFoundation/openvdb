@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <sstream>
+
 using namespace openvdb;
 using namespace tree;
 
@@ -614,3 +617,43 @@ TEST_F(TestRoot, testUnsafe)
         EXPECT_TRUE(node3);
     }
 }
+
+
+#if OPENVDB_ABI_VERSION_NUMBER < 14
+// Root node counts are not checked against the stream length, so a count that is
+// larger than the stream must stop at the end of the stream instead of looping.
+TEST_F(TestRoot, testTruncatedTopology)
+{
+    using RootNodeType = FloatTree::RootNodeType;
+
+    const auto header = [](uint32_t numTiles, uint32_t numChildren) {
+        std::ostringstream os(std::ios_base::binary);
+        const float background = 0.0f;
+        os.write(reinterpret_cast<const char*>(&background), sizeof(float));
+        os.write(reinterpret_cast<const char*>(&numTiles), sizeof(uint32_t));
+        os.write(reinterpret_cast<const char*>(&numChildren), sizeof(uint32_t));
+        return os.str();
+    };
+
+    const auto readTopology = [](const std::string& bytes) {
+        std::istringstream is(bytes, std::ios_base::binary);
+        io::setCurrentVersion(is);
+        RootNodeType root(0.0f);
+        root.readTopology(is);
+    };
+
+    EXPECT_NO_THROW(readTopology(header(0, 0)));
+
+    // The stream ends inside the counts.
+    EXPECT_THROW(readTopology(header(0, 0).substr(0, 6)), IoError);
+
+    // Huge counts with no tile or child data.
+    EXPECT_THROW(readTopology(header(0xffffffffu, 0)), IoError);
+    EXPECT_THROW(readTopology(header(0, 0xffffffffu)), IoError);
+
+    // The stream ends inside the first child, after its origin.
+    const int32_t origin[3] = {0, 0, 0};
+    const std::string originBytes(reinterpret_cast<const char*>(origin), sizeof(origin));
+    EXPECT_THROW(readTopology(header(0, 0xffffffffu) + originBytes), IoError);
+}
+#endif

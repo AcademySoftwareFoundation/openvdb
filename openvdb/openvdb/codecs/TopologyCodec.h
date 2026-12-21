@@ -154,6 +154,7 @@ struct ReadTopologyOp
         Index numTiles = 0, numChildren = 0;
         is.read(reinterpret_cast<char*>(&numTiles), sizeof(Index));
         is.read(reinterpret_cast<char*>(&numChildren), sizeof(Index));
+        if (!is) OPENVDB_THROW(IoError, "unexpected end of stream while reading root node counts");
 
         Int32 vec[3];
         StorageValueT value;
@@ -164,6 +165,7 @@ struct ReadTopologyOp
             is.read(reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
             is.read(reinterpret_cast<char*>(&value), sizeof(StorageValueT));
             is.read(reinterpret_cast<char*>(&active), sizeof(bool));
+            if (!is) OPENVDB_THROW(IoError, "unexpected end of stream while reading root tiles");
             Coord origin(vec);
             if constexpr (isMaskTarget) {
                 root.addTile(origin, active, active);
@@ -177,6 +179,9 @@ struct ReadTopologyOp
         // Read child nodes.
         for (Index n = 0; n < numChildren; ++n) {
             is.read(reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
+            // A failed read stays failed, so this also catches the end of the
+            // stream inside the previous child.
+            if (!is) OPENVDB_THROW(IoError, "unexpected end of stream while reading root children");
             Coord origin(vec);
             ChildT* child = new ChildT(PartialCreate(), origin, background);
             (*this)(*child);
