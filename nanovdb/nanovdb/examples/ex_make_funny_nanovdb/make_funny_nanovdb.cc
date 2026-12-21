@@ -6,6 +6,7 @@
 #include <nanovdb/io/IO.h>
 
 #include <iostream>
+#include <math.h> // for cosf, sinf
 
 /// @brief Creates a NanoVDB grid with custom values and access them.
 ///
@@ -18,9 +19,9 @@ int main()
         const int size = 500;
         auto func = [&](const Coord &ijk){
             const Vec3f p(ijk);
-            float v = 40.0f + 50.0f*(cos(p[0]*0.1f)*sin(p[1]*0.1f) +
-                                     cos(p[1]*0.1f)*sin(p[2]*0.1f) +
-                                     cos(p[2]*0.1f)*sin(p[0]*0.1f));
+            float v = 40.0f + 50.0f*(cosf(p[0]*0.1f)*sinf(p[1]*0.1f) +
+                                     cosf(p[1]*0.1f)*sinf(p[2]*0.1f) +
+                                     cosf(p[2]*0.1f)*sinf(p[0]*0.1f));
             v = math::Max(v, Vec3f(ijk).length() - size);// CSG intersection with a sphere
             return v > background ? background : v < -background ? -background : v;// clamp value
         };

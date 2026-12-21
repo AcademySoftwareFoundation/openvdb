@@ -507,7 +507,9 @@ inline Vec3<typename promote<T0, T1>::type> operator*(const Vec3<T0> &v0, const 
 template <typename S, typename T>
 inline Vec3<typename promote<S, T>::type> operator/(S scalar, const Vec3<T> &v)
 {
-    return Vec3<typename promote<S, T>::type>(scalar/v[0], scalar/v[1], scalar/v[2]);
+    using ResultT = typename promote<S, T>::type;
+    const ResultT s = static_cast<ResultT>(scalar);
+    return Vec3<ResultT>(s/static_cast<ResultT>(v[0]), s/static_cast<ResultT>(v[1]), s/static_cast<ResultT>(v[2]));
 }
 
 /// Divide each element of the given vector by @a scalar and return the result.

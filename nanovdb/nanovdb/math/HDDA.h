@@ -58,6 +58,7 @@ public:
             if (dir[axis] == RealT(0)) { //handles dir = +/- 0
                 mNext[axis] = Maximum<RealT>::value(); //i.e. disabled!
                 mStep[axis] = 0;
+                mDelta[axis] = 0;
             } else if (inv[axis] > 0) {
                 mStep[axis] = 1;
                 mNext[axis] = mT0 + (RealT(mVoxel[axis] + dim) - pos[axis]) * inv[axis];
@@ -282,6 +283,7 @@ public:
             if (dir[axis] == RealT(0)) { //handles dir = +/- 0
                 mNext[axis] = Maximum<RealT>::value(); //i.e. disabled!
                 mStep[axis] = 0;
+                mDelta[axis] = 0;
             } else if (inv[axis] > 0) {
                 mStep[axis] = Dim;
                 mNext[axis] = (mT0 + (RealT(mVoxel[axis] + Dim) - pos[axis]) * inv[axis]);

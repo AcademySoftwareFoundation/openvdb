@@ -1000,6 +1000,7 @@ inline typename util::disable_if<util::is_same<FpN, DstBuildT>::value || BuildTr
 CreateNanoGrid<SrcGridT>::preProcess()
 {
     if (const uint64_t pointCount = this->countPoints()) {
+        (void)pointCount;// only the OpenVDB point grids below use it
 #if defined(NANOVDB_USE_OPENVDB) && !defined(__CUDACC__)
         if constexpr(util::is_same<openvdb::tools::PointIndexGrid, SrcGridT>::value) {
             if (!mBlindMetaData.empty()) throw std::runtime_error("expected no blind meta data");
@@ -1457,7 +1458,7 @@ CreateNanoGrid<SrcGridT>::processLeafs()
                     encode = 1.0f/(max - min);
                     for (int j=0; j<64; ++j) {
                         uint8_t a = 0;
-                        for (int k=0; k<8; ++k) a |= quantize() << k;
+                        for (int k=0; k<8; ++k) a = static_cast<uint8_t>(a | quantize() << k);
                         *dst++ = a;
                     }
                 }
@@ -1466,8 +1467,8 @@ CreateNanoGrid<SrcGridT>::processLeafs()
                     encode = 3.0f/(max - min);
                     for (int j=0; j<128; ++j) {
                         auto a = quantize();
-                        a     |= quantize() << 2;
-                        a     |= quantize() << 4;
+                        a      = static_cast<uint8_t>(a | quantize() << 2);
+                        a      = static_cast<uint8_t>(a | quantize() << 4);
                         *dst++ = static_cast<uint8_t>(quantize() << 6 | a);
                     }
                 }

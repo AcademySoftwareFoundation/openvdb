@@ -82,7 +82,7 @@ void runOpenVDB(nanovdb::GridHandle<BufferT>& handle, int numIterations, int wid
             //std::cout << "Duration(OpenVDB-Host) = " << duration << " ms" << std::endl;
             durationAvg += duration;
         }
-        durationAvg /= numIterations;
+        durationAvg /= float(numIterations);
         std::cout << "Average Duration(OpenVDB-Host) = " << durationAvg << " ms" << std::endl;
 
         saveImage("raytrace_fog_volume-openvdb-host.pfm", width, height, (float*)imageBuffer.data());

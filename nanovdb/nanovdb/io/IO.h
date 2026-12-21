@@ -472,7 +472,7 @@ inline void Segment::add(const GridHandle<BufferT>& h)
         if (!gridData) throw std::runtime_error("Segment::add: GridHandle does not contain grid #" + std::to_string(i));
         meta.emplace_back(h.gridSize(i), header.codec, *gridData);
     }
-    header.gridCount += h.gridCount();
+    header.gridCount = static_cast<uint16_t>(header.gridCount + h.gridCount());
 }// Segment::add
 
 inline void Segment::write(std::ostream& os) const

@@ -17,6 +17,8 @@
 #include <algorithm> // for std::swap()
 #include <iostream> // for std::ostream
 #include <limits> // for std::numeric_limits<Type>::max()
+#include <type_traits> // for std::is_floating_point
+#include <utility> // for std::swap()
 
 namespace openvdb {
 OPENVDB_USE_VERSION_NAMESPACE
@@ -235,8 +237,9 @@ public:
     {
         mTimeSpan.get(t0, t1);
         for (int i = 0; i < 3; ++i) {
-            RealT a = (bbox.min()[i] - mEye[i]) * mInvDir[i];
-            RealT b = (bbox.max()[i] - mEye[i]) * mInvDir[i];
+            using DiffT = decltype(bbox.min()[i] - mEye[i]);
+            RealT a = RealT((DiffT(bbox.min()[i]) - mEye[i]) * mInvDir[i]);
+            RealT b = RealT((DiffT(bbox.max()[i]) - mEye[i]) * mInvDir[i]);
             if (a > b) std::swap(a, b);
             if (a > t0) t0 = a;
             if (b < t1) t1 = b;

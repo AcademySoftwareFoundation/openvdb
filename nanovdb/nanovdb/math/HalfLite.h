@@ -92,7 +92,7 @@ inline __hostdev__ uint16_t FloatToHalf(float f)
     shift = 0x7e - e;
     m = 0x800000 | (ui & 0x7fffff);
     r = m << (32 - shift);
-    h_raw |= (m >> shift);
+    h_raw |= static_cast<uint16_t>(m >> shift);
     if (r > 0x80000000 || (r == 0x80000000 && (h_raw & 0x1) != 0))
         ++h_raw;
     return h_raw;

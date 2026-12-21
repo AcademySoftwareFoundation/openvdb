@@ -25,5 +25,5 @@ inline __hostdev__ uint32_t hash(uint32_t x)
 
 inline __hostdev__ float randomf(uint32_t s)
 {
-    return hash(s) / float(0xffffffffu);
+    return static_cast<float>(hash(s)) / float(0xffffffffu);
 }

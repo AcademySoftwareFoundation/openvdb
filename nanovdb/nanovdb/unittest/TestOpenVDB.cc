@@ -2817,7 +2817,7 @@ TEST_F(TestOpenVDB, LongGridName)
         char buffer[limit + 10 + 1] = {'\0'};
         srand (static_cast<unsigned int>(time(NULL)));
         for (int i = 0; i < length; ++i) {
-            buffer[i] = 'a' + (rand() % 26);// a-z
+            buffer[i] = static_cast<char>('a' + (rand() % 26));// a-z
         }
         buffer[length] = '\0';
         const std::string gridName(buffer);
