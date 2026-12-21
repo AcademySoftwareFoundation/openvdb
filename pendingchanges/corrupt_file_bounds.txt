@@ -10,3 +10,7 @@ Bug Fixes:
     not move forward, now throws IoError.
   - Point data pages now check the size in the compressed header before
     allocating the decompressed buffer.
+  - openvdb::writeString() now throws IoError for strings of 4 GiB or more,
+    instead of writing a truncated length. A string length of 0xFFFFFFFF is
+    reserved to mark a 64-bit length in a later format, so readString()
+    throws IoError when it reads it.

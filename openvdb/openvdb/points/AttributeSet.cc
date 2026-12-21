@@ -1351,6 +1351,7 @@ AttributeSet::Descriptor::read(std::istream& is)
         np.second = readString(is);
         mTypes.push_back(std::move(np));
     }
+    mTypes.shrink_to_fit();
 
     mNameMap.clear();
     std::pair<std::string, size_t> nameAndOffset;

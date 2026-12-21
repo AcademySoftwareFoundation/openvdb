@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <iostream>
+#include <limits>
 #include <vector>
 #include <set>
 #include <algorithm>
@@ -24,17 +25,24 @@ typedef std::string Name;
 namespace internal {
 
 /// Read @a size bytes into @a buffer without trusting @a size. Small reads use one
-/// call. Large reads grow the buffer in chunks, so a corrupt size only allocates
-/// about as much as the stream holds.
+/// call. For large reads each chunk is the size already read, so the buffer doubles
+/// and is never more than twice the bytes the stream has provided.
+/// @a size is signed so that a negative value from a caller throws instead of
+/// reading the whole stream.
 template<typename BufferT>
 inline void
-readSizedBuffer(std::istream& is, BufferT& buffer, size_t size, const char* what)
+readSizedBuffer(std::istream& is, BufferT& buffer, int64_t size, const char* what)
 {
+    if (size < 0 || uint64_t(size) > uint64_t(buffer.max_size())) {
+        OPENVDB_THROW(IoError, "invalid size " << size << " while reading " << what);
+    }
+    const size_t totalBytes = size_t(size);
     constexpr size_t minimumChunk = size_t(64) << 10;
     buffer.clear();
     size_t bytesRead = 0;
-    while (bytesRead < size) {
-        const size_t chunk = std::min(size - bytesRead, std::max(minimumChunk, bytesRead));
+    while (bytesRead < totalBytes) {
+        const size_t chunk =
+            std::min(totalBytes - bytesRead, std::max(minimumChunk, bytesRead));
         buffer.resize(bytesRead + chunk);
         is.read(reinterpret_cast<char*>(&buffer[bytesRead]), std::streamsize(chunk));
         if (!is) {
@@ -43,7 +51,13 @@ readSizedBuffer(std::istream& is, BufferT& buffer, size_t size, const char* what
         }
         bytesRead += chunk;
     }
+    // Growing in chunks can leave up to twice the needed capacity. Small reads
+    // are sized in one step, and shrinking them would reallocate every short string.
+    if (totalBytes > minimumChunk) buffer.shrink_to_fit();
 }
+
+/// A string length of this value is reserved to mark a 64-bit length in a later format.
+constexpr uint32_t reservedStringSize = std::numeric_limits<uint32_t>::max();
 
 } // namespace internal
 
@@ -54,6 +68,9 @@ readString(std::istream& is)
     uint32_t size = 0;
     is.read(reinterpret_cast<char*>(&size), sizeof(uint32_t));
     if (!is) OPENVDB_THROW(IoError, "unexpected end of stream while reading a string length");
+    if (size == internal::reservedStringSize) {
+        OPENVDB_THROW(IoError, "64-bit string lengths are not supported");
+    }
     Name buffer;
     internal::readSizedBuffer(is, buffer, size, "string");
     return buffer;
@@ -63,6 +80,10 @@ readString(std::istream& is)
 inline void
 writeString(std::ostream& os, const Name& name)
 {
+    if (name.size() >= size_t(internal::reservedStringSize)) {
+        OPENVDB_THROW(IoError, "string of " << name.size()
+            << " bytes is too long to write");
+    }
     uint32_t size = uint32_t(name.size());
     os.write(reinterpret_cast<char*>(&size), sizeof(uint32_t));
     os.write(&name[0], size);

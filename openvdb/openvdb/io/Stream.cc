@@ -74,6 +74,7 @@ Stream::Stream(std::istream& is, const io::ReadOptions& readOptions)
         mGrids->push_back(grid);
         namedGrids[gd.uniqueName()] = grid;
     }
+    mGrids->shrink_to_fit();
 
     // Connect instances (grids that share trees with other grids).
     for (size_t i = 0, N = descriptors.size(); i < N; ++i) {
