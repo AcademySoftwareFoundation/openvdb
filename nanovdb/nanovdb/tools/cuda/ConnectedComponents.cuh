@@ -30,7 +30,8 @@
 #include <nanovdb/util/cuda/Timer.h>
 #include <nanovdb/util/cuda/Util.h> // for operatorKernel
 
-#include <cub/cub.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/device/device_scan.cuh>
 #include <cuda/atomic> // cuda::atomic_ref
 
 #include <utility>      // std::pair
