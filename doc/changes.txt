@@ -2648,7 +2648,7 @@ a domain specific JIT (just-in-time) compiled expression language,
 providing users with a new way of interacting with OpenVDB data. AX is
 tailored towards writing highly parallelizable and customizable OpenVDB
 volume and point kernel operations. See the
-<A HREF="https://www.openvdb.org/documentation/openvdbax.html">documentation</A>
+<A HREF="https://www.openvdb.org/documentation/doxygen/ax.html">documentation</A>
 for more.
 </BLOCKQUOTE>
 
@@ -3587,7 +3587,7 @@ Houdini:
 - Added options to the Metadata&nbsp;SOP to set the grid name
   and to propagate metadata to primitive attributes and vice-versa.
 - Modified <A HREF=
-  "http://www.sidefx.com/docs/hdk16.5/class_g_u___prim_v_d_b.html#af9274e93cc2d5d8d1f001aa7a286180a">
+  "https://www.sidefx.com/docs/hdk/class_g_u___prim_v_d_b.html">
   <B>convertVolumesToVDBs</B></A> to set the output VDBs&rsquo; grid names
   to the names of the volume primitives.
 - Added an option to the Offset&nbsp;Level&nbsp;Set,
