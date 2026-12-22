@@ -2785,6 +2785,41 @@ TEST(TestNanoVDBCUDA, cudaIndexToGridFromMultiGridSource)
     cudaCheck(cudaFree(d_values));
 }// cudaIndexToGridFromMultiGridSource
 
+TEST(TestNanoVDBCUDA, cudaIndexToGridResetsSourceHeader)
+{
+    // The source is an IndexGrid-class grid with a blind-data channel, so its
+    // header's class, size and blind-data fields all differ from the output's.
+    using BufferT = nanovdb::HostBuffer;
+    auto floatHdl = nanovdb::tools::createLevelSetSphere<float, BufferT>(20);
+    auto *floatGrid = floatHdl.grid<float>();
+    ASSERT_TRUE(floatGrid);
+    auto idxHdl = nanovdb::tools::createNanoGrid<nanovdb::FloatGrid, nanovdb::ValueOnIndex, BufferT>(*floatGrid, 1u, false, false);
+    auto *idxGrid = idxHdl.grid<nanovdb::ValueOnIndex>();
+    ASSERT_TRUE(idxGrid);
+    EXPECT_EQ(nanovdb::GridClass::IndexGrid, idxGrid->gridClass());
+    EXPECT_EQ(1u, idxGrid->blindDataCount());
+
+    std::vector<float> values(idxGrid->valueCount(), 0.0f);
+    float *d_values = nullptr;
+    cudaCheck(cudaMalloc(&d_values, values.size() * sizeof(float)));
+    cudaCheck(cudaMemcpy(d_values, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    auto idxDev = nanovdb::cuda::copyTo<SingleBufT>(idxHdl, cudaStream_t(0));
+    auto out = nanovdb::tools::cuda::indexToGrid<float>(idxDev.deviceGrid<nanovdb::ValueOnIndex>(), d_values, SingleBufT());
+    EXPECT_EQ(out.bufferSize(), out.gridSize());
+    EXPECT_TRUE(nanovdb::tools::cuda::isValid(out.deviceGrid<float>(), nanovdb::CheckMode::Full));
+
+    auto hostOut = nanovdb::cuda::copyTo<BufferT>(out, cudaStream_t(0));
+    const auto *data = hostOut.gridData();
+    ASSERT_TRUE(data);
+    EXPECT_EQ(nanovdb::GridType::Float, data->mGridType);
+    EXPECT_EQ(nanovdb::GridClass::Unknown, data->mGridClass);
+    EXPECT_EQ(hostOut.bufferSize(), data->mGridSize);
+    EXPECT_EQ(0u, data->mBlindMetadataCount);
+    EXPECT_EQ(data->mGridSize, uint64_t(data->mBlindMetadataOffset));
+    cudaCheck(cudaFree(d_values));
+}// cudaIndexToGridResetsSourceHeader
+
 TEST(TestNanoVDBCUDA, testGridHandleCopy)
 {
     using PinBufT = nanovdb::cuda::Buffer<std::byte, nanovdb::cuda::PinnedResource>;
