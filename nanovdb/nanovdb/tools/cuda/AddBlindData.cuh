@@ -85,6 +85,7 @@ addBlindData(const NanoGrid<BuildT> *d_grid,
         d_tmp[CHECKSUM] = d_grid->checksum().full();
     }); cudaCheckError();
     cudaCheck(cudaMemcpyAsync(&tmp, d_tmp, 4*sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+    cudaCheck(cudaStreamSynchronize(stream));// tmp sizes the output buffer and the copies below
 
     GridBlindMetaData metaData{int64_t(sizeof(GridBlindMetaData) + tmp[DATA]), valueCount,
                                sizeof(BlindDataT), semantics, blindClass, toGridType<BlindDataT>()};
