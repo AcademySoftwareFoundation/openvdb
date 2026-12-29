@@ -38,6 +38,7 @@ option(NANOVDB_BUILD_UNITTESTS "Build Unit tests" OFF)
 option(NANOVDB_BUILD_EXAMPLES "Build examples" OFF)
 #option(NANOVDB_BUILD_BENCHMARK "Build benchmark in examples" OFF)
 option(NANOVDB_BUILD_PYTHON_MODULE "Build the nanovdb Python module" OFF)
+option(NANOVDB_INSTALL_CMAKE_MODULES "Install the provided NanoVDB CMake Find modules" ON)
 
 option(NANOVDB_USE_INTRINSICS "Build with hardware intrinsics support" OFF)
 option(NANOVDB_USE_CUDA "Build with CUDA support" OFF)
@@ -543,17 +544,18 @@ write_basic_package_version_file(
   COMPATIBILITY SameMajorVersion
 )
 
-# The Find modules the config needs are installed next to it, so a NanoVDB
-# install does not depend on the OpenVDB CMake modules.
-
 set(NANOVDB_CMAKE_FILES
   ${CMAKE_CURRENT_BINARY_DIR}/NanoVDBConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/NanoVDBConfigVersion.cmake)
-if(NANOVDB_USE_TBB)
-  list(APPEND NANOVDB_CMAKE_FILES ${CMAKE_CURRENT_LIST_DIR}/../../cmake/FindTBB.cmake)
-endif()
-if(NANOVDB_USE_NCCL)
-  list(APPEND NANOVDB_CMAKE_FILES ${CMAKE_CURRENT_LIST_DIR}/../../cmake/FindNCCL.cmake)
+
+# Install the bundled Find modules next to the package config.
+if(NANOVDB_INSTALL_CMAKE_MODULES)
+  if(NANOVDB_USE_TBB)
+    list(APPEND NANOVDB_CMAKE_FILES ${CMAKE_CURRENT_LIST_DIR}/../../cmake/FindTBB.cmake)
+  endif()
+  if(NANOVDB_USE_NCCL)
+    list(APPEND NANOVDB_CMAKE_FILES ${CMAKE_CURRENT_LIST_DIR}/../../cmake/FindNCCL.cmake)
+  endif()
 endif()
 
 install(FILES ${NANOVDB_CMAKE_FILES} DESTINATION ${NANOVDB_CMAKE_INSTALL_DIR})
