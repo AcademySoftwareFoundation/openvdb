@@ -30,7 +30,9 @@ set_and_check(NanoVDB_INCLUDE_DIR "@PACKAGE_NANOVDB_INSTALL_INCLUDEDIR@")
 
 # The installed Find modules (such as FindTBB) live next to this file
 set(_nanovdb_original_module_path ${CMAKE_MODULE_PATH})
-list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+if(@NANOVDB_INSTALL_CMAKE_MODULES@)
+  list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+endif()
 
 # Like find_dependency, but restores CMAKE_MODULE_PATH before returning
 # when a dependency is missing
